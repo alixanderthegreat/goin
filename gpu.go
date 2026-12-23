@@ -46,10 +46,10 @@ type seq struct {
 // gpuSeq is what a card holds of a sequence, but for the keys and values.
 type gpuSeq struct {
 	table  cuda.Buf
-	placed int           // how much of the table is on the card
-	layers [][2]cuda.Buf // past and state, or blocks and filling
-	ple    cuda.Buf
-	undo   *undo // nil if it does no checks
+	placed int        // how much of the table is on the card
+	all    cuda.Buf   // what gpu.kept lists
+	blocks []cuda.Buf // the index blocks of each layer that has them, and of the guesser
+	undo   *undo      // nil if it does no checks
 }
 
 // gpu is one card's part. It takes the weights of a loaded model, and its n-gram table, which stays on the
@@ -76,6 +76,7 @@ type gpu struct {
 	mu     sync.Mutex
 	pos    int
 	table  cuda.Buf
+	all    cuda.Buf
 	answer []float32
 	seen   pictures
 	spots  []spot
@@ -84,6 +85,7 @@ type gpu struct {
 	mixer  gpuHyper
 	head   gpuMat
 	ple    *gpuPLE
+	mtp    *gpuMTP
 
 	x, normed, low, up, inject, in, out, last cuda.Buf // named as in model
 	logits                                    cuda.Buf
@@ -664,46 +666,54 @@ func (g *gpu) conv(v *conv) cuda.Buf {
 	return g.floats(x)
 }
 
+func (g *gpu) layer(y *layer) gpuLayer {
+	c := g.c
+	cache := g.pool * c.KVHeads * c.HeadDim
+	if !g.exact {
+		cache /= 2 // f16
+	}
+	n := c.Experts
+	var pairs []mat
+	for e := range n {
+		pairs = append(pairs, y.gate[e], y.up[e])
+	}
+	l := gpuLayer{
+		attnMix: g.hyper(&y.attnMix), moeMix: g.hyper(&y.moeMix),
+		router: g.plain(&y.router), sharedIn: g.plain(&y.sharedIn),
+		pairs: g.weight(pairs...), down: g.weight(y.down[:n]...),
+		sharedPair: g.weight(y.gate[n], y.up[n]), sharedDown: g.weight(y.down[n]),
+	}
+	if t := y.lin; t != nil {
+		l.lin = &gpuLinear{
+			qkv: g.weight(t.qkv), z: g.weight(t.z), o: g.weight(t.o), a: g.plain(&t.a), b: g.plain(&t.b),
+			conv: g.conv(t.conv), rate: g.floats(t.rate), bias: g.floats(t.bias), scale: g.floats(t.scale),
+		}
+	} else {
+		t := y.attn
+		l.attn = &gpuAttention{
+			q: g.weight(t.q), k: g.weight(t.k), v: g.weight(t.v), o: g.weight(t.o), index: g.plain(&t.index),
+			normQ: g.offsets(t.normQ), normK: g.offsets(t.normK), normIQ: g.offsets(t.normIQ), normIK: g.offsets(t.normIK),
+			keys: g.alloc(cache), values: g.alloc(cache),
+		}
+	}
+	return l
+}
+
 func (g *gpu) upload() {
 	m, c := g.m, g.c
 	streams, heads := c.Streams*c.Hidden, c.Heads*c.HeadDim
 	keys, values := c.LinKeyHeads*c.LinKeyDim, c.LinValueHeads*c.LinValueDim
 	kv := c.KVHeads * c.HeadDim
-	cache := g.pool * kv
-	if !g.exact {
-		cache /= 2 // f16
-	}
 	blocks := g.size/c.Block + 1
 	for i := g.from; i < g.to; i++ {
-		y := &m.layers[i]
-		n := c.Experts
-		var pairs []mat
-		for e := range n {
-			pairs = append(pairs, y.gate[e], y.up[e])
-		}
-		l := gpuLayer{
-			attnMix: g.hyper(&y.attnMix), moeMix: g.hyper(&y.moeMix),
-			router: g.plain(&y.router), sharedIn: g.plain(&y.sharedIn),
-			pairs: g.weight(pairs...), down: g.weight(y.down[:n]...),
-			sharedPair: g.weight(y.gate[n], y.up[n]), sharedDown: g.weight(y.down[n]),
-		}
-		if t := y.lin; t != nil {
-			l.lin = &gpuLinear{
-				qkv: g.weight(t.qkv), z: g.weight(t.z), o: g.weight(t.o), a: g.plain(&t.a), b: g.plain(&t.b),
-				conv: g.conv(t.conv), rate: g.floats(t.rate), bias: g.floats(t.bias), scale: g.floats(t.scale),
-			}
-		} else {
-			t := y.attn
-			l.attn = &gpuAttention{
-				q: g.weight(t.q), k: g.weight(t.k), v: g.weight(t.v), o: g.weight(t.o), index: g.plain(&t.index),
-				normQ: g.offsets(t.normQ), normK: g.offsets(t.normK), normIQ: g.offsets(t.normIQ), normIK: g.offsets(t.normIK),
-				keys: g.alloc(cache), values: g.alloc(cache),
-			}
-		}
+		l := g.layer(&m.layers[i])
 		g.layers = append(g.layers, l)
 	}
 	if g.to == c.Layers {
 		g.mixer, g.head = g.hyper(&m.mixer), g.weight(m.head)
+		if m.mtp != nil && !g.exact {
+			g.mtp = g.newMTP(m.mtp)
+		}
 	}
 	if p := m.ple; p != nil && c.PLELayers[0] > g.from && c.PLELayers[0] <= g.to {
 		g.ple = &gpuPLE{
@@ -748,17 +758,17 @@ func (g *gpu) upload() {
 // newSeq makes room for a sequence's own part.
 func (g *gpu) newSeq() (gpuSeq, error) {
 	c := g.c
-	keys, values := c.LinKeyHeads*c.LinKeyDim, c.LinValueHeads*c.LinValueDim
-	own := gpuSeq{table: g.alloc(g.size / pageTokens)}
+	index := (g.size/c.Block + 1) * c.IndexDim
+	own := gpuSeq{table: g.alloc(g.size / pageTokens), all: g.alloc(g.keeps())}
 	for _, l := range g.layers {
-		if l.lin != nil {
-			own.layers = append(own.layers, [2]cuda.Buf{g.alloc((c.LinConv - 1) * (2*keys + values)), g.alloc(values * c.LinKeyDim)})
-		} else {
-			own.layers = append(own.layers, [2]cuda.Buf{g.alloc((g.size/c.Block + 1) * c.IndexDim), g.alloc(c.Block * c.IndexDim)})
+		var blocks cuda.Buf
+		if l.lin == nil {
+			blocks = g.alloc(index)
 		}
+		own.blocks = append(own.blocks, blocks)
 	}
-	if g.ple != nil {
-		own.ple = g.alloc((c.PLEConv - 1) * c.NGram * c.Streams * c.Hidden)
+	if g.mtp != nil {
+		own.blocks = append(own.blocks, g.alloc(index))
 	}
 	return own, g.err
 }
@@ -766,15 +776,18 @@ func (g *gpu) newSeq() (gpuSeq, error) {
 // use puts a sequence in place: what the card runs next is its.
 func (g *gpu) use(q *seq, part int) error {
 	own := &q.own[part]
-	for i, x := range own.layers {
-		if l := &g.layers[i]; l.lin != nil {
-			l.lin.past, l.lin.state = x[0], x[1]
-		} else {
-			l.attn.blocks, l.attn.filling = x[0], x[1]
+	g.all = own.all
+	g.kept() // sets the places
+	for i := range g.layers {
+		if t := g.layers[i].attn; t != nil {
+			t.blocks = own.blocks[i]
 		}
 	}
+	if g.mtp != nil {
+		g.mtp.layer.attn.blocks = own.blocks[len(g.layers)]
+	}
 	if g.ple != nil {
-		g.ple.past, g.m.ple.recent = own.ple, q.recent
+		g.m.ple.recent = q.recent
 	}
 	g.table, g.pos, g.answer, g.seen, g.spots = own.table, q.at[part], q.logits, q.seen, q.spots
 	if own.placed < q.pages {
@@ -794,21 +807,39 @@ type span struct {
 
 // kept lists what every token writes over: with pos and the table's recent tokens, all that a sequence leaves
 // on the card but the keys, values and index blocks. Those are by position, so cutting a sequence short leaves
-// the ones before the cut as they were.
-func (g *gpu) kept() (all []span) {
-	c := g.c
+// the ones before the cut as they were. All of it is in one piece, g.all, so that it can be copied at once.
+func (g *gpu) kept() (list []span) {
+	c, at := g.c, g.all
 	keys, values := c.LinKeyHeads*c.LinKeyDim, c.LinValueHeads*c.LinValueDim
+	add := func(place *cuda.Buf, n int) {
+		*place = at
+		list = append(list, span{at, n})
+		at += cuda.Buf(4 * n)
+	}
 	for _, l := range g.layers {
 		if l.lin != nil {
-			all = append(all, span{l.lin.past, (c.LinConv - 1) * (2*keys + values)}, span{l.lin.state, values * c.LinKeyDim})
+			add(&l.lin.past, (c.LinConv-1)*(2*keys+values))
+			add(&l.lin.state, values*c.LinKeyDim)
 		} else {
-			all = append(all, span{l.attn.filling, c.Block * c.IndexDim})
+			add(&l.attn.filling, c.Block*c.IndexDim)
 		}
 	}
 	if g.ple != nil {
-		all = append(all, span{g.ple.past, (c.PLEConv - 1) * c.NGram * c.Streams * c.Hidden})
+		add(&g.ple.past, (c.PLEConv-1)*c.NGram*c.Streams*c.Hidden)
 	}
-	return all
+	if p := g.mtp; p != nil {
+		add(&p.layer.attn.filling, c.Block*c.IndexDim)
+		add(&p.tail, c.Streams*c.Hidden)
+	}
+	return list
+}
+
+// keeps is how many values that is.
+func (g *gpu) keeps() (n int) {
+	for _, x := range g.kept() {
+		n += x.n
+	}
+	return n
 }
 
 func (g *gpu) reset() error {
@@ -872,16 +903,7 @@ func (g *gpu) step(id int, want bool, streams []float32) error {
 			g.m.ple.lookup(c.word(id))
 			g.addPLE()
 		}
-		g.mix(&l.attnMix)
-		if l.lin != nil {
-			g.linear(l.lin)
-		} else {
-			g.attention(l.attn, turns, starts)
-		}
-		g.addOut()
-		g.mix(&l.moeMix)
-		g.experts(l)
-		g.addOut()
+		g.block(l, turns, starts)
 	}
 	g.pos++
 	if g.to < c.Layers {
@@ -890,22 +912,43 @@ func (g *gpu) step(id int, want bool, streams []float32) error {
 		}
 		return cuda.Download(streams, g.x)
 	}
-	if !want {
-		return s.Sync()
+	if want {
+		err = g.answerTo(&g.mixer, g.answer)
+	} else {
+		err = s.Sync()
 	}
-	return g.finish()
+	if err == nil && g.mtp != nil && g.batch != nil {
+		err = g.batch.follow([]int{id}, g.pos-1, g.x)
+	}
+	return err
 }
 
-// finish gives the logits after the token whose streams are in x.
-func (g *gpu) finish() error {
+// block runs one layer.
+func (g *gpu) block(l *gpuLayer, turns [3]cuda.Buf, starts cuda.Buf) {
+	g.mix(&l.attnMix)
+	if l.lin != nil {
+		g.linear(l.lin)
+	} else {
+		g.attention(l.attn, turns, starts)
+	}
+	g.addOut()
+	g.mix(&l.moeMix)
+	g.experts(l)
+	g.addOut()
+}
+
+// answerTo gives the logits after the token whose streams are in x, of the first len(logits) tokens.
+func (g *gpu) answerTo(h *gpuHyper, logits []float32) error {
 	c, s := g.c, g.s
-	g.mix(&g.mixer)
+	g.mix(h)
 	g.quantize(g.input, c.Hidden)
-	g.mul(&g.head, g.input, g.logits)
+	head := g.head
+	head.rows = len(logits)
+	g.mul(&head, g.input, g.logits)
 	if err := s.Sync(); err != nil {
 		return err
 	}
-	return cuda.Download(g.answer, g.logits)
+	return cuda.Download(logits, g.logits)
 }
 
 func (g *gpu) quantize(v gpuVec, n int) {
@@ -997,19 +1040,24 @@ func turnsFor(c *config, rows int) int { return 3 * (rows + rows/c.Block + 1) }
 // turn sends the spots of the next n tokens to the card: turns has all their times, then the rows and the columns, and
 // starts the spot of every index block's first token, of the blocks that these tokens end. Nothing may be running.
 func (g *gpu) turn(n int) (turns [3]cuda.Buf, starts cuda.Buf, err error) {
+	return g.turnAt(g.turns, g.pos, n)
+}
+
+// turnAt sends those from the position pos on to a place of the caller's.
+func (g *gpu) turnAt(to cuda.Buf, pos, n int) (turns [3]cuda.Buf, starts cuda.Buf, err error) {
 	x := make([]int32, 0, turnsFor(g.c, n))
 	for i := range turns {
-		turns[i] = g.turns + cuda.Buf(4*len(x))
-		for _, s := range g.spots[g.pos:][:n] {
+		turns[i] = to + cuda.Buf(4*len(x))
+		for _, s := range g.spots[pos:][:n] {
 			x = append(x, s[i])
 		}
 	}
-	first := g.pos / g.c.Block
-	starts = g.turns + cuda.Buf(4*len(x)) - cuda.Buf(12*first) // the kernel counts from the first block of all
-	for b := first; b < (g.pos+n)/g.c.Block; b++ {
+	first := pos / g.c.Block
+	starts = to + cuda.Buf(4*len(x)) - cuda.Buf(12*first) // the kernel counts from the first block of all
+	for b := first; b < (pos+n)/g.c.Block; b++ {
 		x = append(x, g.spots[b*g.c.Block][:]...)
 	}
-	return turns, starts, cuda.Upload(g.turns, x)
+	return turns, starts, cuda.Upload(to, x)
 }
 
 func (g *gpu) attention(t *gpuAttention, turns [3]cuda.Buf, starts cuda.Buf) {

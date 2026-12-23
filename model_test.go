@@ -371,7 +371,7 @@ func TestFused(t *testing.T) {
 		}
 	}
 	add("model.visual.pos_embed.weight", "F32", []int{1}, make([]byte, 4))
-	add("mtp.fc_hidden.weight", "F32", []int{1}, make([]byte, 4))
+	add("mtp.something_else.weight", "F32", []int{1}, make([]byte, 4))
 	text, _ := json.Marshal(header)
 	file := append(binary.LittleEndian.AppendUint64(nil, uint64(len(text))), text...)
 	fused := t.TempDir()

@@ -119,7 +119,12 @@ func (t *talk) step(ctx context.Context, id int) ([]float32, error) {
 	}
 	if e, ok := t.e.(checker); ok && t.drafts > 0 {
 		t.ids = append(t.ids, id)
-		if guess := t.copier.next(t.ids, t.drafts); len(guess) > 0 {
+		guess, err := t.guess(e, id)
+		if err != nil {
+			t.lost = true
+			return nil, err
+		}
+		if len(guess) > 0 {
 			n, err := e.check(append([]int{id}, guess...))
 			if err != nil {
 				t.lost = true
@@ -132,6 +137,19 @@ func (t *talk) step(ctx context.Context, id int) ([]float32, error) {
 		t.ids = t.ids[:len(t.ids)-1]
 	}
 	return t.feed(context.Background(), []int{id}, true)
+}
+
+// guess gives what may come after id, the last of ids: a copy if much is the same, or else what the model expects.
+func (t *talk) guess(e checker, id int) ([]int, error) {
+	guess := t.copier.next(t.ids, t.drafts)
+	if len(guess) >= sureCopy {
+		return guess, nil
+	}
+	own, err := e.guess(id, min(t.drafts, mostOwn))
+	if err != nil || len(own) > 0 {
+		return own, err
+	}
+	return guess, nil
 }
 
 // answer gives the logits at the end of ids, from the last check.

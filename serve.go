@@ -595,7 +595,7 @@ func serve(args []string) error {
 	pool := f.Int("pool", 0, "`tokens` of room for all conversations together (default half as much again as -size, or the same for one)")
 	size := f.Int("size", 131072, "`tokens` a conversation may have")
 	batch := f.Int("batch", 1024, "`tokens` of a prompt to read at once")
-	draft := f.Int("draft", mostDrafts, "how many `tokens` of a reply to guess at most, by copying, and check at once: the reply is the same without, but slower. 0 is for none")
+	draft := f.Int("draft", mostDrafts, "how many `tokens` of a reply to guess at most, and check at once, by copying and with the model's own guesser: the reply is the same without, but slower. 0 is for none")
 	pixels := f.Int("pixels", 1<<21, "the most `pixels` in a picture: a larger one is shrunk. A token is 1024 of them. 0 is for no pictures, and leaves 1.2 GB of the first card free")
 	name := f.String("model", "", "the model's `name` (default the folder's)")
 	ear := f.String("whisper", "", "the `folder` of a Whisper checkpoint, to transcribe speech with")
@@ -743,6 +743,9 @@ func (s *server) loadChat(dir, split string, size, pool, batch, count, pixels, d
 	m, err := load(dir)
 	if err != nil {
 		return nil, err
+	}
+	if draft == 0 {
+		m.mtp = nil
 	}
 	g, err := newGPUs(m, cards, layers, size, pool, false)
 	if err != nil {

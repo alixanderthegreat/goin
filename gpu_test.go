@@ -98,8 +98,7 @@ func makeModel(t *testing.T, seed uint64) string {
 	matrix("lm_head.weight", c.Vocab, c.Hidden, true)
 	hyper("model.hyper_connection_mixer.", false)
 	keys, values, heads := c.LinKeyHeads*c.LinKeyDim, c.LinValueHeads*c.LinValueDim, c.Heads*c.HeadDim
-	for i, kind := range c.LayerTypes {
-		at := "model.layers." + strconv.Itoa(i) + "."
+	layer := func(at, kind string) {
 		hyper(at+"attn_hyper_connection.", true)
 		hyper(at+"mlp_hyper_connection.", true)
 		if kind == "linear_attention" {
@@ -125,7 +124,7 @@ func makeModel(t *testing.T, seed uint64) string {
 			vector(a+"indexer.q_layernorm.weight", c.IndexDim, 0, 0.3)
 			vector(a+"indexer.k_layernorm.weight", c.IndexDim, 0, 0.3)
 		}
-		if c.PLELayers[0] == i+1 {
+		if at == "model.layers."+strconv.Itoa(c.PLELayers[0]-1)+"." {
 			p, n := at+"ple.", (c.NGram-1)*c.NGramHeads
 			const each = 25
 			var offsets, sizes []int64
@@ -154,6 +153,15 @@ func makeModel(t *testing.T, seed uint64) string {
 		matrix(at+"mlp.shared_expert.up_proj.weight", c.SharedDim, c.Hidden, true)
 		matrix(at+"mlp.shared_expert.down_proj.weight", c.Hidden, c.SharedDim, true)
 	}
+	for i, kind := range c.LayerTypes {
+		layer("model.layers."+strconv.Itoa(i)+".", kind)
+	}
+	matrix("mtp.fc_embedding.weight", c.Hidden, c.Hidden, false)
+	matrix("mtp.fc_hidden.weight", c.Hidden, c.Hidden, false)
+	vector("mtp.pre_fc_norm_embedding.weight", c.Hidden, 0, 0.3)
+	vector("mtp.pre_fc_norm_hidden.weight", streams, 0, 0.3)
+	layer("mtp.layers.0.", "indexed_attention")
+	hyper("mtp.hyper_connection_mixer.", false)
 	names, err := json.Marshal(header)
 	if err != nil {
 		t.Fatal(err)
