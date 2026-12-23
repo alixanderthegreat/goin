@@ -8,15 +8,41 @@ import (
 	"math"
 	"slices"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/alixanderthegreat/goin/cuda"
 )
 
-// gpus runs a model's steps on one or more cards, each with its own run of layers.
+// gpus is a model on one or more cards, each with its own run of layers. Its sequences run at the same time: while one
+// is on a card, another can be on the next.
 type gpus struct {
-	parts   []*gpu
+	parts []*gpu
+	rows  int // the most tokens in a batch, or 0
+	seqs  []*seq
+}
+
+// seq is a sequence on the cards. It shares nothing with the others but the weights and the pool that its keys and
+// values are in. Its methods must be called one at a time.
+type seq struct {
+	*gpus
+	at      []int // where each card is in it: they differ while batches are under way
+	own     []gpuSeq
+	recent  []int       // the n-gram table's tokens
+	table   []int32     // the page of the pool that each pageTokens tokens are in
+	pages   int         // how many of the table are set
 	row     []float32   // a token's streams on their way from one card to the next
 	streams [][]float32 // and a batch's: two buffers for every card
+	logits  []float32
+	stepped atomic.Int64 // when it last took a token alone, in Unix milliseconds
+}
+
+// gpuSeq is what a card holds of a sequence, but for the keys and values.
+type gpuSeq struct {
+	table  cuda.Buf
+	placed int           // how much of the table is on the card
+	layers [][2]cuda.Buf // past and state, or blocks and filling
+	ple    cuda.Buf
 }
 
 // gpu is one card's part. It takes the weights of a loaded model, and its n-gram table, which stays on the
@@ -34,9 +60,15 @@ type gpu struct {
 	err   error // the first failed allocation or upload
 
 	from, to int // its layers
-	size     int // tokens it has room for
-	pos      int
+	size     int // tokens it has room for in a sequence
+	pool     int // and in all of them
 	row      []float32
+
+	// The sequence it is at, which use sets.
+	mu     sync.Mutex
+	pos    int
+	table  cuda.Buf
+	answer []float32
 
 	layers []gpuLayer
 	mixer  gpuHyper
@@ -46,7 +78,6 @@ type gpu struct {
 	x, normed, low, up, inject, in, out, last cuda.Buf // named as in model
 	logits                                    cuda.Buf
 	input, linOut, attnOut                    gpuVec
-	table                                     cuda.Buf // where each 64 tokens' keys and values are: in order
 
 	mixed, convolved, z, a, b, rates, lq, lk, recalled cuda.Buf
 
@@ -103,9 +134,11 @@ type gpuPLE struct {
 
 const pageTokens = 64 // of the kernels' key and value cache
 
-// newGPUs copies m to the cards, with room for size tokens: layers[i] of its layers to cards[i]. m must not be
-// stepped while they are in use.
-func newGPUs(m *model, cards, layers []int, size int, exact bool) (*gpus, error) {
+func pagesOf(tokens int) int { return (tokens + pageTokens - 1) / pageTokens }
+
+// newGPUs copies m to the cards, layers[i] of its layers to cards[i]. A sequence can have size tokens, and all of them
+// pool. m must not be stepped while they are in use.
+func newGPUs(m *model, cards, layers []int, size, pool int, exact bool) (*gpus, error) {
 	if err := fits(m.c); err != nil {
 		return nil, err
 	}
@@ -119,10 +152,10 @@ func newGPUs(m *model, cards, layers []int, size int, exact bool) (*gpus, error)
 	if len(cards) != len(layers) || sum != m.c.Layers {
 		return nil, fmt.Errorf("%d layers on %d cards, the model has %d", sum, len(cards), m.c.Layers)
 	}
-	all := &gpus{row: make([]float32, m.c.Streams*m.c.Hidden)}
+	all := &gpus{}
 	from := 0
 	for i, card := range cards {
-		g, err := newGPU(m, card, from, from+layers[i], size, exact)
+		g, err := newGPU(m, card, from, from+layers[i], size, pool, exact)
 		if err != nil {
 			return nil, errors.Join(fmt.Errorf("card %d: %w", card, err), all.close())
 		}
@@ -138,21 +171,75 @@ func (a *gpus) close() (err error) {
 	return err
 }
 
-// reset forgets the sequence.
-func (a *gpus) reset() (err error) {
-	for _, g := range a.parts {
-		err = errors.Join(err, g.d.Do(g.reset))
+// open makes a sequence. It has no pages of the pool yet.
+func (a *gpus) open() (*seq, error) {
+	c := a.parts[0].c
+	q := &seq{gpus: a, at: make([]int, len(a.parts)), own: make([]gpuSeq, len(a.parts)), recent: make([]int, c.NGram),
+		table: make([]int32, a.parts[0].size/pageTokens), row: make([]float32, c.Streams*c.Hidden), logits: make([]float32, c.Vocab)}
+	if a.rows > 0 {
+		q.streams = make([][]float32, 2*len(a.parts))
+		for i := range q.streams {
+			q.streams[i] = make([]float32, a.rows*len(q.row))
+		}
 	}
-	return err
+	for i, g := range a.parts {
+		if err := g.d.Do(func() (err error) { q.own[i], err = g.newSeq(); return err }); err != nil {
+			return nil, err
+		}
+	}
+	a.seqs = append(a.seqs, q)
+	return q, q.reset()
 }
 
-// save gives a mark to go back to here with.
-func (a *gpus) save() (*mark, error) {
-	k := &mark{pos: a.parts[0].pos, state: make([][][]float32, len(a.parts))}
-	if p := a.parts[0].m.ple; p != nil {
-		k.recent = slices.Clone(p.recent)
+// place gives the sequence pages of the pool from the page at on, and takes those it had there.
+func (q *seq) place(at int, pages []int32) {
+	q.pages = at + copy(q.table[at:], pages)
+	for i := range q.own {
+		q.own[i].placed = min(q.own[i].placed, at)
 	}
-	err := a.each(func(i int, g *gpu) (err error) {
+}
+
+// placeAll is for a sequence that has the pool to itself.
+func (q *seq) placeAll() {
+	pages := make([]int32, len(q.table))
+	for i := range pages {
+		pages[i] = int32(i)
+	}
+	q.place(0, pages)
+}
+
+// on runs f on a card, with the sequence in place there.
+func (q *seq) on(i int, f func(g *gpu) error) error {
+	g := q.parts[i]
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.d.Do(func() error {
+		if err := g.use(q, i); err != nil {
+			return err
+		}
+		defer func() { q.at[i] = g.pos }()
+		return f(g)
+	})
+}
+
+// each runs f for every card at once.
+func (q *seq) each(f func(i int, g *gpu) error) error {
+	errs := make([]error, len(q.parts))
+	var all sync.WaitGroup
+	for i := range q.parts {
+		all.Go(func() { errs[i] = q.on(i, func(g *gpu) error { return f(i, g) }) })
+	}
+	all.Wait()
+	return errors.Join(errs...)
+}
+
+// reset forgets the sequence's tokens.
+func (q *seq) reset() error { return q.each(func(_ int, g *gpu) error { return g.reset() }) }
+
+// save gives a mark to go back to here with.
+func (q *seq) save() (*mark, error) {
+	k := &mark{pos: q.at[0], recent: slices.Clone(q.recent), state: make([][][]float32, len(q.parts))}
+	err := q.each(func(i int, g *gpu) (err error) {
 		k.state[i], err = g.save()
 		return err
 	})
@@ -163,45 +250,41 @@ func (a *gpus) save() (*mark, error) {
 }
 
 // restore goes back to where k was saved. The tokens before there must still be the ones that were.
-func (a *gpus) restore(k *mark) error {
-	if p := a.parts[0].m.ple; p != nil {
-		copy(p.recent, k.recent)
-	}
-	return a.each(func(i int, g *gpu) error { return g.restore(k.pos, k.state[i]) })
+func (q *seq) restore(k *mark) error {
+	copy(q.recent, k.recent)
+	return q.each(func(i int, g *gpu) error { return g.restore(k.pos, k.state[i]) })
 }
 
-// each runs f for every card at once.
-func (a *gpus) each(f func(i int, g *gpu) error) error {
-	errs := make([]error, len(a.parts))
-	var all sync.WaitGroup
-	for i, g := range a.parts {
-		all.Go(func() { errs[i] = g.d.Do(func() error { return f(i, g) }) })
+// room is an error if the sequence can't take n more tokens.
+func (q *seq) room(n int) error {
+	if have := min(q.pages*pageTokens, q.parts[0].size); n > have-q.at[0] {
+		return fmt.Errorf("no room for more than %d tokens", have)
 	}
-	all.Wait()
-	return errors.Join(errs...)
+	return nil
 }
 
 // step feeds one token. It gives the next token's logits if asked to, in a slice the next step reuses.
-func (a *gpus) step(id int, want bool) ([]float32, error) {
-	first := a.parts[0]
-	if id < 0 || id >= first.c.Vocab {
-		return nil, fmt.Errorf("token id %d is outside the vocabulary of %d", id, first.c.Vocab)
+func (q *seq) step(id int, want bool) ([]float32, error) {
+	if vocab := q.parts[0].c.Vocab; id < 0 || id >= vocab {
+		return nil, fmt.Errorf("token id %d is outside the vocabulary of %d", id, vocab)
 	}
-	if first.pos >= first.size {
-		return nil, fmt.Errorf("no room for more than %d tokens", first.size)
+	if err := q.room(1); err != nil {
+		return nil, err
 	}
-	for _, g := range a.parts {
-		if err := g.d.Do(func() error { return g.step(id, want, a.row) }); err != nil {
+	q.stepped.Store(time.Now().UnixMilli())
+	for i := range q.parts {
+		if err := q.on(i, func(g *gpu) error { return g.step(id, want, q.row) }); err != nil {
 			return nil, err
 		}
 	}
 	if !want {
 		return nil, nil
 	}
-	return first.m.logits, nil
+	return q.logits, nil
 }
 
 // batches makes prompts run up to rows tokens at a time, on the tensor cores if fast is set and the cards have them.
+// It is for the sequences opened after it.
 func (a *gpus) batches(rows int, fast bool) error {
 	for _, g := range a.parts {
 		if g.exact {
@@ -222,62 +305,70 @@ func (a *gpus) batches(rows int, fast bool) error {
 			return err
 		}
 	}
-	a.streams = make([][]float32, 2*len(a.parts))
-	for i := range a.streams {
-		a.streams[i] = make([]float32, rows*len(a.row))
-	}
+	a.rows = rows
 	return nil
 }
 
 // feed takes many tokens, and gives the logits after the last if asked to. When ctx ends it stops at the next batch,
 // with its error. n is how many tokens were taken; after any other error it isn't known what the cards hold.
-func (a *gpus) feed(ctx context.Context, ids []int, want bool) (logits []float32, n int, err error) {
-	first := a.parts[0]
+func (q *seq) feed(ctx context.Context, ids []int, want bool) (logits []float32, n int, err error) {
 	for _, id := range ids {
-		if id < 0 || id >= first.c.Vocab {
-			return nil, 0, fmt.Errorf("token id %d is outside the vocabulary of %d", id, first.c.Vocab)
+		if vocab := q.parts[0].c.Vocab; id < 0 || id >= vocab {
+			return nil, 0, fmt.Errorf("token id %d is outside the vocabulary of %d", id, vocab)
 		}
 	}
-	if len(ids) > first.size-first.pos {
-		return nil, 0, fmt.Errorf("no room for more than %d tokens", first.size)
+	if err := q.room(len(ids)); err != nil {
+		return nil, 0, err
 	}
-	if first.batch != nil && len(ids) > 1 {
-		if n, err = a.passes(ctx, ids, want); err != nil || !want {
+	if q.streams != nil && len(ids) > 1 {
+		if n, err = q.passes(ctx, ids, want); err != nil || !want {
 			return nil, n, err
 		}
-		return first.m.logits, n, nil
+		return q.logits, n, nil
 	}
 	for i, id := range ids {
 		if err := ctx.Err(); err != nil {
 			return nil, i, err
 		}
-		if logits, err = a.step(id, want && i == len(ids)-1); err != nil {
+		if logits, err = q.step(id, want && i == len(ids)-1); err != nil {
 			return nil, i, err
 		}
 	}
 	return logits, len(ids), nil
 }
 
+// besideRows is how many tokens a batch may have while another sequence makes a reply, which waits for it on every card.
+var besideRows = 256
+
+// most is how many tokens the next batch may have.
+func (q *seq) most() int {
+	for _, x := range q.seqs {
+		if x != q && time.Now().UnixMilli()-x.stepped.Load() < 1000 {
+			return min(q.rows, besideRows)
+		}
+	}
+	return q.rows
+}
+
 // passes runs ids in batches, every card on its own: while one is at a batch, the card before is at the next.
 // Only the first card heeds ctx: the others finish what it began, so all end at the same token.
-func (a *gpus) passes(ctx context.Context, ids []int, want bool) (taken int, err error) {
+func (q *seq) passes(ctx context.Context, ids []int, want bool) (taken int, err error) {
 	type pass struct {
 		ids     []int
 		want    bool
 		streams []float32
 	}
-	most := a.parts[0].batch.most
-	errs := make([]error, len(a.parts))
+	errs := make([]error, len(q.parts))
 	stop := make(chan struct{}) // closed at the first error
 	var once sync.Once
 	var all sync.WaitGroup
 	var in, back chan pass // from the card before, and its buffers back to it
-	for i, g := range a.parts {
+	for i := range q.parts {
 		var out, free chan pass
-		if i+1 < len(a.parts) {
+		if i+1 < len(q.parts) {
 			out, free = make(chan pass, 2), make(chan pass, 2)
 			for j := range 2 {
-				free <- pass{streams: a.streams[i*2+j]}
+				free <- pass{streams: q.streams[i*2+j]}
 			}
 		}
 		from, done := in, back
@@ -300,7 +391,7 @@ func (a *gpus) passes(ctx context.Context, ids []int, want bool) (taken int, err
 					if taken == len(ids) || ctx.Err() != nil {
 						return
 					}
-					x.ids = ids[taken:min(taken+most, len(ids))]
+					x.ids = ids[taken:min(taken+q.most(), len(ids))]
 					x.want = want && taken+len(x.ids) == len(ids)
 				}
 				if free != nil {
@@ -310,7 +401,7 @@ func (a *gpus) passes(ctx context.Context, ids []int, want bool) (taken int, err
 						return
 					}
 				}
-				err := g.d.Do(func() error { return g.batch.run(x.ids, x.want, x.streams, y.streams) })
+				err := q.on(i, func(g *gpu) error { return g.batch.run(x.ids, x.want, x.streams, y.streams) })
 				if err != nil {
 					errs[i] = err
 					once.Do(func() { close(stop) })
@@ -339,12 +430,12 @@ func (a *gpus) passes(ctx context.Context, ids []int, want bool) (taken int, err
 	return taken, nil
 }
 
-func newGPU(m *model, index, from, to, size int, exact bool) (*gpu, error) {
+func newGPU(m *model, index, from, to, size, pool int, exact bool) (*gpu, error) {
 	d, err := cuda.Open(index)
 	if err != nil {
 		return nil, err
 	}
-	g := &gpu{m: m, c: m.c, d: d, exact: exact, from: from, to: to, size: (size + pageTokens - 1) / pageTokens * pageTokens}
+	g := &gpu{m: m, c: m.c, d: d, exact: exact, from: from, to: to, size: pagesOf(size) * pageTokens, pool: pagesOf(pool) * pageTokens}
 	err = d.Do(func() error {
 		var err error
 		if g.k, err = d.Kernels(); err != nil {
@@ -354,10 +445,7 @@ func newGPU(m *model, index, from, to, size int, exact bool) (*gpu, error) {
 			return err
 		}
 		g.upload()
-		if g.err != nil {
-			return g.err
-		}
-		return g.reset()
+		return g.err
 	})
 	if err != nil {
 		return nil, errors.Join(err, d.Close())
@@ -534,15 +622,13 @@ func (g *gpu) upload() {
 			l.lin = &gpuLinear{
 				qkv: g.weight(t.qkv), z: g.weight(t.z), o: g.weight(t.o), a: g.plain(&t.a), b: g.plain(&t.b),
 				conv: g.conv(t.conv), rate: g.floats(t.rate), bias: g.floats(t.bias), scale: g.floats(t.scale),
-				past: g.alloc((c.LinConv - 1) * (2*keys + values)), state: g.alloc(values * c.LinKeyDim),
 			}
 		} else {
 			t := y.attn
 			l.attn = &gpuAttention{
 				q: g.weight(t.q), k: g.weight(t.k), v: g.weight(t.v), o: g.weight(t.o), index: g.plain(&t.index),
 				normQ: g.offsets(t.normQ), normK: g.offsets(t.normK), normIQ: g.offsets(t.normIQ), normIK: g.offsets(t.normIK),
-				keys: g.alloc(g.size * kv), values: g.alloc(g.size * kv),
-				blocks: g.alloc(blocks * c.IndexDim), filling: g.alloc(c.Block * c.IndexDim),
+				keys: g.alloc(g.pool * kv), values: g.alloc(g.pool * kv),
 			}
 		}
 		g.layers = append(g.layers, l)
@@ -553,7 +639,7 @@ func (g *gpu) upload() {
 	if p := m.ple; p != nil && c.PLELayers[0] > g.from && c.PLELayers[0] <= g.to {
 		g.ple = &gpuPLE{
 			key: g.plain(&p.key), value: g.plain(&p.value), normKey: g.offsets(p.normKey), normQuery: g.offsets(p.normQuery),
-			normConv: g.offsets(p.normConv), conv: g.conv(p.conv), past: g.alloc((c.PLEConv - 1) * c.NGram * streams),
+			normConv: g.offsets(p.normConv), conv: g.conv(p.conv),
 			found: g.alloc(c.PLEDim), keys: g.alloc(streams), queries: g.alloc(streams), values: g.alloc(c.Hidden),
 			gated: g.alloc(streams), normed: g.alloc(streams),
 		}
@@ -580,19 +666,55 @@ func (g *gpu) upload() {
 		wide[i] = math.Pow(c.Rope.Theta, -float64(2*i)/float64(c.rotaryDim))
 	}
 	g.indexFreq = g.alloc(2 * len(wide))
-	pages := make([]int32, g.size/pageTokens)
-	for i := range pages {
-		pages[i] = int32(i)
-	}
-	g.table = g.alloc(len(pages))
 
 	g.routed, g.noBias, g.picks, g.shares = g.alloc(c.Experts), g.floats(make([]float32, c.Experts)), g.alloc(c.Active), g.alloc(c.Active)
 	g.pairs, g.gates = g.alloc(c.Active*2*c.ExpertDim), g.alloc(c.Active*c.ExpertDim/4)
 	g.gateScales, g.gateWork = g.alloc(c.Active), g.alloc(c.Active*c.ExpertDim)
 	g.sharedPair, g.shared, g.sharedOut, g.sh = g.alloc(2*c.SharedDim), g.vec(c.SharedDim), g.alloc(c.Hidden), g.alloc(1)
 	if g.err == nil {
-		g.err = errors.Join(cuda.Upload(g.indexFreq, wide), cuda.Upload(g.table, pages))
+		g.err = cuda.Upload(g.indexFreq, wide)
 	}
+}
+
+// newSeq makes room for a sequence's own part.
+func (g *gpu) newSeq() (gpuSeq, error) {
+	c := g.c
+	keys, values := c.LinKeyHeads*c.LinKeyDim, c.LinValueHeads*c.LinValueDim
+	own := gpuSeq{table: g.alloc(g.size / pageTokens)}
+	for _, l := range g.layers {
+		if l.lin != nil {
+			own.layers = append(own.layers, [2]cuda.Buf{g.alloc((c.LinConv - 1) * (2*keys + values)), g.alloc(values * c.LinKeyDim)})
+		} else {
+			own.layers = append(own.layers, [2]cuda.Buf{g.alloc((g.size/c.Block + 1) * c.IndexDim), g.alloc(c.Block * c.IndexDim)})
+		}
+	}
+	if g.ple != nil {
+		own.ple = g.alloc((c.PLEConv - 1) * c.NGram * c.Streams * c.Hidden)
+	}
+	return own, g.err
+}
+
+// use puts a sequence in place: what the card runs next is its.
+func (g *gpu) use(q *seq, part int) error {
+	own := &q.own[part]
+	for i, x := range own.layers {
+		if l := &g.layers[i]; l.lin != nil {
+			l.lin.past, l.lin.state = x[0], x[1]
+		} else {
+			l.attn.blocks, l.attn.filling = x[0], x[1]
+		}
+	}
+	if g.ple != nil {
+		g.ple.past, g.m.ple.recent = own.ple, q.recent
+	}
+	g.table, g.pos, g.answer = own.table, q.at[part], q.logits
+	if own.placed < q.pages {
+		if err := cuda.Upload(g.table+cuda.Buf(4*own.placed), q.table[own.placed:q.pages]); err != nil {
+			return err
+		}
+		own.placed = q.pages
+	}
+	return nil
 }
 
 // span is n 32-bit values on the card.
@@ -710,7 +832,7 @@ func (g *gpu) finish() error {
 	if err := s.Sync(); err != nil {
 		return err
 	}
-	return cuda.Download(g.m.logits, g.logits)
+	return cuda.Download(g.answer, g.logits)
 }
 
 func (g *gpu) quantize(v gpuVec, n int) {

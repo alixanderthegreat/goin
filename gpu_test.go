@@ -216,9 +216,17 @@ func card(t *testing.T) int {
 	return index
 }
 
-func mustGPUs(t *testing.T, m *model, cards, layers []int, size int, exact bool) *gpus {
+// mustGPUs gives a sequence with a pool to itself. Its prompts are read in batches if rows isn't 0.
+func mustGPUs(t *testing.T, m *model, cards, layers []int, size int, exact bool, rows int, fast bool) *seq {
 	t.Helper()
-	g, err := newGPUs(m, cards, layers, size, exact)
+	q := mustSeqs(t, m, cards, layers, size, size, exact, rows, fast, 1)[0]
+	q.placeAll()
+	return q
+}
+
+func mustSeqs(t *testing.T, m *model, cards, layers []int, size, pool int, exact bool, rows int, fast bool, n int) (all []*seq) {
+	t.Helper()
+	g, err := newGPUs(m, cards, layers, size, pool, exact)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -227,7 +235,19 @@ func mustGPUs(t *testing.T, m *model, cards, layers []int, size int, exact bool)
 			t.Error(err)
 		}
 	})
-	return g
+	if rows > 0 {
+		if err := g.batches(rows, fast); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range n {
+		q, err := g.open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		all = append(all, q)
+	}
+	return all
 }
 
 // TestMakeModel checks the generated model on the CPU alone, so that it's tried on every machine.
@@ -253,7 +273,7 @@ func TestMakeModel(t *testing.T) {
 
 // gpuDiffers steps both engines through the same tokens. It gives the largest difference between their logits,
 // and how many positions have another first choice.
-func gpuDiffers(t *testing.T, g *gpus, cpu *model, ids []int) (worst float64, wrong int) {
+func gpuDiffers(t *testing.T, g *seq, cpu *model, ids []int) (worst float64, wrong int) {
 	t.Helper()
 	for i, id := range ids {
 		want := mustStep(t, cpu, id)
@@ -282,7 +302,7 @@ func TestGPU(t *testing.T) {
 	for seed, layers := range [][]int{{5}, {5}, {2, 3}, {1, 3, 1}} {
 		dir := makeModel(t, uint64(seed))
 		cards := slices.Repeat([]int{index}, len(layers))
-		g := mustGPUs(t, mustLoad(t, dir), cards, layers, 300, true)
+		g := mustGPUs(t, mustLoad(t, dir), cards, layers, 300, true, 0, false)
 		for round := range uint64(2) {
 			cpu := mustLoad(t, dir)
 			worst, wrong := gpuDiffers(t, g, cpu, testIDs(cpu.c, 300, 10*uint64(seed)+round))
@@ -317,7 +337,7 @@ func TestGPUBites(t *testing.T) {
 			binary.LittleEndian.PutUint32(b[at:], math.Float32bits(w+0.3))
 			return b
 		})
-		g := mustGPUs(t, mustLoad(t, dir), []int{index}, []int{5}, 100, true)
+		g := mustGPUs(t, mustLoad(t, dir), []int{index}, []int{5}, 100, true, 0, false)
 		worst, _ := gpuDiffers(t, g, cpu, testIDs(cpu.c, 100, 0))
 		t.Logf("%s: %.3g", name, worst)
 		if worst <= 10*tolerance {
@@ -333,7 +353,7 @@ func TestGPUQuantized(t *testing.T) {
 	for seed := range uint64(3) {
 		dir := makeModel(t, seed)
 		cpu := mustLoad(t, dir)
-		g := mustGPUs(t, mustLoad(t, dir), []int{index}, []int{5}, 300, false)
+		g := mustGPUs(t, mustLoad(t, dir), []int{index}, []int{5}, 300, false, 0, false)
 		var dot, a, b float64
 		same, n := 0, 300
 		for i, id := range testIDs(cpu.c, n, seed) {

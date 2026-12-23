@@ -13,12 +13,9 @@ func TestBatch(t *testing.T) {
 	for seed, layers := range [][]int{{5}, {5}, {2, 3}, {1, 3, 1}} {
 		dir := makeModel(t, uint64(seed))
 		cards := slices.Repeat([]int{index}, len(layers))
-		one := mustGPUs(t, mustLoad(t, dir), cards, layers, 640, false)
+		one := mustGPUs(t, mustLoad(t, dir), cards, layers, 640, false, 0, false)
 		for _, fast := range []bool{false, true} {
-			many := mustGPUs(t, mustLoad(t, dir), cards, layers, 640, false)
-			if err := many.batches(100, fast); err != nil {
-				t.Fatal(err)
-			}
+			many := mustGPUs(t, mustLoad(t, dir), cards, layers, 640, false, 100, fast)
 			for _, sizes := range [][]int{{2}, {3, 1, 5}, {7, 16, 17}, {64, 1}, {99, 100}, {250}} {
 				ids := testIDs(one.parts[0].c, 600, uint64(seed))
 				var worst, dot, a, b float64
@@ -51,7 +48,7 @@ func TestBatch(t *testing.T) {
 						t.Errorf("layers %v, fast batches of %v: cosine %v", layers, sizes, cosine)
 					}
 				}
-				for _, g := range []*gpus{one, many} {
+				for _, g := range []*seq{one, many} {
 					if err := g.reset(); err != nil {
 						t.Fatal(err)
 					}
