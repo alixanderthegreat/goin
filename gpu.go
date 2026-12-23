@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"slices"
 	"sync"
 
 	"github.com/alixanderthegreat/goin/cuda"
@@ -142,6 +143,41 @@ func (a *gpus) reset() (err error) {
 		err = errors.Join(err, g.d.Do(g.reset))
 	}
 	return err
+}
+
+// save gives a mark to go back to here with.
+func (a *gpus) save() (*mark, error) {
+	k := &mark{pos: a.parts[0].pos, state: make([][][]float32, len(a.parts))}
+	if p := a.parts[0].m.ple; p != nil {
+		k.recent = slices.Clone(p.recent)
+	}
+	err := a.each(func(i int, g *gpu) (err error) {
+		k.state[i], err = g.save()
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return k, nil
+}
+
+// restore goes back to where k was saved. The tokens before there must still be the ones that were.
+func (a *gpus) restore(k *mark) error {
+	if p := a.parts[0].m.ple; p != nil {
+		copy(p.recent, k.recent)
+	}
+	return a.each(func(i int, g *gpu) error { return g.restore(k.pos, k.state[i]) })
+}
+
+// each runs f for every card at once.
+func (a *gpus) each(f func(i int, g *gpu) error) error {
+	errs := make([]error, len(a.parts))
+	var all sync.WaitGroup
+	for i, g := range a.parts {
+		all.Go(func() { errs[i] = g.d.Do(func() error { return f(i, g) }) })
+	}
+	all.Wait()
+	return errors.Join(errs...)
 }
 
 // step feeds one token. It gives the next token's logits if asked to, in a slice the next step reuses.
@@ -535,23 +571,70 @@ func (g *gpu) upload() {
 	}
 }
 
-func (g *gpu) reset() error {
+// span is n 32-bit values on the card.
+type span struct {
+	at cuda.Buf
+	n  int
+}
+
+// kept lists what every token writes over: with pos and the table's recent tokens, all that a sequence leaves
+// on the card but the keys, values and index blocks. Those are by position, so cutting a sequence short leaves
+// the ones before the cut as they were.
+func (g *gpu) kept() (all []span) {
 	c := g.c
 	keys, values := c.LinKeyHeads*c.LinKeyDim, c.LinValueHeads*c.LinValueDim
 	for _, l := range g.layers {
 		if l.lin != nil {
-			g.s.Clear(l.lin.past, (c.LinConv-1)*(2*keys+values))
-			g.s.Clear(l.lin.state, values*c.LinKeyDim)
+			all = append(all, span{l.lin.past, (c.LinConv - 1) * (2*keys + values)}, span{l.lin.state, values * c.LinKeyDim})
+		} else {
+			all = append(all, span{l.attn.filling, c.Block * c.IndexDim})
 		}
 	}
 	if g.ple != nil {
-		g.s.Clear(g.ple.past, (c.PLEConv-1)*c.NGram*c.Streams*c.Hidden)
+		all = append(all, span{g.ple.past, (c.PLEConv - 1) * c.NGram * c.Streams * c.Hidden})
+	}
+	return all
+}
+
+func (g *gpu) reset() error {
+	for _, x := range g.kept() {
+		g.s.Clear(x.at, x.n)
+	}
+	if g.ple != nil {
 		for i := range g.m.ple.recent {
-			g.m.ple.recent[i] = c.eos[0]
+			g.m.ple.recent[i] = g.c.eos[0]
 		}
 	}
 	g.pos = 0
 	return g.s.Sync()
+}
+
+// save copies what the next token will write over to the host.
+func (g *gpu) save() (all [][]float32, err error) {
+	if err := g.s.Sync(); err != nil {
+		return nil, err
+	}
+	for _, x := range g.kept() {
+		values := make([]float32, x.n)
+		if err := cuda.Download(values, x.at); err != nil {
+			return nil, err
+		}
+		all = append(all, values)
+	}
+	return all, nil
+}
+
+func (g *gpu) restore(pos int, all [][]float32) error {
+	if err := g.s.Sync(); err != nil {
+		return err
+	}
+	for i, x := range g.kept() {
+		if err := cuda.Upload(x.at, all[i]); err != nil {
+			return err
+		}
+	}
+	g.pos = pos
+	return nil
 }
 
 // step runs the card's layers. The streams come from the card before and go to the one after through the host.
