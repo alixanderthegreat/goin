@@ -36,8 +36,9 @@ type batch struct {
 	shared                           gpuVec
 	pleFound, pleKey, pleVal, pleOut cuda.Buf
 	partRows                         int
-	undo                             *undo // set in a check
-	pending                          bool  // the last block's output is still to be added to the streams
+	turns                            cuda.Buf // the rows' spots
+	undo                             *undo    // set in a check
+	pending                          bool     // the last block's output is still to be added to the streams
 }
 
 const (
@@ -95,7 +96,7 @@ func (g *gpu) newBatch(rows int, fast bool) (*batch, error) {
 		b.pleFound, b.pleKey = g.alloc(rows*c.PLEDim), g.alloc(rows*streams)
 		b.pleVal, b.pleOut = g.alloc(rows*c.Hidden), g.alloc(rows*streams)
 	}
-	g.turns = g.alloc(turnsFor(c, rows)) // the small one stays: it is a few bytes
+	b.turns = g.alloc(turnsFor(c, rows))
 	if p := g.mtp; p != nil {
 		p.before, p.turns = g.alloc((rows+1)*streams), g.alloc(turnsFor(c, rows))
 	}
@@ -105,8 +106,19 @@ func (g *gpu) newBatch(rows int, fast bool) (*batch, error) {
 	return b, g.err
 }
 
-// run takes the next tokens. in is every row's streams from the card before, and out is for the card after.
-func (b *batch) run(ids []int, want bool, in, out []float32) error {
+// newSmall makes a batch of up to rows tokens that can run between two layers of b, with a step's bits. All that b still
+// needs after a layer, it has its own of. The rest they share.
+func (b *batch) newSmall(rows int) (*batch, error) {
+	c, small := b.c, *b
+	small.most, small.fast = rows, false
+	small.hyper, small.sub = b.alloc(rows*c.Streams*c.Hidden), b.alloc(rows*c.Hidden)
+	small.inj, small.turns = b.alloc(rows*c.Streams), b.alloc(turnsFor(c, rows))
+	return &small, b.err
+}
+
+// run takes the next tokens. in is every row's streams from the card before, and out is for the card after. rest, if there
+// is one, is called between layers: it may use the card, but for what is b's own.
+func (b *batch) run(ids []int, want bool, in, out []float32, rest func() error) error {
 	c, s := b.gpu.c, b.gpu.s
 	b.rows, b.start = len(ids), b.pos
 	n := c.Streams * c.Hidden
@@ -118,12 +130,17 @@ func (b *batch) run(ids []int, want bool, in, out []float32) error {
 	} else {
 		s.Upload(b.hyper, in[:b.rows*n])
 	}
-	turns, starts, err := b.turn(b.rows)
+	turns, starts, err := b.turnAt(b.turns, b.start, b.rows)
 	if err != nil {
 		return err
 	}
 	b.pending = false
 	for i := range b.layers {
+		if rest != nil && i > 0 {
+			if err := rest(); err != nil {
+				return err
+			}
+		}
 		l := &b.layers[i]
 		if b.undo != nil {
 			r := b.undo.layers[i]

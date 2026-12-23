@@ -59,13 +59,13 @@ func (g *gpu) newUndo(rows int) (*undo, error) {
 // check is run, with a step's bits, the logits after every row, and a way back.
 func (b *batch) check(u *undo, ids []int, in, out []float32) error {
 	b.gpu.s.Copy(u.kept, b.all, b.keeps())
-	was, fast := redo{b.mixed, b.lk, b.rates, b.iqk}, b.fast
-	b.undo, b.fast = u, false
+	was := redo{b.mixed, b.lk, b.rates, b.iqk}
+	b.undo = u
 	defer func() {
-		b.undo, b.fast = nil, fast
+		b.undo = nil
 		b.mixed, b.lk, b.rates, b.iqk = was.mixed, was.lk, was.rates, was.iqk
 	}()
-	return b.run(ids, false, in, out)
+	return b.run(ids, false, in, out, nil)
 }
 
 // keep goes back to before the last check's rows, and brings the state up to the end of the first n again. The keys,
@@ -98,7 +98,7 @@ func (b *batch) keep(u *undo, start, n int) error {
 }
 
 // drafts lets the sequences opened after it check up to rows tokens in one pass.
-func (a *gpus) drafts(rows int) { a.checks = min(rows, a.rows) }
+func (a *gpus) drafts(rows int) { a.checks = min(rows, a.rows, mostDrafts+1) }
 
 func (q *seq) check(ids []int) (n int, err error) {
 	at := q.at[0]
@@ -118,7 +118,7 @@ func (q *seq) check(ids []int) (n int, err error) {
 		if i+1 < len(q.parts) {
 			out = q.streams[2*i]
 		}
-		if err := q.on(i, func(g *gpu) error { return g.batch.check(q.own[i].undo, q.checked, in, out) }); err != nil {
+		if err := q.on(i, func(g *gpu) error { return g.small.check(q.own[i].undo, q.checked, in, out) }); err != nil {
 			return 0, err
 		}
 	}
@@ -141,7 +141,7 @@ func (q *seq) keep(n int) error {
 		copy(q.recent[1:], q.recent)
 		q.recent[0] = q.parts[0].c.word(id)
 	}
-	return q.each(func(i int, g *gpu) error { return g.batch.keep(q.own[i].undo, start, n) })
+	return q.each(func(i int, g *gpu) error { return g.small.keep(q.own[i].undo, start, n) })
 }
 
 // copier guesses that what followed the last few tokens before will follow them again: a reply often repeats a name, a

@@ -73,7 +73,7 @@ type gpu struct {
 	row      []float32
 
 	// The sequence it is at, which use sets.
-	mu     sync.Mutex
+	line   line
 	pos    int
 	table  cuda.Buf
 	all    cuda.Buf
@@ -103,7 +103,9 @@ type gpu struct {
 	sharedPair, sharedGateWork, sharedOut, sh cuda.Buf
 	shared                                    gpuVec
 
-	batch *batch // nil when it takes one token at a time
+	batch  *batch     // nil when it takes one token at a time
+	small  *batch     // for the few rows of a check, which may run between two layers of a batch
+	prompt sync.Mutex // for one batch at a time: another may not run while it lets others go first
 }
 
 // gpuMat is a matrix on the card: int4 codes with an f16 scale for every 32, or f32.
@@ -230,14 +232,30 @@ func (q *seq) placeAll() {
 // on runs f on a card, with the sequence in place there.
 func (q *seq) on(i int, f func(g *gpu) error) error {
 	g := q.parts[i]
-	g.mu.Lock()
-	defer g.mu.Unlock()
+	g.line.lock()
+	defer g.line.unlock()
 	return g.d.Do(func() error {
 		if err := g.use(q, i); err != nil {
 			return err
 		}
 		defer func() { q.at[i] = g.pos }()
 		return f(g)
+	})
+}
+
+// run runs a batch on a card. Whoever waits for the card meanwhile has it between two layers: a layer takes milliseconds,
+// and all of them so long that a reply would crawl.
+func (q *seq) run(i int, ids []int, want bool, in, out []float32) error {
+	g := q.parts[i]
+	g.prompt.Lock()
+	defer g.prompt.Unlock()
+	return q.on(i, func(g *gpu) error {
+		return g.batch.run(ids, want, in, out, func() error {
+			if g.line.yield() {
+				return g.use(q, i)
+			}
+			return nil
+		})
 	})
 }
 
@@ -367,7 +385,10 @@ func (a *gpus) batches(rows int, fast bool) error {
 				}
 				fast = err == nil
 			}
-			g.batch, err = g.newBatch(rows, fast)
+			if g.batch, err = g.newBatch(rows, fast); err != nil {
+				return err
+			}
+			g.small, err = g.batch.newSmall(min(rows, mostDrafts+1))
 			return err
 		})
 		if err != nil {
@@ -404,7 +425,8 @@ func (q *seq) feed(ctx context.Context, ids []int, want bool) (logits []float32,
 	return logits, len(ids), nil
 }
 
-// besideRows is how many tokens a batch may have while another sequence makes a reply, which waits for it on every card.
+// besideRows is how many tokens a batch may have while another sequence makes a reply, which waits for one of its layers
+// each time it needs a card. With more the reply loses more than the prompt gains.
 var besideRows = 256
 
 // most is how many tokens the next batch may have.
@@ -468,7 +490,7 @@ func (q *seq) passes(ctx context.Context, ids []int, want bool) (taken int, err 
 						return
 					}
 				}
-				err := q.on(i, func(g *gpu) error { return g.batch.run(x.ids, x.want, x.streams, y.streams) })
+				err := q.run(i, x.ids, x.want, x.streams, y.streams)
 				if err != nil {
 					errs[i] = err
 					once.Do(func() { close(stop) })
@@ -917,8 +939,8 @@ func (g *gpu) step(id int, want bool, streams []float32) error {
 	} else {
 		err = s.Sync()
 	}
-	if err == nil && g.mtp != nil && g.batch != nil {
-		err = g.batch.follow([]int{id}, g.pos-1, g.x)
+	if err == nil && g.mtp != nil && g.small != nil {
+		err = g.small.follow([]int{id}, g.pos-1, g.x)
 	}
 	return err
 }

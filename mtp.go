@@ -99,7 +99,7 @@ func (b *batch) follow(ids []int, start int, x cuda.Buf) error {
 // guess gives up to most tokens after id, which comes next. It stops where they are all right with a chance below least.
 // The sequence stays as it was: whatever it takes next writes over what the guesses left.
 func (g *gpu) guess(id, most int, least float64) (ids []int, err error) {
-	c, s, p, b := g.c, g.s, g.mtp, g.batch
+	c, s, p, b := g.c, g.s, g.mtp, g.small
 	n, h := c.Streams*c.Hidden, c.Hidden
 	filling, size := p.layer.attn.filling, c.Block*c.IndexDim
 	s.Copy(p.spare, filling, size)
@@ -166,7 +166,7 @@ func likeliest(logits []float32) (id int, chance float64) {
 func (q *seq) guess(id, most int) (ids []int, err error) {
 	at, last := q.at[0], len(q.parts)-1
 	most = min(most, q.pages*pageTokens-at, q.parts[0].size-at)
-	if q.parts[last].mtp == nil || q.parts[last].batch == nil || at == 0 || most <= 0 {
+	if q.parts[last].mtp == nil || q.parts[last].small == nil || at == 0 || most <= 0 {
 		return nil, nil
 	}
 	if err := q.lay(slices.Repeat([]int{id}, most)); err != nil { // any text takes the same places
