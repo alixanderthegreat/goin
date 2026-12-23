@@ -121,14 +121,14 @@ func TestTalk(t *testing.T) {
 	}{
 		{"the first", upTo(100), []int{10, 100}, 0},
 		{"longer", upTo(120), []int{120}, 100},
-		{"the same again", upTo(120), nil, 100},
+		{"the same again", upTo(120), nil, 120},
 		{"another end", other(130, 110), []int{105}, 100},
 		{"back past a mark", other(130, 104), nil, 100},
 		{"only the system prompt the same", other(50, 20), []int{0, 50, 99}, 10},
 		{"shorter than a mark", upTo(5), nil, 0},
 		{"nothing the same", other(30, 0), nil, 0},
 		{"one token", upTo(1), []int{1}, 0},
-		{"one token again", upTo(1), nil, 0},
+		{"one token again", upTo(1), nil, 1},
 	} {
 		e.fed = 0
 		logits, reused, err := k.read(t.Context(), x.ids, x.cuts...)
@@ -147,6 +147,25 @@ func TestTalk(t *testing.T) {
 	}
 	if _, _, err := k.read(t.Context(), upTo(9), 5, 3); err == nil {
 		t.Error("took cuts out of order")
+	}
+}
+
+// TestTalkRepeat asks the same again after a reply, which may spoil the logits it got, and with and without a mark at the end.
+func TestTalkRepeat(t *testing.T) {
+	e := newTape()
+	k := talkOf(t, e, 1<<16)
+	for i, x := range []struct {
+		cuts   []int
+		reused int
+	}{{[]int{20}, 0}, {[]int{20, 50}, 20}, {[]int{20, 50}, 50}, {nil, 50}} {
+		logits, reused, err := k.read(t.Context(), upTo(50), x.cuts...)
+		if err != nil || reused != x.reused || !slices.Equal(logits, logitsOf(upTo(50))) {
+			t.Fatalf("time %d: reused %d, want %d; error %v; or the logits are others", i, reused, x.reused, err)
+		}
+		clear(logits)
+		if got, err := k.step(t.Context(), 7); err != nil || !slices.Equal(got, logitsOf(append(upTo(50), 7))) {
+			t.Fatalf("time %d: a step went wrong, error %v", i, err)
+		}
 	}
 }
 

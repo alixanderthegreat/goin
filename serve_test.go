@@ -57,8 +57,8 @@ func (e *script) feed(ctx context.Context, ids []int, want bool) ([]float32, int
 	return logits, len(ids), nil
 }
 
-func (e *script) save() (*mark, error)  { return &mark{pos: e.pos}, nil }
-func (e *script) restore(k *mark) error { e.pos = k.pos; return nil }
+func (e *script) save() (*mark, error)  { return &mark{pos: e.pos, recent: []int{e.at}}, nil }
+func (e *script) restore(k *mark) error { e.pos, e.at = k.pos, k.recent[0]; return nil }
 func (e *script) reset() error          { e.pos = 0; return nil }
 func (e *script) show(p pictures) {
 	if p != nil {
@@ -203,7 +203,7 @@ func TestServe(t *testing.T) {
 				t.Errorf("usage %+v", *u)
 			}
 
-			// The same as a stream, which reads nothing of the prompt but its last token again.
+			// The same as a stream, which reads nothing of the prompt again.
 			status, body = post(t, h, "{"+hello+x.ask+`,"stream":true,"stream_options":{"include_usage":true}}`)
 			if status != 200 || !strings.HasSuffix(body, "data: [DONE]\n\n") {
 				t.Fatalf("status %d: %s", status, body)
@@ -240,7 +240,7 @@ func TestServe(t *testing.T) {
 			if usage == nil || usage.Usage.Completion != u.Completion || len(usage.Choices) != 0 {
 				t.Errorf("the stream's usage: %+v", usage)
 			}
-			if usage != nil && (usage.Usage.Details.Cached == 0 || usage.Usage.Details.Cached >= u.Prompt) {
+			if usage != nil && (usage.Usage.Details.Cached != u.Prompt) {
 				t.Errorf("the second request reused %d of %d", usage.Usage.Details.Cached, u.Prompt)
 			}
 			for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
