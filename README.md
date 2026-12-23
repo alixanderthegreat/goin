@@ -1,0 +1,164 @@
+# goin
+
+A model server for your own NVIDIA cards, in one Go binary: no Python, no cgo, no CUDA toolkit. It speaks OpenAI's API, so
+most tools that let you set the server's address can use it.
+
+It runs a few models, not any model:
+
+| For | Model | Endpoint |
+|---|---|---|
+| chat, tools and pictures | [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) | `/v1/chat/completions` |
+| speech to text | [Whisper](https://huggingface.co/openai/whisper-small), the multilingual ones | `/v1/audio/transcriptions` |
+| embeddings | [EmbeddingGemma 2](https://huggingface.co/google/embeddinggemma-2) | `/v1/embeddings` |
+| reranking | [Qwen3-Reranker-0.6B](https://huggingface.co/Qwen/Qwen3-Reranker-0.6B) | `/v1/systemone` |
+
+It reads the original checkpoints from Hugging Face, not GGUF files. If you want another chat model,
+[llama.cpp](https://github.com/ggml-org/llama.cpp) runs far more of them.
+
+## What you need
+
+- **Linux on x86-64**, with NVIDIA's driver. That is all goin has been run on. It was made with driver 620.
+- **An RTX 30 series card or newer** (Ampere). Pictures and Whisper need its tensor cores.
+- **For chat, about 21 GB on the cards.** It has been run on two 16 GB cards. One 24 GB card may do with a small `-size` and
+  `-pixels 0`, but nobody has tried.
+- **For chat, 140 GB of disk**: 114 GB for the checkpoint and 24 GB for the packed copy.
+- **Go 1.27**, to build it. An older Go, from 1.21 on, fetches that by itself.
+
+Whisper, the embedder and the reranker are small: all three together take 3.4 GB of a card, with Whisper large-v3-turbo.
+
+## Install
+
+```sh
+go install github.com/alixanderthegreat/goin@latest
+```
+
+This puts `goin` in `~/go/bin`. To see that it works, before you download anything large and without a card, run the tiny model
+that the tests use:
+
+```sh
+git clone https://github.com/alixanderthegreat/goin
+goin run goin/testdata/shapes 5 1 2 3
+```
+
+It prints `118 49 31 89 100`. The model is random numbers, so they mean nothing, but they are the right ones.
+
+## Start small: speech to text
+
+This is a 1 GB download, and a quick way to see goin use your card. `hf` is
+[Hugging Face's command line](https://huggingface.co/docs/huggingface_hub/guides/cli).
+
+```sh
+hf download openai/whisper-small config.json generation_config.json tokenizer.json model.safetensors --local-dir whisper-small
+goin serve -whisper whisper-small
+```
+
+Then, from another terminal, with a 16 kHz WAV file:
+
+```sh
+curl http://127.0.0.1:11435/v1/audio/transcriptions -F model=whisper-small -F file=@speech.wav
+```
+
+`ffmpeg -i anything.mp3 -ar 16000 -ac 1 speech.wav` makes one.
+
+## Chat
+
+**1. Get the model.** 114 GB:
+
+```sh
+hf download Qwen/Qwen4-35B-A3B --local-dir Qwen4-35B-A3B
+```
+
+**2. Pack it**, once. This turns the weights into the 4-bit form that goes on the cards, so that goin needn't do it at every start:
+
+```sh
+goin pack Qwen4-35B-A3B Qwen4-35B-A3B.goin
+```
+
+Keep the original, beside the packed one: a large table of it is still read from there.
+
+**3. Serve it.** The model has 40 layers, and `-gpus` says how many go on each card:
+
+```sh
+goin serve -gpus 20,20 -model qwen4 Qwen4-35B-A3B.goin
+```
+
+It is ready when it says `goin serving on 127.0.0.1:11435`.
+
+**4. Ask it something:**
+
+```sh
+curl http://127.0.0.1:11435/v1/chat/completions -d '{
+  "model": "qwen4",
+  "messages": [{"role": "user", "content": "Say hello."}]
+}'
+```
+
+If the cards run out of memory, give it less to hold: `-pixels 0` does without pictures and saves 1.2 GB on the first card;
+`-talks 1` holds one conversation, not two; and `-size 32768` makes the longest one shorter. `goin serve -h` lists every flag.
+
+## With Gordi
+
+[Gordi](https://github.com/alixanderthegreat/gordi) is a coding assistant for the terminal. With goin running as above, put this in
+`~/.config/gordi/config.json`:
+
+```json
+{
+  "base_url": "http://127.0.0.1:11435/v1",
+  "api_key": "none",
+  "model": "qwen4",
+  "context_window": 131072
+}
+```
+
+`context_window` is goin's `-size`: change them together. `gordi doctor` tells you whether it can reach the model.
+
+## Serve other machines
+
+By default only your own machine can reach goin. It refuses to listen any wider without a key, which callers then send as a bearer
+token (Gordi's `api_key`):
+
+```sh
+export GOIN_API_KEY=$(openssl rand -hex 32)
+goin serve -addr 0.0.0.0:11435 -gpus 20,20 -model qwen4 Qwen4-35B-A3B.goin
+```
+
+It speaks plain HTTP, so keep it on a network you trust, or behind something that does TLS.
+
+## How fast
+
+Qwen4-35B-A3B on two RTX 5060 Ti with 16 GB each, 20 layers on each:
+
+| | |
+|---|---|
+| A reply | about 94 tokens a second |
+| Two replies at once | about 94 each |
+| Reading a prompt | about 2,600 tokens a second |
+| The next turn of a conversation | reads only what is new |
+
+## What it doesn't do
+
+- **Chat:** no `response_format`, forced tool, log probabilities or penalties; it answers those with an error, not by ignoring
+  them. To hold an answer to a form, send a `grammar` in llama.cpp's GBNF.
+- **Pictures:** PNG, JPEG and GIF, in a `data:` URL. It fetches nothing from the web.
+- **Speech:** 16 kHz WAV only; no streaming, translation or subtitles.
+- **Embeddings:** text only, up to 513 tokens each.
+
+## When it doesn't start
+
+| It says | It means |
+|---|---|
+| `no NVIDIA driver: libcuda.so.1 …` | the driver isn't installed, or a container can't see it |
+| `… is open to other machines: set GOIN_API_KEY` | see [Serve other machines](#serve-other-machines) |
+| `tiktoken.model: no such file` or `unsupported: …` | the folder isn't one of the models above, is a quantized copy, or didn't download whole |
+
+## Test
+
+```sh
+go test ./...
+GOIN_TEST_GPU=0 go test ./...   # on card 0 too
+```
+
+## License
+
+Apache-2.0. The kernels are mostly [goinfer](https://github.com/townsendmerino/goinfer)'s, by Francis Townsend-Merino, under the MIT
+license, and the model code follows Hugging Face's Transformers. [NOTICE](NOTICE) has the details.
