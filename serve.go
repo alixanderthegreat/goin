@@ -112,14 +112,14 @@ type request struct {
 	MinP           *float64        `json:"min_p"`
 	Seed           *uint64         `json:"seed"`
 	Stop           json.RawMessage `json:"stop"`
+	Grammar        string          `json:"grammar"` // what the answer has to follow, in GBNF
 	Template       struct {
 		Thinking *bool  `json:"enable_thinking"`
 		Effort   string `json:"reasoning_effort"`
 	} `json:"chat_template_kwargs"`
 
 	// What this server doesn't do. It says so, as an answer that ignored them could pass for a right one.
-	N              *int            `json:"n"`
-	Grammar        json.RawMessage `json:"grammar"`
+	N              *int `json:"n"`
 	ResponseFormat *struct {
 		Type string `json:"type"`
 	} `json:"response_format"`
@@ -139,6 +139,7 @@ type order struct {
 	think   int // of which reasoning
 	stops   []string
 	sampler sampler
+	grammar *grammar
 }
 
 func (s *server) prepare(body io.Reader) (*order, error) {
@@ -158,8 +159,6 @@ func (s *server) prepare(body io.Reader) (*order, error) {
 	switch {
 	case q.N != nil && *q.N != 1:
 		return nil, badRequest("n: only one choice is supported")
-	case given(q.Grammar):
-		return nil, badRequest("grammar isn't supported")
 	case q.ResponseFormat != nil && q.ResponseFormat.Type != "" && q.ResponseFormat.Type != "text":
 		return nil, badRequest("response_format %q isn't supported", q.ResponseFormat.Type)
 	case given(q.ToolChoice) && choice != `"auto"` && choice != `"none"`:
@@ -173,6 +172,15 @@ func (s *server) prepare(body io.Reader) (*order, error) {
 	}
 	if choice == `"none"` {
 		q.Tools = nil
+	}
+	if q.Grammar != "" {
+		if len(q.Tools) > 0 {
+			return nil, badRequest("a grammar and tools aren't supported together")
+		}
+		var err error
+		if q.grammar, err = parseGrammar(q.Grammar); err != nil {
+			return nil, badRequest("grammar: %v", err)
+		}
 	}
 	if q.Thinking == nil {
 		q.Thinking = q.Template.Thinking
@@ -366,20 +374,42 @@ func (s *server) run(ctx context.Context, q *order, a *answer, out *stream) erro
 			out.say(d, len(a.calls)-1)
 		}
 	}
+	// A grammar is for the answer. The reasoning before it is free, but can't be the end.
+	var held *constraint
+	var allow func(id int) bool
+	if q.grammar != nil {
+		held = s.t.constrain(q.grammar)
+		allow = func(id int) bool {
+			if r.thinking {
+				return !s.t.ending(id)
+			}
+			return held.allows(id)
+		}
+	}
 	for {
-		id := q.sampler.pick(logits)
+		id := q.sampler.pick(logits, allow)
+		if held != nil && held.m.err != nil {
+			return badRequest("grammar: %v", held.m.err)
+		}
+		if id < 0 {
+			return errors.New("no token can be picked")
+		}
 		if r.thinking && a.thought >= q.think {
 			id = s.t.special[thinkClose]
 		}
 		if a.made++; a.made == 1 {
 			a.answered = time.Now()
 		}
+		answering := !r.thinking
 		d := r.add(id)
 		say(d, r.done)
 		if r.thinking {
 			a.thought++
 		}
-		if r.done || cut.hit {
+		if held != nil && answering {
+			held.add(id)
+		}
+		if r.done || cut.hit || held != nil && !r.thinking && held.m.done(held.at) {
 			a.finish = "stop"
 			break
 		}

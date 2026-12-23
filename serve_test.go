@@ -156,6 +156,12 @@ func TestServe(t *testing.T) {
 		{name: "a budget", says: strings.Repeat("!", 40), ask: `,"thinking_token_budget":3,"max_tokens":8`, finish: "length", made: 8, thought: 3},
 		{name: "a budget of nothing", says: "?" + strings.Repeat("!", 9), ask: `,"thinking_token_budget":0,"max_tokens":3`, finish: "length", made: 3},
 		{name: "room to answer", says: strings.Repeat("? ", 40), ask: `,"max_tokens":8`, finish: "length", made: 8, thought: 6},
+		{name: "a grammar", says: "0<|im_end|>", ask: `,"temperature":0,"chat_template_kwargs":{"enable_thinking":false},"grammar":"root ::= [0-9] \"!\""`,
+			content: "0!", finish: "stop", made: 2},
+		{name: "a grammar after thought", says: "hm<|im_end|></think>0<|im_end|>", ask: `,"temperature":0,"max_tokens":40,"thinking_token_budget":4,"grammar":"root ::= [0-9] \"!\"?"`,
+			reasoning: "hm!", content: "0", finish: "stop"},
+		{name: "a grammar and a limit", says: "7", ask: `,"temperature":0,"max_tokens":2,"chat_template_kwargs":{"enable_thinking":false},"grammar":"root ::= [0-9] \"!\"{9}"`,
+			content: "7!", finish: "length", made: 2},
 	} {
 		t.Run(x.name, func(t *testing.T) {
 			h, _, _, out := testServer(t, x.says)
@@ -241,20 +247,22 @@ func TestServeRefuses(t *testing.T) {
 		status int
 		body   string
 	}{
-		"not JSON":     {400, `{`},
-		"no messages":  {400, `{}`},
-		"model":        {404, `{"model":"other",` + hello + `}`},
-		"grammar":      {400, `{` + hello + `,"grammar":"root ::= \"a\""}`},
-		"format":       {400, `{` + hello + `,"response_format":{"type":"json_object"}}`},
-		"choice":       {400, `{` + hello + `,"tool_choice":"required"}`},
-		"n":            {400, `{` + hello + `,"n":2}`},
-		"temperature":  {400, `{` + hello + `,"temperature":-1}`},
-		"max_tokens":   {400, `{` + hello + `,"max_tokens":0}`},
-		"budget":       {400, `{` + hello + `,"thinking_token_budget":-1}`},
-		"stop":         {400, `{` + hello + `,"stop":[""]}`},
-		"penalty":      {400, `{` + hello + `,"presence_penalty":0.5}`},
-		"too long":     {400, `{"messages":[{"role":"user","content":"` + strings.Repeat("a b ", 2000) + `"}]}`},
-		"all the same": {200, `{"model":"test/model",` + hello + `,"grammar":"","n":1,"tool_choice":"auto","response_format":{"type":"text"},"stop":null,"logprobs":false}`},
+		"not JSON":          {400, `{`},
+		"no messages":       {400, `{}`},
+		"model":             {404, `{"model":"other",` + hello + `}`},
+		"grammar":           {400, `{` + hello + `,"grammar":"root ::= \"a"}`},
+		"grammar type":      {400, `{` + hello + `,"grammar":{}}`},
+		"grammar and tools": {400, `{` + hello + `,"grammar":"root ::= \"a\"","tools":[{"type":"function","function":{"name":"f"}}]}`},
+		"format":            {400, `{` + hello + `,"response_format":{"type":"json_object"}}`},
+		"choice":            {400, `{` + hello + `,"tool_choice":"required"}`},
+		"n":                 {400, `{` + hello + `,"n":2}`},
+		"temperature":       {400, `{` + hello + `,"temperature":-1}`},
+		"max_tokens":        {400, `{` + hello + `,"max_tokens":0}`},
+		"budget":            {400, `{` + hello + `,"thinking_token_budget":-1}`},
+		"stop":              {400, `{` + hello + `,"stop":[""]}`},
+		"penalty":           {400, `{` + hello + `,"presence_penalty":0.5}`},
+		"too long":          {400, `{"messages":[{"role":"user","content":"` + strings.Repeat("a b ", 2000) + `"}]}`},
+		"all the same":      {200, `{"model":"test/model",` + hello + `,"grammar":"","n":1,"tool_choice":"auto","response_format":{"type":"text"},"stop":null,"logprobs":false}`},
 	} {
 		status, body := post(t, h, x.body)
 		var e struct{ Error struct{ Message string } }
@@ -372,7 +380,7 @@ func TestSampler(t *testing.T) {
 		const n = 4000
 		drawn := map[int]int{}
 		for range n {
-			drawn[s.pick(logits)]++
+			drawn[s.pick(logits, nil)]++
 		}
 		sum := 0.0
 		for _, id := range x.want {
