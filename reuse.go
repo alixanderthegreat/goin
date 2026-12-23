@@ -12,6 +12,7 @@ type mark struct {
 	pos    int
 	recent []int         // the n-gram table's tokens
 	state  [][][]float32 // by card, then buffer
+	logits []float32     // after the last token, if a request ended here: the same request again needs no more
 }
 
 // engine is what a talk needs of a seq.
@@ -75,9 +76,14 @@ func (t *talk) read(ctx context.Context, ids []int, cuts ...int) (logits []float
 		if err = t.mark(); err != nil {
 			return nil, 0, err
 		}
+		if logits != nil { // cut is the end
+			t.marks[len(t.marks)-1].logits = slices.Clone(logits)
+		}
 	}
 	if len(t.ids) < len(ids) {
 		logits, err = t.feed(ctx, ids[len(t.ids):], true)
+	} else if reused == len(ids) {
+		logits = slices.Clone(t.marks[len(t.marks)-1].logits)
 	}
 	return logits, reused, err
 }
@@ -95,8 +101,8 @@ func (t *talk) step(ctx context.Context, id int) ([]float32, error) {
 	return t.feed(context.Background(), []int{id}, true)
 }
 
-// rewind goes back as little as it can to where the talk is a start of ids, short of all of it: the last token
-// must be read for its logits. It gives the length left.
+// rewind goes back as little as it can to where the talk is a start of ids. That is all of it only at a mark with the
+// logits: without them the last token must be read. It gives the length left.
 func (t *talk) rewind(ids []int) (int, error) {
 	n := t.reusable(ids)
 	if n > 0 && n == len(t.ids) && !t.moved {
@@ -124,8 +130,14 @@ func (t *talk) reusable(ids []int) int {
 		return 0
 	}
 	same := 0
-	for same < min(len(t.ids), len(ids)-1) && t.ids[same] == ids[same] {
+	for same < min(len(t.ids), len(ids)) && t.ids[same] == ids[same] {
 		same++
+	}
+	if same == len(ids) {
+		if slices.ContainsFunc(t.marks, func(k *mark) bool { return k.pos == same && k.logits != nil }) {
+			return same
+		}
+		same--
 	}
 	if same == len(t.ids) && !t.moved {
 		return same

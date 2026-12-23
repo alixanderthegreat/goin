@@ -57,8 +57,8 @@ func (e *script) feed(ctx context.Context, ids []int, want bool) ([]float32, int
 	return logits, len(ids), nil
 }
 
-func (e *script) save() (*mark, error)  { return &mark{pos: e.pos}, nil }
-func (e *script) restore(k *mark) error { e.pos = k.pos; return nil }
+func (e *script) save() (*mark, error)  { return &mark{pos: e.pos, recent: []int{e.at}}, nil }
+func (e *script) restore(k *mark) error { e.pos, e.at = k.pos, k.recent[0]; return nil }
 func (e *script) reset() error          { e.pos = 0; return nil }
 func (e *script) show(p pictures) {
 	if p != nil {
@@ -148,6 +148,9 @@ const hello = `"messages":[{"role":"system","content":"Be brief."},{"role":"user
 // requestLine is what the log's readers let through: a line of any other form is dropped.
 var requestLine = regexp.MustCompile(`^request: (POST|GET) /v1/[a-z/]+ model=[A-Za-z0-9._/-]+ status=[0-9]{3}( [a-z_]+=([A-Za-z0-9/._:,<>()-]*|"[A-Za-z0-9 ,._=<>/()-]{0,160}"))*$`)
 
+// chartLine is how the dashboards read a chat's line.
+var chartLine = regexp.MustCompile(`model=[^ ]+ status=200 prompt_tokens=[0-9]+ completion_tokens=[0-9]+ ttft=[0-9]+ms total=[0-9]+ms reused=[0-9]+ `)
+
 func TestServe(t *testing.T) {
 	const call = "<tool_call>\n<function=look>\n<parameter=at>\n7\n</parameter>\n</function>\n</tool_call>"
 	for _, x := range []struct {
@@ -203,7 +206,7 @@ func TestServe(t *testing.T) {
 				t.Errorf("usage %+v", *u)
 			}
 
-			// The same as a stream, which reads nothing of the prompt but its last token again.
+			// The same as a stream, which reads nothing of the prompt again.
 			status, body = post(t, h, "{"+hello+x.ask+`,"stream":true,"stream_options":{"include_usage":true}}`)
 			if status != 200 || !strings.HasSuffix(body, "data: [DONE]\n\n") {
 				t.Fatalf("status %d: %s", status, body)
@@ -240,11 +243,11 @@ func TestServe(t *testing.T) {
 			if usage == nil || usage.Usage.Completion != u.Completion || len(usage.Choices) != 0 {
 				t.Errorf("the stream's usage: %+v", usage)
 			}
-			if usage != nil && (usage.Usage.Details.Cached == 0 || usage.Usage.Details.Cached >= u.Prompt) {
+			if usage != nil && (usage.Usage.Details.Cached != u.Prompt) {
 				t.Errorf("the second request reused %d of %d", usage.Usage.Details.Cached, u.Prompt)
 			}
 			for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
-				if !requestLine.MatchString(line) {
+				if !requestLine.MatchString(line) || !chartLine.MatchString(line) {
 					t.Errorf("log line %q", line)
 				}
 			}
