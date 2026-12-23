@@ -115,6 +115,9 @@ func (t *tokenizer) piece(id int) string {
 	return t.names[id]
 }
 
+// ending tells whether a token is one that ends a reply.
+func (t *tokenizer) ending(id int) bool { return id == t.special[imEnd] || id == t.special[endOfText] }
+
 func inWord(r rune) bool { return unicode.IsLetter(r) || unicode.IsMark(r) }
 
 // next gives the length of the first piece of s. It stands for the reference's pattern, whose first alternative

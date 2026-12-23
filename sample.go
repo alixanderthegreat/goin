@@ -22,9 +22,19 @@ type choice struct {
 	share float64
 }
 
-func (s *sampler) pick(logits []float32) int {
+// pick gives a token that allow takes, or -1 if there is none. A nil allow takes them all.
+func (s *sampler) pick(logits []float32, allow func(id int) bool) int {
+	if allow == nil {
+		allow = func(int) bool { return true }
+	}
 	if s.temperature <= 0 {
-		return argmax(logits)
+		best := -1
+		for id, x := range logits {
+			if (best < 0 || x > logits[best]) && allow(id) {
+				best = id
+			}
+		}
+		return best
 	}
 	k := s.topK
 	if k <= 0 || k > len(logits) {
@@ -34,13 +44,15 @@ func (s *sampler) pick(logits []float32) int {
 	best := s.best[:0]
 	if k > 256 {
 		for id, x := range logits {
-			best = append(best, choice{id: id, logit: x})
+			if allow(id) {
+				best = append(best, choice{id: id, logit: x})
+			}
 		}
 		slices.SortFunc(best, before)
-		best = best[:k]
+		best = best[:min(k, len(best))]
 	} else {
 		for id, x := range logits {
-			if len(best) == k && x <= best[k-1].logit {
+			if len(best) == k && x <= best[k-1].logit || !allow(id) {
 				continue
 			}
 			c := choice{id: id, logit: x}
@@ -52,6 +64,9 @@ func (s *sampler) pick(logits []float32) int {
 		}
 	}
 	s.best = best
+	if len(best) == 0 {
+		return -1
+	}
 	sum := 0.0
 	for i := range best {
 		best[i].share = math.Exp(float64(best[i].logit-best[0].logit) / s.temperature)
