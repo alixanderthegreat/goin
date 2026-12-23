@@ -234,9 +234,12 @@ func (q *seq) placeAll() {
 }
 
 // on runs f on a card, with the sequence in place there.
-func (q *seq) on(i int, f func(g *gpu) error) error {
+func (q *seq) on(i int, f func(g *gpu) error) error { return q.onFor(0, i, f) }
+
+// onFor is on for so much work: 0 for what takes only a moment.
+func (q *seq) onFor(work, i int, f func(g *gpu) error) error {
 	g := q.parts[i]
-	g.line.lock()
+	g.line.lock(work)
 	defer g.line.unlock()
 	return g.d.Do(func() error {
 		if err := g.use(q, i); err != nil {
@@ -247,12 +250,13 @@ func (q *seq) on(i int, f func(g *gpu) error) error {
 	})
 }
 
-// run runs a batch on a card. Whoever waits for the card meanwhile has it between two layers: a layer takes milliseconds,
-// and all of them so long that a reply would crawl, and a short prompt wait.
+// run runs a batch on a card. A reply or a shorter prompt that waits for the card meanwhile has it between two layers: a
+// layer takes milliseconds, and all of them so long that a reply would crawl. A longer prompt has to wait for the batch.
 func (q *seq) run(i int, ids []int, want bool, in, out []float32) error {
-	return q.on(i, func(g *gpu) error {
+	left := int(q.left.Load())
+	return q.onFor(left, i, func(g *gpu) error {
 		return q.own[i].batch.run(ids, want, in, out, func() error {
-			if g.line.yield() {
+			if g.line.yield(left) {
 				return g.use(q, i)
 			}
 			return nil

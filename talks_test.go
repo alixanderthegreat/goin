@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math/rand/v2"
+	"runtime"
 	"slices"
 	"sync"
 	"testing"
@@ -149,11 +150,16 @@ func TestTalksRandom(t *testing.T) {
 	saved, full, gone := 0, 0, 0
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
+	missing := func() bool { // something that is a matter of timing hasn't happened yet
+		mu.Lock()
+		defer mu.Unlock()
+		return saved == 0 || full == 0 || gone == 0
+	}
 	for who := range 6 {
 		all.Go(func() {
 			r := rand.New(rand.NewPCG(uint64(who), 5))
 			ids := idsFrom(who*1e6, 100)
-			for range 400 {
+			for i := 0; i < 400 || missing(); i++ {
 				ids = slices.Clone(ids[:1+r.IntN(len(ids))])
 				for range r.IntN(500) {
 					ids = append(ids, who*1e6+r.IntN(3))
@@ -170,6 +176,9 @@ func TestTalksRandom(t *testing.T) {
 				}
 				logits, reused, err := k.read(own, ids, r.IntN(len(ids)+1), len(ids))
 				for err == nil && len(ids) < size && r.IntN(150) != 0 {
+					if r.IntN(20) == 0 {
+						runtime.Gosched() // so that they meet on one processor too
+					}
 					next := who*1e6 + r.IntN(3)
 					if logits, err = k.step(own, next); err == nil {
 						ids = append(ids, next)
@@ -199,7 +208,7 @@ func TestTalksRandom(t *testing.T) {
 	all.Wait()
 	whole(t, a)
 	t.Logf("%d tokens reused; %d replies ended for want of room, %d callers left", saved, full, gone)
-	if saved == 0 || full == 0 || gone == 0 {
+	if missing() {
 		t.Error("something never happened")
 	}
 }

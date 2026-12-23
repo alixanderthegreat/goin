@@ -12,31 +12,34 @@ func TestLine(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var l line
 		var order []int
-		l.lock()
-		if l.yield() {
+		l.lock(9)
+		if l.yield(9) {
 			t.Error("yielded to nobody")
 		}
-		for i := range 5 {
+		for i, work := range []int{0, 5, 0, 7} {
 			go func() {
-				l.lock()
+				l.lock(work)
 				order = append(order, i)
-				if i == 1 && !l.yield() { // goes behind the others
-					t.Error("didn't yield")
+				if yielded := l.yield(work); yielded != (i == 1 || i == 3) { // to 2, and to 1, which is behind it by then
+					t.Errorf("%d yielded: %v", i, yielded)
 				}
 				order = append(order, i)
 				l.unlock()
 			}()
 			synctest.Wait()
 		}
-		if !l.yield() {
+		if l.yield(0) {
+			t.Error("yielded to those with as much to do or more")
+		}
+		if !l.yield(9) {
 			t.Error("didn't yield")
 		}
-		if want := []int{0, 0, 1, 2, 2, 3, 3, 4, 4}; !slices.Equal(order, want) {
+		if want := []int{0, 0, 1, 2, 2, 3}; !slices.Equal(order, want) {
 			t.Errorf("order %v, not %v", order, want)
 		}
 		l.unlock()
 		synctest.Wait()
-		if len(order) != 10 || l.held || len(l.queue) > 0 {
+		if len(order) != 8 || l.held || len(l.queue) > 0 {
 			t.Errorf("left with order %v, held %v, %d waiting", order, l.held, len(l.queue))
 		}
 	})
@@ -146,7 +149,7 @@ func TestBeside(t *testing.T) {
 						gaps++
 						g.line.unlock()
 						err := next()
-						g.line.lock()
+						g.line.lock(0)
 						if err != nil {
 							return err
 						}
