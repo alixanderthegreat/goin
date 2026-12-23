@@ -13,6 +13,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"os"
 	"path/filepath"
 	"slices"
@@ -713,10 +714,12 @@ func TestServeSpeechTurns(t *testing.T) {
 	left := make(chan error, 2)
 	go func() { _, _, err := postSpeech(ctx, h, file); left <- err }()
 	wait("the first", func() bool { return len(s.speech.turn) == 1 })
-	go func() { _, _, err := postSpeech(ctx, h, file); left <- err }()
+	sent := make(chan httptrace.WroteRequestInfo, 1)
+	traced := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{WroteRequest: func(i httptrace.WroteRequestInfo) { sent <- i }})
+	go func() { _, _, err := postSpeech(traced, h, file); left <- err }()
 	done := make(chan string, 1)
 	go func() { _, body, _ := postSpeech(t.Context(), h, file); done <- body }()
-	time.Sleep(20 * time.Millisecond)
+	<-sent
 	leave()
 	<-left
 	<-left
