@@ -283,6 +283,33 @@ func checkPacked(t *testing.T, want, got planned, stored *tensor) {
 	}
 }
 
+// A packed model finds its n-gram table when the folder that holds both has moved, also if it was packed through a link.
+func TestPackMoves(t *testing.T) {
+	base := t.TempDir()
+	was, is := filepath.Join(base, "was"), filepath.Join(base, "deep", "er", "is")
+	for _, dir := range []string{filepath.Join(was, "in"), filepath.Dir(is)} {
+		if err := os.MkdirAll(dir, 0o777); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Rename(copyModel(t, "sparse"), filepath.Join(was, "whole")); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(filepath.Join(was, "in"), link); err != nil {
+		t.Fatal(err)
+	}
+	if err := pack(filepath.Join(was, "whole"), filepath.Join(link, "packed")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(was, is); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := load(filepath.Join(is, "in", "packed")); err != nil {
+		t.Error(err)
+	}
+}
+
 // TestPackedRow checks the packed form of one row byte by byte against the spec's description.
 func TestPackedRow(t *testing.T) {
 	x := make([]float32, 34)
