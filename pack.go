@@ -61,7 +61,7 @@ func pack(src, dst string) (err error) {
 	if m.ple != nil {
 		var lines strings.Builder
 		for _, s := range m.ple.table {
-			path, err := filepath.Abs(s.path)
+			path, err := relative(dst, s.path)
 			if err != nil {
 				return err
 			}
@@ -194,4 +194,19 @@ func packQ4(row []byte, x []float32) {
 			codes[g*16+i] = code[i] | code[i+16]<<4
 		}
 	}
+}
+
+// relative gives file's path from the folder dir, so that the two can be moved or mounted together. A ".." is taken from
+// where a folder really is, so links are followed first.
+func relative(dir, file string) (string, error) {
+	var err error
+	for _, p := range []*string{&dir, &file} {
+		if *p, err = filepath.Abs(*p); err != nil {
+			return "", err
+		}
+		if *p, err = filepath.EvalSymlinks(*p); err != nil {
+			return "", err
+		}
+	}
+	return filepath.Rel(dir, file)
 }
