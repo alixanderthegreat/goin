@@ -6,18 +6,21 @@ import (
 	"os"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 )
 
-const usage = `usage: goin run DIR N ID...
+const usage = `usage: goin run [-gpus LAYERS,...] DIR N ID...
        goin pack SRC DST`
 
 func main() {
 	args := os.Args[1:]
 	var err error
 	switch {
+	case len(args) >= 6 && args[0] == "run" && args[1] == "-gpus":
+		err = run(args[3], args[4], args[5:], args[2])
 	case len(args) >= 4 && args[0] == "run":
-		err = run(args[1], args[2], args[3:])
+		err = run(args[1], args[2], args[3:], "")
 	case len(args) == 3 && args[0] == "pack":
 		err = pack(args[1], args[2])
 	default:
@@ -30,7 +33,8 @@ func main() {
 	}
 }
 
-func run(dir, count string, words []string) error {
+// run feeds the ids in words and prints count more. split is how many layers go on each GPU, or "" for the CPU.
+func run(dir, count string, words []string, split string) error {
 	n, err := strconv.Atoi(count)
 	if err != nil || n < 0 {
 		return fmt.Errorf("N must be a number of tokens, not %q", count)
@@ -46,10 +50,27 @@ func run(dir, count string, words []string) error {
 	if err != nil {
 		return err
 	}
+	step := m.step
+	if split != "" {
+		var cards, layers []int
+		for i, w := range strings.Split(split, ",") {
+			n, err := strconv.Atoi(w)
+			if err != nil {
+				return fmt.Errorf("-gpus: %q is not a number of layers", w)
+			}
+			cards, layers = append(cards, i), append(layers, n)
+		}
+		g, err := newGPUs(m, cards, layers, len(ids)+n, false)
+		if err != nil {
+			return err
+		}
+		defer g.close()
+		step = g.step
+	}
 	loaded := time.Now()
 	var logits []float32
 	for i, id := range ids {
-		if logits, err = m.step(id, i == len(ids)-1); err != nil {
+		if logits, err = step(id, i == len(ids)-1); err != nil {
 			return err
 		}
 	}
@@ -65,7 +86,7 @@ func run(dir, count string, words []string) error {
 		if made == n || slices.Contains(m.c.eos, id) {
 			break
 		}
-		if logits, err = m.step(id, true); err != nil {
+		if logits, err = step(id, true); err != nil {
 			return err
 		}
 	}

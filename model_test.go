@@ -182,7 +182,7 @@ func TestPack(t *testing.T) {
 			for _, m := range matrices(packed) {
 				checkProduct(t, m)
 			}
-			if err := run(dst, "3", []string{"1", "2"}); err != nil {
+			if err := run(dst, "3", []string{"1", "2"}, ""); err != nil {
 				t.Error(err)
 			}
 
