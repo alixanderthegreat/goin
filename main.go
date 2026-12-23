@@ -1,4 +1,4 @@
-// A CPU engine for Qwen4-35B-A3B: one sequence, one token at a time, text only.
+// An engine and a server for Qwen4-35B-A3B, on NVIDIA cards or the CPU, text only.
 package main
 
 import (
@@ -11,6 +11,7 @@ import (
 )
 
 const usage = `usage: goin run [-gpus LAYERS,...] DIR N ID...
+       goin serve -gpus LAYERS,... [flags] DIR
        goin pack SRC DST`
 
 func main() {
@@ -21,6 +22,8 @@ func main() {
 		err = run(args[3], args[4], args[5:], args[2])
 	case len(args) >= 4 && args[0] == "run":
 		err = run(args[1], args[2], args[3:], "")
+	case len(args) >= 1 && args[0] == "serve":
+		err = serve(args[1:])
 	case len(args) == 3 && args[0] == "pack":
 		err = pack(args[1], args[2])
 	default:
@@ -52,13 +55,9 @@ func run(dir, count string, words []string, split string) error {
 	}
 	step := m.step
 	if split != "" {
-		var cards, layers []int
-		for i, w := range strings.Split(split, ",") {
-			n, err := strconv.Atoi(w)
-			if err != nil {
-				return fmt.Errorf("-gpus: %q is not a number of layers", w)
-			}
-			cards, layers = append(cards, i), append(layers, n)
+		cards, layers, err := parseSplit(split)
+		if err != nil {
+			return err
 		}
 		g, err := newGPUs(m, cards, layers, len(ids)+n, false)
 		if err != nil {
@@ -94,6 +93,18 @@ func run(dir, count string, words []string, split string) error {
 	fmt.Fprintf(os.Stderr, "load %d ms; prompt %d tokens in %d ms; made %d in %d ms\n", loaded.Sub(start).Milliseconds(),
 		len(ids), fed.Sub(loaded).Milliseconds(), made, time.Since(fed).Milliseconds())
 	return nil
+}
+
+// parseSplit reads how many layers go on each card, from the first card on.
+func parseSplit(split string) (cards, layers []int, err error) {
+	for i, w := range strings.Split(split, ",") {
+		n, err := strconv.Atoi(w)
+		if err != nil {
+			return nil, nil, fmt.Errorf("-gpus: %q is not a number of layers", w)
+		}
+		cards, layers = append(cards, i), append(layers, n)
+	}
+	return cards, layers, nil
 }
 
 func argmax(x []float32) int {

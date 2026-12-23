@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
@@ -29,7 +30,7 @@ func pack(src, dst string) (err error) {
 	if err != nil {
 		return err
 	}
-	for _, name := range []string{"model.safetensors", "ngram.txt", "config.json"} { // now, not after hours of work
+	for _, name := range append([]string{"model.safetensors", "ngram.txt", "config.json"}, textFiles...) { // now, not after hours of work
 		if _, err := os.Lstat(filepath.Join(dst, name)); err == nil {
 			return fmt.Errorf("%s already has a %s", dst, name)
 		}
@@ -71,6 +72,17 @@ func pack(src, dst string) (err error) {
 			fmt.Fprintf(&lines, "%s\t%d\t%d\t%d\n", path, s.offset, s.rows, size)
 		}
 		if err := write("ngram.txt", func(w io.Writer) error { _, err := io.WriteString(w, lines.String()); return err }); err != nil {
+			return err
+		}
+	}
+	for _, name := range textFiles { // a checkpoint may lack them, and then the packed one only takes token ids
+		data, err := os.ReadFile(filepath.Join(src, name))
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return err
+		}
+		if err := write(name, func(w io.Writer) error { _, err := w.Write(data); return err }); err != nil {
 			return err
 		}
 	}
