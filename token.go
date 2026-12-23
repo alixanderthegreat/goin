@@ -137,7 +137,10 @@ func inWord(r rune) bool { return unicode.IsLetter(r) || unicode.IsMark(r) }
 //	| \s*[\r\n]+ | \s+(?!\S) | \s+
 //
 // where the fourth starts with an optional space.
-func next(s string) int {
+func next(s string) int { return nextBy(s, inWord) }
+
+// nextBy is next with something else for what a word is made of.
+func nextBy(s string, inWord func(rune) bool) int {
 	while := func(from int, f func(rune) bool) int {
 		for from < len(s) {
 			r, n := utf8.DecodeRuneInString(s[from:])

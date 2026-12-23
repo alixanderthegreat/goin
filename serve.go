@@ -25,21 +25,37 @@ import (
 
 const maxBody = 64 << 20
 
-// server answers OpenAI's chat API for one model, some requests at a time, and its transcription API for another. It may
-// have only one of the two.
+// server answers OpenAI's chat API for one model, some requests at a time, its APIs for transcriptions and embeddings for two
+// others, and goinfer's for reranking for a fourth. It may have only some of them.
 type server struct {
-	speech *speech
-	name   string
-	key    string // a caller must send it; "" for none
-	t      *tokenizer
-	talks  *talks
-	pixels int        // the most in a picture, or 0 if it takes none
-	failed chan error // the engine's first error: what it holds after that can't be trusted
-	log    *log.Logger
+	speech   *speech
+	embed    *embedder
+	reranker *reranker
+	name     string
+	key      string // a caller must send it; "" for none
+	t        *tokenizer
+	talks    *talks
+	pixels   int        // the most in a picture, or 0 if it takes none
+	failed   chan error // the engine's first error: what it holds after that can't be trusted
+	log      *log.Logger
 }
 
 func newServer(name, key string, t *tokenizer, k *talks, out io.Writer) *server {
 	return &server{name: name, key: key, t: t, talks: k, failed: make(chan error, 1), log: log.New(out, "", 0)}
+}
+
+// small gives the names of the models beside the chat's.
+func (s *server) small() (names []string) {
+	if s.speech != nil {
+		names = append(names, s.speech.name)
+	}
+	if s.embed != nil {
+		names = append(names, s.embed.name)
+	}
+	if s.reranker != nil {
+		names = append(names, s.reranker.name)
+	}
+	return names
 }
 
 func (s *server) handler() http.Handler {
@@ -52,8 +68,8 @@ func (s *server) handler() http.Handler {
 		if s.talks != nil {
 			list = append(list, map[string]any{"id": s.name, "object": "model", "owned_by": "goin", "context_length": s.talks.size})
 		}
-		if s.speech != nil {
-			list = append(list, map[string]any{"id": s.speech.name, "object": "model", "owned_by": "goin"})
+		for _, name := range s.small() {
+			list = append(list, map[string]any{"id": name, "object": "model", "owned_by": "goin"})
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": list})
 	})
@@ -62,6 +78,12 @@ func (s *server) handler() http.Handler {
 	}
 	if s.speech != nil {
 		mux.HandleFunc("POST /v1/audio/transcriptions", s.transcribe)
+	}
+	if s.embed != nil {
+		mux.HandleFunc("POST /v1/embeddings", s.embeddings)
+	}
+	if s.reranker != nil {
+		mux.HandleFunc("POST /v1/systemone", s.rerank)
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if s.key != "" && subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+s.key)) != 1 {
@@ -538,10 +560,10 @@ func (o *stream) send(x any) {
 }
 
 const serveUsage = `usage: goin serve -gpus LAYERS,... [flags] DIR
-       goin serve -whisper DIR [flags]
+       goin serve [-whisper DIR] [-embed DIR] [-rerank DIR] [flags]
 
-It answers GET /health, GET /v1/models and POST /v1/chat/completions, and with -whisper POST /v1/audio/transcriptions, which
-takes 16 kHz WAV files. With GOIN_API_KEY set, a caller must send that key as a bearer token; without it, only this machine
+It answers GET /health, GET /v1/models and POST /v1/chat/completions; with -whisper POST /v1/audio/transcriptions, which
+takes 16 kHz WAV files; with -embed POST /v1/embeddings; and with -rerank POST /v1/systemone, for questions of type rerank. With GOIN_API_KEY set, a caller must send that key as a bearer token; without it, only this machine
 may be served.
 
 `
@@ -576,13 +598,19 @@ func serve(args []string) error {
 	ear := f.String("whisper", "", "the `folder` of a Whisper checkpoint, to transcribe speech with")
 	earName := f.String("whisper-model", "", "its `name` (default the folder's)")
 	earCard := f.Int("whisper-gpu", 0, "the `card` it goes on")
+	embed := f.String("embed", "", "the `folder` of an EmbeddingGemma 2 checkpoint, to turn texts into vectors with")
+	embedName := f.String("embed-model", "", "its `name` (default the folder's)")
+	embedCard := f.Int("embed-gpu", 0, "the `card` it goes on")
+	rank := f.String("rerank", "", "the `folder` of a Qwen3-Reranker checkpoint, to tell with how well passages meet a query")
+	rankName := f.String("rerank-model", "", "its `name` (default the folder's)")
+	rankCard := f.Int("rerank-gpu", 0, "the `card` it goes on")
 	f.Usage = func() {
 		fmt.Fprint(f.Output(), serveUsage)
 		f.PrintDefaults()
 	}
 	f.Parse(args)
 	chats := f.NArg() == 1 && *split != ""
-	if !chats && (f.NArg() > 0 || *split != "" || *ear == "") {
+	if !chats && (f.NArg() > 0 || *split != "" || *ear+*embed+*rank == "") {
 		f.Usage()
 		os.Exit(2)
 	}
@@ -608,9 +636,11 @@ func serve(args []string) error {
 			return err
 		}
 	}
-	if *ear != "" {
-		if *earName, err = nameOr(*earName, *ear); err != nil {
-			return err
+	for _, x := range []struct{ name, dir *string }{{earName, ear}, {embedName, embed}, {rankName, rank}} {
+		if *x.dir != "" {
+			if *x.name, err = nameOr(*x.name, *x.dir); err != nil {
+				return err
+			}
 		}
 	}
 	l, err := net.Listen("tcp", *addr)
@@ -636,7 +666,6 @@ func serve(args []string) error {
 		}
 	}
 	if *ear != "" {
-		names = append(names, *earName)
 		t, w, err := loadTranscriber(*ear, *earCard)
 		if err != nil {
 			return err
@@ -644,7 +673,24 @@ func serve(args []string) error {
 		defer w.close()
 		s.speech = newSpeech(*earName, t)
 	}
-	s.log.Printf("goin serving on %v: %s, loaded in %.1f s", l.Addr(), strings.Join(names, " and "), time.Since(began).Seconds())
+	if *embed != "" {
+		x, e, err := loadEmbedder(*embed, *embedName, *embedCard)
+		if err != nil {
+			return err
+		}
+		defer e.close()
+		s.embed = x
+	}
+	if *rank != "" {
+		x, e, err := loadReranker(*rank, *rankName, *rankCard)
+		if err != nil {
+			return err
+		}
+		defer e.close()
+		s.reranker = x
+	}
+	names = append(names, s.small()...)
+	s.log.Printf("goin serving on %v: %s, loaded in %.1f s", l.Addr(), strings.Join(names, ", "), time.Since(began).Seconds())
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
@@ -668,6 +714,12 @@ func serve(args []string) error {
 		}
 		if s.speech != nil {
 			s.speech.turn <- struct{}{}
+		}
+		if s.embed != nil {
+			s.embed.turn <- struct{}{}
+		}
+		if s.reranker != nil {
+			s.reranker.turn <- struct{}{}
 		}
 	}
 	return err

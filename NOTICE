@@ -6,7 +6,8 @@ team, Apache License 2.0; see LICENSE-transformers. It is a rewrite in another l
 CPU and with int4 weights. testdata/ was made with that code by tools/fixtures.py.
 
 The GPU kernels in cuda/kernels are goinfer's, unchanged (github.com/townsendmerino/goinfer), Copyright (c) 2026
-Francis Townsend-Merino, MIT License; see LICENSE-goinfer. Only vision.cu and speech.cu are goin's own. gpu.go follows
+Francis Townsend-Merino, MIT License; see LICENSE-goinfer. Only vision.cu and speech.cu are goin's own,
+and encoder.cu in part: its attention is goinfer's tower_attn_seg.cu, changed. gpu.go follows
 its Qwen4 engine, whisper.go its Whisper engine, and the check for silence in sound.go its own. gemv_quant is
 from the same author's aikit, under the same license.
 
@@ -18,3 +19,8 @@ sound.go, whisper.go and transcribe.go follow Whisper in the same transformers r
 (src/transformers/models/whisper), Copyright 2022 The OpenAI Authors and The HuggingFace Inc. team, Apache License 2.0.
 testdata/speech was made with it by tools/speech_fixtures.py, and holds a part of the vocabulary of OpenAI's
 whisper-small checkpoint, Apache License 2.0.
+
+encoder.go, embed.go and rerank.go follow EmbeddingGemma 2 and Qwen3 in the same transformers release
+(src/transformers/models/embedding_gemma2 and qwen3), Copyright The HuggingFace Inc. team, Google and The Qwen Team, Apache
+License 2.0, and goinfer in what the server takes and gives. testdata/encoder was made with it by tools/encoder_fixtures.py, and holds a
+part of the vocabularies of Google's EmbeddingGemma 2 and Qwen's Qwen3-Reranker-0.6B, Apache License 2.0.

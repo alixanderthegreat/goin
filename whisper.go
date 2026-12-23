@@ -108,20 +108,9 @@ func loadWhisper(dir string, card int) (*whisper, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	l := &loader{dir: dir, tensors: map[string]*tensor{}}
-	paths, err := filepath.Glob(filepath.Join(dir, "*.safetensors"))
+	l, err := openTensors(dir)
 	if err != nil {
 		return nil, err
-	}
-	for _, path := range paths {
-		if err := readTensors(path, l.tensors); err != nil {
-			return nil, err
-		}
-	}
-	for name, t := range l.tensors {
-		if size := map[string]int{"F16": 2, "F32": 4}[t.dtype]; size == 0 || len(t.data) != t.rows*t.cols*size {
-			return nil, fmt.Errorf("%s: %s has an unsupported type, %s, or the wrong size", t.path, name, t.dtype)
-		}
 	}
 	d, err := cuda.Open(card)
 	if err != nil {
@@ -206,7 +195,27 @@ func (w *whisper) upload(l *loader) {
 	w.logits = g.alloc(c.Vocab)
 }
 
-// floats gives a tensor's values, which are f16 or f32.
+// openTensors reads the tensors of a checkpoint that isn't packed.
+func openTensors(dir string) (*loader, error) {
+	l := &loader{dir: dir, tensors: map[string]*tensor{}}
+	paths, err := filepath.Glob(filepath.Join(dir, "*.safetensors"))
+	if err != nil {
+		return nil, err
+	}
+	for _, path := range paths {
+		if err := readTensors(path, l.tensors); err != nil {
+			return nil, err
+		}
+	}
+	for name, t := range l.tensors {
+		if size := map[string]int{"BF16": 2, "F16": 2, "F32": 4}[t.dtype]; size == 0 || len(t.data) != t.rows*t.cols*size {
+			return nil, fmt.Errorf("%s: %s has an unsupported type, %s, or the wrong size", t.path, name, t.dtype)
+		}
+	}
+	return l, nil
+}
+
+// floats gives a tensor's values, which are bf16, f16 or f32.
 func (t *tensor) floats() []float32 {
 	x := make([]float32, t.rows*t.cols)
 	par(t.rows, func(i int) { t.row(i, x[i*t.cols:][:t.cols]) })
@@ -215,11 +224,16 @@ func (t *tensor) floats() []float32 {
 
 // row gives a row's values.
 func (t *tensor) row(i int, x []float32) {
-	if t.dtype == "F16" {
+	switch t.dtype {
+	case "BF16":
+		for j := range x {
+			x[j] = bf16(t.data[2*(i*t.cols+j):])
+		}
+	case "F16":
 		for j := range x {
 			x[j] = fromF16(binary.LittleEndian.Uint16(t.data[2*(i*t.cols+j):]))
 		}
-	} else {
+	default:
 		for j := range x {
 			x[j] = math.Float32frombits(binary.LittleEndian.Uint32(t.data[4*(i*t.cols+j):]))
 		}
