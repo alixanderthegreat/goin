@@ -352,8 +352,8 @@ func (s *server) logRequest(status int, q *order, a *answer) {
 		if finish == "" {
 			finish = "-"
 		}
-		line += fmt.Sprintf(" prompt_tokens=%d completion_tokens=%d ttft=%s total=%s queued=%s reused=%d thought=%d finish=%s id=%s", len(q.ids), a.made,
-			since(a.begin, a.answered), since(a.begin, time.Now()), since(a.begin, a.started), a.reused, a.thought, finish, a.id)
+		line += fmt.Sprintf(" prompt_tokens=%d completion_tokens=%d ttft=%s total=%s reused=%d queued=%s thought=%d finish=%s id=%s", len(q.ids), a.made,
+			since(a.begin, a.answered), since(a.begin, time.Now()), a.reused, since(a.begin, a.started), a.thought, finish, a.id)
 	}
 	s.log.Print(line)
 }

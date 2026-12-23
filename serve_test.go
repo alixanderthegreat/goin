@@ -148,6 +148,9 @@ const hello = `"messages":[{"role":"system","content":"Be brief."},{"role":"user
 // requestLine is what the log's readers let through: a line of any other form is dropped.
 var requestLine = regexp.MustCompile(`^request: (POST|GET) /v1/[a-z/]+ model=[A-Za-z0-9._/-]+ status=[0-9]{3}( [a-z_]+=([A-Za-z0-9/._:,<>()-]*|"[A-Za-z0-9 ,._=<>/()-]{0,160}"))*$`)
 
+// chartLine is how the dashboards read a chat's line.
+var chartLine = regexp.MustCompile(`model=[^ ]+ status=200 prompt_tokens=[0-9]+ completion_tokens=[0-9]+ ttft=[0-9]+ms total=[0-9]+ms reused=[0-9]+ `)
+
 func TestServe(t *testing.T) {
 	const call = "<tool_call>\n<function=look>\n<parameter=at>\n7\n</parameter>\n</function>\n</tool_call>"
 	for _, x := range []struct {
@@ -244,7 +247,7 @@ func TestServe(t *testing.T) {
 				t.Errorf("the second request reused %d of %d", usage.Usage.Details.Cached, u.Prompt)
 			}
 			for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
-				if !requestLine.MatchString(line) {
+				if !requestLine.MatchString(line) || !chartLine.MatchString(line) {
 					t.Errorf("log line %q", line)
 				}
 			}
