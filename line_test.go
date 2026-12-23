@@ -42,8 +42,8 @@ func TestLine(t *testing.T) {
 	})
 }
 
-// TestBeside makes a reply while another sequence's prompt is read, and compares both, by their bits, with what each
-// gives alone. On one card something of the reply happens between every two layers of the prompt's batches.
+// TestBeside reads and replies in one sequence while another's prompt is read, and compares both, by their bits, with what each
+// gives alone. On one card something of the first happens between every two layers of the prompt's batches.
 func TestBeside(t *testing.T) {
 	index := card(t)
 	for seed, layers := range [][]int{{5}, {2, 3}, {1, 3, 1}} {
@@ -80,7 +80,7 @@ func TestBeside(t *testing.T) {
 			if at+10 > len(ids) {
 				return nil
 			}
-			switch r.IntN(3) {
+			switch r.IntN(4) {
 			case 0:
 				logits, err := reply.step(ids[at], true)
 				said = append(said, slices.Clone(logits))
@@ -91,6 +91,12 @@ func TestBeside(t *testing.T) {
 				for _, id := range guess {
 					said = append(said, []float32{float32(id)})
 				}
+				return err
+			case 2:
+				n := min(2+r.IntN(60), len(ids)-at)
+				logits, _, err := reply.feed(t.Context(), ids[at:at+n], true)
+				said = append(said, slices.Clone(logits))
+				at += n
 				return err
 			}
 			n, err := reply.check(ids[at : at+1+r.IntN(10)])
@@ -136,7 +142,7 @@ func TestBeside(t *testing.T) {
 			}
 			for from := 0; from < len(prompt); from += 90 {
 				err := long.on(0, func(g *gpu) error {
-					return g.batch.run(prompt[from:from+90], true, nil, nil, func() error {
+					return long.own[0].batch.run(prompt[from:from+90], true, nil, nil, func() error {
 						gaps++
 						g.line.unlock()
 						err := next()
