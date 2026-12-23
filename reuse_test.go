@@ -291,7 +291,9 @@ func TestReuse(t *testing.T) {
 func TestReuseBites(t *testing.T) {
 	index := card(t)
 	dir := makeModel(t, 1)
-	g := mustGPUs(t, mustLoad(t, dir), []int{index, index}, []int{2, 3}, 320, false, 0, false)
+	m := mustLoad(t, dir)
+	m.mtp = nil // what it guesses changes no logits: TestGuess is for it
+	g := mustGPUs(t, m, []int{index, index}, []int{2, 3}, 320, false, 0, false)
 	ids := testIDs(g.parts[0].c, 120, 1)
 	const cut = 99
 	must(fed(g.feed(t.Context(), ids[:cut], false)))(t)

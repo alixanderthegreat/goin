@@ -12,6 +12,8 @@ type checkTape struct {
 	start, rows, checks int
 }
 
+func (e *checkTape) guess(id, most int) ([]int, error) { return nil, nil }
+
 func (e *checkTape) check(ids []int) (int, error) {
 	n := min(len(ids), len(e.table)*pageTokens-e.pos)
 	e.start, e.rows, e.checks = e.pos, n, e.checks+1

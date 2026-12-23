@@ -130,8 +130,11 @@ __global__ void q4_group_norm_rows(const float* __restrict__ src, const float* _
         if (t < o) q4rred[t] = __dadd_rn(q4rred[t], q4rred[t + o]);
         __syncthreads();
     }
-    const float inv = (float)(1.0 / sqrt(q4rred[0] / n + eps));
+    // One thread takes the slow double divide and square root, as in q4_group_norm.
+    __shared__ float q4rinv;
+    if (t == 0) q4rinv = (float)(1.0 / sqrt(q4rred[0] / n + eps));
     __syncthreads();
+    const float inv = q4rinv;
     for (int i = t; i < n; i += nt) {
         const long k = (long)g * n + i;
         dst[base + i] = __fmul_rn(__fmul_rn(src[base + i], inv), __fadd_rn(1.0f, w[k]));
@@ -182,9 +185,10 @@ __global__ void __launch_bounds__(Q4P_THREADS) q4_hc_pre_rows(float* __restrict_
             for (int s = 0; s < Q4P_MAX_S; s++) red[s][t] = __dadd_rn(red[s][t], red[s][t + o]);
         __syncthreads();
     }
-    float inv[Q4P_MAX_S];
-#pragma unroll
-    for (int s = 0; s < Q4P_MAX_S; s++) inv[s] = (float)(1.0 / sqrt(red[s][0] / H + eps));
+    // One thread a stream takes the slow double divide and square root, as in q4_group_norm.
+    __shared__ float inv[Q4P_MAX_S];
+    if (t < Q4P_MAX_S) inv[t] = (float)(1.0 / sqrt(red[t][0] / H + eps));
+    __syncthreads();
     float acc[Q4P_MAX_S];
 #pragma unroll
     for (int q = 0; q < Q4P_MAX_S; q++) acc[q] = 0.0f;
@@ -243,7 +247,10 @@ __global__ void q4_gnorm_sig_rows(const float* __restrict__ core, const float* _
         if (t < o) q4rred[t] = __dadd_rn(q4rred[t], q4rred[t + o]);
         __syncthreads();
     }
-    const float inv = (float)(1.0 / sqrt(q4rred[0] / hv + (double)eps));
+    __shared__ float q4rinv; // by one thread, as in q4_group_norm
+    if (t == 0) q4rinv = (float)(1.0 / sqrt(q4rred[0] / hv + (double)eps));
+    __syncthreads();
+    const float inv = q4rinv;
     for (int i = t; i < hv; i += nt) {
         const float g = __fmul_rn(__fmul_rn(core[base + i], inv), normW[i]);
         out[base + i] = __fmul_rn(g, q4r_sigmoid_fast(z[base + i]));

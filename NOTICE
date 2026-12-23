@@ -5,8 +5,9 @@ v5.26.0 (src/transformers/models/qwen4_moe), Copyright 2026 The Qwen Team and Th
 team, Apache License 2.0; see LICENSE-transformers. It is a rewrite in another language, for the
 CPU and with int4 weights. testdata/ was made with that code by tools/fixtures.py.
 
-The GPU kernels in cuda/kernels are goinfer's, unchanged (github.com/townsendmerino/goinfer), Copyright (c) 2026
-Francis Townsend-Merino, MIT License; see LICENSE-goinfer. Only vision.cu and speech.cu are goin's own,
+The GPU kernels in cuda/kernels are goinfer's (github.com/townsendmerino/goinfer), Copyright (c) 2026
+Francis Townsend-Merino, MIT License; see LICENSE-goinfer. They are unchanged but for qwen4_rows.cu, where one thread
+takes each double division. Only vision.cu and speech.cu are goin's own,
 and encoder.cu in part: its attention is goinfer's tower_attn_seg.cu, changed. gpu.go follows
 its Qwen4 engine, whisper.go its Whisper engine, and the check for silence in sound.go its own. gemv_quant is
 from the same author's aikit, under the same license.

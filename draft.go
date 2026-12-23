@@ -11,6 +11,7 @@ import (
 // checker is an engine that can take a token with guesses of those after it, all in one pass, and then take back the
 // wrong ones. What it says and holds afterwards is, bit for bit, what steps would have left.
 type checker interface {
+	guess(id, most int) ([]int, error)         // what may come after id, which is next
 	check(ids []int) (n int, err error)        // takes the first n of ids, at least one
 	after(i int) (logits []float32, err error) // those after the i-th of them
 	keep(n int) error                          // takes back all but the first n
@@ -19,9 +20,11 @@ type checker interface {
 // undo is what a card needs to take back a sequence's last tokens: all that they write over, from before them, and what
 // they put into it.
 type undo struct {
-	kept   []cuda.Buf // copies of what gpu.kept lists
+	kept   cuda.Buf // a copy of the sequence's
 	layers []redo
 	ple    cuda.Buf
+	mtp    cuda.Buf // the guesser's index keys
+	tails  cuda.Buf // the streams after every token
 	logits cuda.Buf // a row a token
 }
 
@@ -31,9 +34,7 @@ type redo struct{ mixed, lk, rates, iqk cuda.Buf }
 func (g *gpu) newUndo(rows int) (*undo, error) {
 	c, u := g.c, &undo{}
 	keys, values := c.LinKeyHeads*c.LinKeyDim, c.LinValueHeads*c.LinValueDim
-	for _, x := range g.kept() {
-		u.kept = append(u.kept, g.alloc(x.n))
-	}
+	u.kept = g.alloc(g.keeps())
 	for _, l := range g.layers {
 		var r redo
 		if l.lin != nil {
@@ -49,14 +50,15 @@ func (g *gpu) newUndo(rows int) (*undo, error) {
 	if g.to == c.Layers {
 		u.logits = g.alloc(rows * c.Vocab)
 	}
+	if g.mtp != nil {
+		u.mtp, u.tails = g.alloc(rows*(c.IndexHeads+1)*c.IndexDim), g.alloc(rows*c.Streams*c.Hidden)
+	}
 	return u, g.err
 }
 
 // check is run, with a step's bits, the logits after every row, and a way back.
 func (b *batch) check(u *undo, ids []int, in, out []float32) error {
-	for i, x := range b.kept() {
-		b.gpu.s.Copy(u.kept[i], x.at, x.n)
-	}
+	b.gpu.s.Copy(u.kept, b.all, b.keeps())
 	was, fast := redo{b.mixed, b.lk, b.rates, b.iqk}, b.fast
 	b.undo, b.fast = u, false
 	defer func() {
@@ -70,9 +72,7 @@ func (b *batch) check(u *undo, ids []int, in, out []float32) error {
 // values and index blocks of the others may stay: they are by position, and whatever comes next writes over them.
 func (b *batch) keep(u *undo, start, n int) error {
 	c, s := b.c, b.gpu.s
-	for i, x := range b.kept() {
-		s.Copy(x.at, u.kept[i], x.n)
-	}
+	s.Copy(b.all, u.kept, b.keeps())
 	b.pos, b.rows, b.start = start+n, n, start
 	for i, l := range b.layers {
 		r := u.layers[i]
@@ -86,6 +86,13 @@ func (b *batch) keep(u *undo, start, n int) error {
 	if b.ple != nil {
 		s.Launch(b.k["q4_ple_conv_rows"], cuda.Over(c.Streams*c.Hidden, 256), u.ple, b.pleOut, b.ple.conv, b.ple.past, b.hyper,
 			c.Streams*c.Hidden, c.PLEConv, c.NGram, start, n)
+	}
+	if p := b.mtp; p != nil {
+		s.Copy(p.tail, u.tails+cuda.Buf(4*(n-1)*c.Streams*c.Hidden), c.Streams*c.Hidden)
+		if b.start--; start == 0 { // it is a token behind
+			b.start, b.rows = 0, n-1
+		}
+		b.fill(p.layer.attn, u.mtp)
 	}
 	return s.Err()
 }
@@ -146,6 +153,8 @@ type copier struct {
 
 const (
 	mostDrafts = 9
+	mostOwn    = 5 // of the model's own guesses
+	sureCopy   = 5 // a copy of this length is better than the model's guess
 	copyMatch  = 3
 	copyBits   = 17
 )

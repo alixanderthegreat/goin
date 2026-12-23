@@ -18,6 +18,7 @@ type model struct {
 	mixer  hyper
 	head   mat
 	vision *vision // nil if the checkpoint has none
+	mtp    *mtp    // the same
 
 	pictures pictures // what the tokens to come may be of
 	spot     spot     // the last token's
@@ -70,22 +71,14 @@ func newModel(l *loader) (*model, error) {
 	m.mixer = newHyper(l, "model.hyper_connection_mixer.", false)
 	for i := 0; i < c.Layers && l.err == nil; i++ {
 		at := "model.layers." + strconv.Itoa(i) + "."
-		y := layer{attnMix: newHyper(l, at+"attn_hyper_connection.", true), moeMix: newHyper(l, at+"mlp_hyper_connection.", true)}
-		if c.LayerTypes[i] == "linear_attention" {
-			y.lin = newLinear(l, at+"linear_attn.")
-		} else {
-			y.attn = newAttention(l, at+"self_attn.")
-		}
+		y := newLayer(l, at, c.LayerTypes[i])
 		if len(c.PLELayers) == 1 && c.PLELayers[0] == i+1 {
 			m.ple = newPLE(l, at+"ple.")
 		}
-		y.router = l.plain(at+"mlp.gate.weight", c.Experts, c.Hidden)
-		y.sharedIn = l.plain(at+"mlp.shared_expert_gate.weight", 1, c.Hidden)
-		y.gate, y.up, y.down = l.experts(at + "mlp.experts.")
-		y.gate = append(y.gate, l.weight(at+"mlp.shared_expert.gate_proj.weight", c.SharedDim, c.Hidden))
-		y.up = append(y.up, l.weight(at+"mlp.shared_expert.up_proj.weight", c.SharedDim, c.Hidden))
-		y.down = append(y.down, l.weight(at+"mlp.shared_expert.down_proj.weight", c.Hidden, c.SharedDim))
 		m.layers = append(m.layers, y)
+	}
+	if l.tensors["mtp.fc_hidden.weight"] != nil {
+		m.mtp = newMTP(l)
 	}
 	if c.Vision != nil && l.tensors["model.visual.patch_embed.proj.weight"] != nil {
 		m.vision = newVision(l)
@@ -123,6 +116,23 @@ func newModel(l *loader) (*model, error) {
 	m.attnWeights = make([]float32, c.Heads*(c.Budget+c.Block))
 	m.iq = make([]float32, (c.IndexHeads+1)*c.IndexDim)
 	return m, nil
+}
+
+func newLayer(l *loader, at, kind string) layer {
+	c := l.c
+	y := layer{attnMix: newHyper(l, at+"attn_hyper_connection.", true), moeMix: newHyper(l, at+"mlp_hyper_connection.", true)}
+	if kind == "linear_attention" {
+		y.lin = newLinear(l, at+"linear_attn.")
+	} else {
+		y.attn = newAttention(l, at+"self_attn.")
+	}
+	y.router = l.plain(at+"mlp.gate.weight", c.Experts, c.Hidden)
+	y.sharedIn = l.plain(at+"mlp.shared_expert_gate.weight", 1, c.Hidden)
+	y.gate, y.up, y.down = l.experts(at + "mlp.experts.")
+	y.gate = append(y.gate, l.weight(at+"mlp.shared_expert.gate_proj.weight", c.SharedDim, c.Hidden))
+	y.up = append(y.up, l.weight(at+"mlp.shared_expert.up_proj.weight", c.SharedDim, c.Hidden))
+	y.down = append(y.down, l.weight(at+"mlp.shared_expert.down_proj.weight", c.Hidden, c.SharedDim))
+	return y
 }
 
 // step feeds one token. It gives the next token's logits if asked to, in a slice the next step reuses.
