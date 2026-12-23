@@ -20,6 +20,7 @@ type gpus struct {
 	parts []*gpu
 	rows  int // the most tokens in a batch, or 0
 	seqs  []*seq
+	tower *tower // on the first card, or nil
 }
 
 // seq is a sequence on the cards. It shares nothing with the others but the weights and the pool that its keys and
@@ -29,6 +30,8 @@ type seq struct {
 	at      []int // where each card is in it: they differ while batches are under way
 	own     []gpuSeq
 	recent  []int       // the n-gram table's tokens
+	seen    pictures    // what the tokens to come may be of
+	spots   []spot      // its tokens'
 	table   []int32     // the page of the pool that each pageTokens tokens are in
 	pages   int         // how many of the table are set
 	row     []float32   // a token's streams on their way from one card to the next
@@ -69,6 +72,8 @@ type gpu struct {
 	pos    int
 	table  cuda.Buf
 	answer []float32
+	seen   pictures
+	spots  []spot
 
 	layers []gpuLayer
 	mixer  gpuHyper
@@ -84,6 +89,7 @@ type gpu struct {
 	qg, q, gate, key, value, context                           cuda.Buf
 	iqk, iq, scores, chosen, entries, masks, entryCount, parts cuda.Buf
 	freq, indexFreq                                            cuda.Buf
+	turns                                                      cuda.Buf // the spots of the tokens under way
 
 	routed, noBias, picks, shares             cuda.Buf
 	pairs, gates, gateScales, gateWork        cuda.Buf
@@ -263,12 +269,53 @@ func (q *seq) room(n int) error {
 	return nil
 }
 
+// show gives the sequence the pictures that the tokens it is fed next may be of.
+func (q *seq) show(p pictures) { q.seen = p }
+
+// look has the tower see the pictures among ids, if it hasn't yet.
+func (q *seq) look(ctx context.Context, ids []int) error {
+	for _, id := range ids {
+		p, _ := q.seen.of(id)
+		if p == nil || p.vectors != nil {
+			continue
+		}
+		if q.tower == nil {
+			return errors.New("nothing here can see a picture")
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := q.tower.see(p, func(f func() error) error { return q.on(0, func(*gpu) error { return f() }) })
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// lay finds the spots of the next tokens.
+func (q *seq) lay(ids []int) error {
+	if err := q.room(len(ids)); err != nil {
+		return err
+	}
+	at, last := q.at[0], noSpot
+	if at > 0 {
+		last = q.spots[at-1]
+	}
+	q.spots = q.spots[:at]
+	for _, id := range ids {
+		var err error
+		if last, err = q.seen.next(last, id, q.parts[0].c); err != nil {
+			return err
+		}
+		q.spots = append(q.spots, last)
+	}
+	return nil
+}
+
 // step feeds one token. It gives the next token's logits if asked to, in a slice the next step reuses.
 func (q *seq) step(id int, want bool) ([]float32, error) {
-	if vocab := q.parts[0].c.Vocab; id < 0 || id >= vocab {
-		return nil, fmt.Errorf("token id %d is outside the vocabulary of %d", id, vocab)
-	}
-	if err := q.room(1); err != nil {
+	if err := q.lay([]int{id}); err != nil {
 		return nil, err
 	}
 	q.stepped.Store(time.Now().UnixMilli())
@@ -281,6 +328,15 @@ func (q *seq) step(id int, want bool) ([]float32, error) {
 		return nil, nil
 	}
 	return q.logits, nil
+}
+
+// see lets the sequences take pictures, of up to so many pixels.
+func (a *gpus) see(pixels int) error {
+	g := a.parts[0]
+	return g.d.Do(func() (err error) {
+		a.tower, err = g.newTower(g.m.vision, pixels)
+		return err
+	})
 }
 
 // batches makes prompts run up to rows tokens at a time, on the tensor cores if fast is set and the cards have them.
@@ -312,12 +368,10 @@ func (a *gpus) batches(rows int, fast bool) error {
 // feed takes many tokens, and gives the logits after the last if asked to. When ctx ends it stops at the next batch,
 // with its error. n is how many tokens were taken; after any other error it isn't known what the cards hold.
 func (q *seq) feed(ctx context.Context, ids []int, want bool) (logits []float32, n int, err error) {
-	for _, id := range ids {
-		if vocab := q.parts[0].c.Vocab; id < 0 || id >= vocab {
-			return nil, 0, fmt.Errorf("token id %d is outside the vocabulary of %d", id, vocab)
-		}
+	if err := q.look(ctx, ids); err != nil {
+		return nil, 0, err
 	}
-	if err := q.room(len(ids)); err != nil {
+	if err := q.lay(ids); err != nil {
 		return nil, 0, err
 	}
 	if q.streams != nil && len(ids) > 1 {
@@ -665,7 +719,7 @@ func (g *gpu) upload() {
 	for i := range wide {
 		wide[i] = math.Pow(c.Rope.Theta, -float64(2*i)/float64(c.rotaryDim))
 	}
-	g.indexFreq = g.alloc(2 * len(wide))
+	g.indexFreq, g.turns = g.alloc(2*len(wide)), g.alloc(turnsFor(c, 1))
 
 	g.routed, g.noBias, g.picks, g.shares = g.alloc(c.Experts), g.floats(make([]float32, c.Experts)), g.alloc(c.Active), g.alloc(c.Active)
 	g.pairs, g.gates = g.alloc(c.Active*2*c.ExpertDim), g.alloc(c.Active*c.ExpertDim/4)
@@ -707,7 +761,7 @@ func (g *gpu) use(q *seq, part int) error {
 	if g.ple != nil {
 		g.ple.past, g.m.ple.recent = own.ple, q.recent
 	}
-	g.table, g.pos, g.answer = own.table, q.at[part], q.logits
+	g.table, g.pos, g.answer, g.seen, g.spots = own.table, q.at[part], q.logits, q.seen, q.spots
 	if own.placed < q.pages {
 		if err := cuda.Upload(g.table+cuda.Buf(4*own.placed), q.table[own.placed:q.pages]); err != nil {
 			return err
@@ -787,23 +841,27 @@ func (g *gpu) restore(pos int, all [][]float32) error {
 func (g *gpu) step(id int, want bool, streams []float32) error {
 	c, s := g.c, g.s
 	if g.from == 0 {
-		g.m.embed.row(id, g.row)
+		g.m.vector(g.seen, id, g.row)
 		s.Upload(g.last, g.row)
 		s.Launch(g.k["q4_rep"], cuda.Over(len(streams), 256), g.last, g.x, c.Hidden, c.Streams)
 	} else {
 		s.Upload(g.x, streams)
 	}
+	turns, starts, err := g.turn(1)
+	if err != nil {
+		return err
+	}
 	for i := range g.layers {
 		l := &g.layers[i]
 		if g.ple != nil && c.PLELayers[0] == g.from+i+1 {
-			g.m.ple.lookup(id)
+			g.m.ple.lookup(c.word(id))
 			g.addPLE()
 		}
 		g.mix(&l.attnMix)
 		if l.lin != nil {
 			g.linear(l.lin)
 		} else {
-			g.attention(l.attn)
+			g.attention(l.attn, turns, starts)
 		}
 		g.addOut()
 		g.mix(&l.moeMix)
@@ -918,7 +976,28 @@ func (g *gpu) linear(n *gpuLinear) {
 // maxSplits is how many pieces the kernels cut one attention's keys into at most.
 const maxSplits = 32
 
-func (g *gpu) attention(t *gpuAttention) {
+// turnsFor is the values that turn sends for a batch of so many rows.
+func turnsFor(c *config, rows int) int { return 3 * (rows + rows/c.Block + 1) }
+
+// turn sends the spots of the next n tokens to the card: turns has all their times, then the rows and the columns, and
+// starts the spot of every index block's first token, of the blocks that these tokens end. Nothing may be running.
+func (g *gpu) turn(n int) (turns [3]cuda.Buf, starts cuda.Buf, err error) {
+	x := make([]int32, 0, turnsFor(g.c, n))
+	for i := range turns {
+		turns[i] = g.turns + cuda.Buf(4*len(x))
+		for _, s := range g.spots[g.pos:][:n] {
+			x = append(x, s[i])
+		}
+	}
+	first := g.pos / g.c.Block
+	starts = g.turns + cuda.Buf(4*len(x)) - cuda.Buf(12*first) // the kernel counts from the first block of all
+	for b := first; b < (g.pos+n)/g.c.Block; b++ {
+		x = append(x, g.spots[b*g.c.Block][:]...)
+	}
+	return turns, starts, cuda.Upload(g.turns, x)
+}
+
+func (g *gpu) attention(t *gpuAttention, turns [3]cuda.Buf, starts cuda.Buf) {
 	c, s, d, pos := g.c, g.s, g.c.HeadDim, g.pos
 	heads, half := c.Heads*d, c.rotaryDim/2
 	g.quantize(g.input, c.Hidden)
@@ -928,8 +1007,9 @@ func (g *gpu) attention(t *gpuAttention) {
 	g.mul(&t.v, g.input, g.value)
 	s.Launch(g.k["qk_norm"], cuda.Grid{X: c.Heads + c.KVHeads, Block: 128, Shared: 128 * 8},
 		g.q, g.key, t.normQ, t.normK, c.Heads, c.KVHeads, d, float32(c.Eps), 1)
-	s.Launch(g.k["rope_kv"], cuda.Over(c.Heads*half+c.KVHeads*(d-half), 256), g.q, g.key, g.value, g.freq, t.keys, t.values, g.table,
-		c.Heads, c.KVHeads, d, pos, pos, half, float32(1), float32(1))
+	byRow, byCol := 3*c.Rope.Section[1], 3*c.Rope.Section[2]
+	s.Launch(g.k["rope_kv_mrope_batched"], cuda.Over(c.Heads*half+c.KVHeads*(d-half), 256), g.q, g.key, g.value, g.freq, t.keys, t.values, g.table,
+		c.Heads, c.KVHeads, d, pos, half, 1, float32(1), turns[0], turns[1], turns[2], byRow, byCol, 1)
 
 	// The index: this token's query, its key's part in the block being filled, and the best blocks.
 	n, wide := c.IndexDim, (c.IndexHeads+1)*c.IndexDim
@@ -937,10 +1017,10 @@ func (g *gpu) attention(t *gpuAttention) {
 	full, keep := (pos+1)/c.Block, c.Budget/c.Block
 	g.mulPlain(t.index, wide, c.Hidden, g.in, g.iqk)
 	s.Launch(g.k["qsa_idx_query"], cuda.Grid{X: 1, Block: at}, g.iqk, wide, t.normIQ, g.indexFreq, c.IndexHeads, n, half, pos, c.Eps, 1, 1.0,
-		g.iq, none, none, none, 0, 0, 0)
+		g.iq, turns[0], turns[1], turns[2], byRow, byCol, 1)
 	if (pos+1)%c.Block == 0 {
 		s.Launch(g.k["qsa_idx_compress"], cuda.Grid{X: 1, Block: n}, g.iqk, wide, at, t.filling, t.normIK, g.indexFreq, n, half, c.Block,
-			pos, pos/c.Block, c.Eps, 1, 1.0, t.blocks, none, 0, 0, 0, 0, 0)
+			pos, pos/c.Block, c.Eps, 1, 1.0, t.blocks, starts, full, 0, byRow, byCol, 1)
 	} else {
 		s.Launch(g.k["qsa_idx_tail"], cuda.Grid{X: 1, Block: n}, g.iqk, wide, at, n, c.Block, pos, 0, t.filling)
 	}

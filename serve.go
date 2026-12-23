@@ -31,6 +31,7 @@ type server struct {
 	key    string // a caller must send it; "" for none
 	t      *tokenizer
 	talks  *talks
+	pixels int        // the most in a picture, or 0 if it takes none
 	failed chan error // the engine's first error: what it holds after that can't be trusted
 	log    *log.Logger
 }
@@ -221,6 +222,7 @@ func (s *server) prepare(body io.Reader) (*order, error) {
 	q.sampler.random = mrand.New(mrand.NewPCG(seed, 0))
 
 	var err error
+	q.pixels = s.pixels
 	if q.ids, q.system, err = s.t.prompt(&q.chat); err != nil {
 		return nil, badRequest("%v", err)
 	}
@@ -342,6 +344,8 @@ func (s *server) run(ctx context.Context, q *order, a *answer, out *stream) erro
 	if out != nil {
 		out.begin()
 	}
+	k.show(q.pictures)
+	defer k.show(nil)
 	// A later request parts from this one after the system's part, or where the reply starts: its reasoning isn't
 	// sent back by every client.
 	logits, reused, err := k.read(ctx, q.ids, q.system, len(q.ids))
@@ -547,6 +551,7 @@ func serve(args []string) error {
 	pool := f.Int("pool", 0, "`tokens` of room for all conversations together (default half as much again as -size, or the same for one)")
 	size := f.Int("size", 131072, "`tokens` a conversation may have")
 	batch := f.Int("batch", 1024, "`tokens` of a prompt to read at once")
+	pixels := f.Int("pixels", 1<<21, "the most `pixels` in a picture: a larger one is shrunk. A token is 1024 of them. 0 is for no pictures, and leaves 1.2 GB of the first card free")
 	name := f.String("model", "", "the model's `name` (default the folder's)")
 	f.Usage = func() {
 		fmt.Fprint(f.Output(), serveUsage)
@@ -566,6 +571,9 @@ func serve(args []string) error {
 		if *pool = *size; *count > 1 {
 			*pool += *size / 2
 		}
+	}
+	if *pixels != 0 && (*pixels < 1<<18 || *pixels > mostPixels) {
+		return errors.New("-pixels is out of range")
 	}
 	if *count < 1 || *count > 16 || *pool < *size || *pool > *count**size {
 		return errors.New("-talks or -pool is out of range")
@@ -610,6 +618,14 @@ func serve(args []string) error {
 	if err := g.batches(min(*batch, *size), true); err != nil {
 		return err
 	}
+	if m.vision == nil {
+		*pixels = 0
+	}
+	if *pixels > 0 {
+		if err := g.see(*pixels); err != nil {
+			return fmt.Errorf("%w (-pixels 0 does without pictures)", err)
+		}
+	}
 	engines := make([]engine, *count)
 	for i := range engines {
 		if engines[i], err = g.open(); err != nil {
@@ -621,6 +637,7 @@ func serve(args []string) error {
 		return err
 	}
 	s := newServer(*name, key, t, k, os.Stderr)
+	s.pixels = *pixels
 	s.log.Printf("goin serving on %v: %s, loaded in %.1f s", l.Addr(), *name, time.Since(began).Seconds())
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

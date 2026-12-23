@@ -4,7 +4,7 @@
 
 Seeds whose expert or block choices are close to a tie are skipped, so any correct engine picks the same ones.
 """
-import json, os, sys
+import ast, json, math, os, sys
 import torch
 import transformers
 from transformers import Qwen4MoeTextConfig, Qwen4MoeForCausalLM
@@ -131,6 +131,98 @@ def make(name, spec, out):
           f"max |logit| {logits.abs().max():.3g}, {len(set(logits.argmax(-1).tolist()))} different picks")
 
 
+PICTURES = [(2, 3), (4, 1)]  # rows and columns of tokens, each 32 pixels a side
+
+
+def paint(rows, cols):
+    """The picture that the Go test paints too, [rows, cols, 3]."""
+    y, x, c = torch.meshgrid(torch.arange(rows), torch.arange(cols), torch.arange(3), indexing="ij")
+    return ((x * x // 7 + x * y // 5 + 3 * y * c + 40 * c) % 256).to(torch.uint8)
+
+
+def patches(rgb):
+    """Qwen2VLImageProcessor.patchify's order, before the values are scaled to -1..1."""
+    h, w = rgb.shape[0] // 16, rgb.shape[1] // 16
+    x = rgb.permute(2, 0, 1).reshape(3, h // 2, 2, 16, w // 2, 2, 16).permute(1, 4, 2, 5, 0, 3, 6)
+    return x.unsqueeze(5).expand(-1, -1, -1, -1, -1, 2, -1, -1).reshape(h * w, 3 * 2 * 16 * 16)
+
+
+def make_pictures(out):
+    """A model that sees two pictures: the tower's vectors for them, and the text model's logits around them."""
+    from transformers import Qwen4MoeConfig, Qwen4MoeForConditionalGeneration
+    text = dict(BASE, **MODELS["sparse"]["config"])
+    text["rope_parameters"] = dict(rope_type="default", rope_theta=10000.0, partial_rotary_factor=1.0,
+                                   mrope_section=[3, 3, 2], mrope_interleaved=True)
+    vision = dict(depth=2, hidden_size=144, intermediate_size=100, num_heads=2, num_position_embeddings=25,
+                  out_hidden_size=48, patch_size=16, temporal_patch_size=2, spatial_merge_size=2)
+    pad = 90
+    pixels = torch.cat([patches(paint(32 * r, 32 * c)) for r, c in PICTURES])
+    values = (pixels.float() - 127.5) / 127.5
+    grids = torch.tensor([[1, 2 * r, 2 * c] for r, c in PICTURES])
+    for seed in range(200):
+        closest[0] = float("inf")
+        cfg = Qwen4MoeConfig(text_config=text, vision_config=vision, image_token_id=pad, video_token_id=91,
+                             vision_start_token_id=92, vision_end_token_id=93)
+        cfg._attn_implementation = "eager"
+        model = Qwen4MoeForConditionalGeneration(cfg).eval()
+        randomize(model, seed)
+        for p in model.parameters():
+            p.data = p.data.to(torch.bfloat16).float()
+        for layer in model.model.language_model.layers:
+            layer.mlp.gate.register_forward_pre_hook(
+                lambda m, a: gap(a[0].reshape(-1, a[0].shape[-1]) @ m.weight.T, text["num_experts_per_tok"]))
+        g = torch.Generator().manual_seed(1000 + seed)
+        ids = torch.randint(0, pad, (56,), generator=g).tolist()
+        ids[9], ids[33] = 95, 95
+        for at, (r, c) in ((23, PICTURES[1]), (5, PICTURES[0])):  # one starts, and one ends, inside a block
+            ids[at:at] = [92] + [pad] * (r * c) + [93]
+
+        def run(ids):
+            t = torch.tensor([ids])
+            return model(input_ids=t, pixel_values=values, image_grid_thw=grids, mm_token_type_ids=(t == pad).int(),
+                         use_cache=False).logits[0]
+
+        with torch.no_grad():
+            vectors = model.model.visual(values, grid_thw=grids).pooler_output
+            logits, nxt, now = run(ids), [], list(ids)
+            last = logits[-1]
+            for _ in range(12):
+                nxt.append(int(last.argmax()))
+                now.append(nxt[-1])
+                last = run(now)[-1]
+        if closest[0] > MARGIN and pad not in nxt:
+            break
+        print(f"pictures: seed {seed} skipped, closest choice {closest[0]:.2g}")
+    else:
+        sys.exit("pictures: no usable seed")
+    d = os.path.join(out, "pictures")
+    model.to(torch.bfloat16).save_pretrained(d)
+    if os.path.exists(os.path.join(d, "generation_config.json")):
+        os.remove(os.path.join(d, "generation_config.json"))
+    # The file it is in needs torchvision, which nothing here does.
+    source = open(os.path.join(transformers.__path__[0], "models/qwen2_vl/image_processing_qwen2_vl.py")).read()
+    keep = [x for x in ast.parse(source).body if isinstance(x, ast.FunctionDef) and x.name == "smart_resize"]
+    names = {"math": math}
+    exec(compile(ast.Module(keep, []), "smart_resize", "exec"), names)
+    smart_resize = names["smart_resize"]
+    sizes = [(h, w) for h in (1, 15, 16, 48, 80, 300, 1080, 2160, 4000) for w in (1, 17, 100, 256, 720, 1920, 3840, 9000)
+             if max(h, w) <= 200 * min(h, w)]
+    shrunk = {}
+    for (h, w), (to_h, to_w) in {(50, 37): (64, 32), (150, 211): (32, 64), (40, 64): (96, 64), (33, 90): (33, 32)}.items():
+        x = torch.nn.functional.interpolate(paint(h, w).permute(2, 0, 1)[None], (to_h, to_w), mode="bicubic", antialias=True)
+        shrunk[f"{h} {w} {to_h} {to_w}"] = x[0].permute(1, 2, 0).flatten().tolist()
+    short = lambda rows: [[float(f"{v:.8g}") for v in row] for row in rows.tolist()]
+    with open(os.path.join(d, "golden.json"), "w") as f:
+        json.dump({"made_by": f"tools/fixtures.py, transformers {transformers.__version__}, seed {seed}",
+                   "ids": ids, "next": nxt, "logits": short(logits), "vectors": short(vectors),
+                   "pictures": PICTURES, "patches": patches(paint(32 * 4, 32)).tolist(),
+                   "fit": [[h, w, *smart_resize(h, w, 32, 1 << 16, most), most] for h, w in sizes for most in (1 << 18, 1 << 21)],
+                   "resized": shrunk}, f)
+    print(f"pictures: seed {seed}, closest choice {closest[0]:.2g}, max |logit| {logits.abs().max():.3g}, "
+          f"max |vector| {vectors.abs().max():.3g}, {len(set(logits.argmax(-1).tolist()))} different picks")
+
+
 watch()
 for name, spec in MODELS.items():
     make(name, spec, sys.argv[1])
+make_pictures(sys.argv[1])

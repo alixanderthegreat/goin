@@ -25,6 +25,8 @@ func newTapes(n, pool int) (all []engine) {
 	return all
 }
 
+func (e *tape) show(pictures) {}
+
 func (e *tape) place(at int, pages []int32) { e.table = append(e.table[:at:at], pages...) }
 
 func (e *tape) at(i int) *int { return &e.mem[int(e.table[i/pageTokens])*pageTokens+i%pageTokens] }

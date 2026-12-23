@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
 	"io"
 	"math"
 	"math/rand/v2"
@@ -14,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -29,6 +31,7 @@ type script struct {
 	pos   int
 	pause chan struct{} // if set, a step waits for it or its close
 	err   error
+	shown pictures
 }
 
 func (e *script) feed(ctx context.Context, ids []int, want bool) ([]float32, int, error) {
@@ -57,7 +60,12 @@ func (e *script) feed(ctx context.Context, ids []int, want bool) ([]float32, int
 func (e *script) save() (*mark, error)  { return &mark{pos: e.pos}, nil }
 func (e *script) restore(k *mark) error { e.pos = k.pos; return nil }
 func (e *script) reset() error          { e.pos = 0; return nil }
-func (e *script) place(int, []int32)    {}
+func (e *script) show(p pictures) {
+	if p != nil {
+		e.shown = p
+	}
+}
+func (e *script) place(int, []int32) {}
 
 type lines struct {
 	mu sync.Mutex
@@ -290,6 +298,41 @@ func TestServeRefuses(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestServePictures(t *testing.T) {
+	h, e, s, out := testServer(t, "</think>x<|im_end|>")
+	ask := func(url string) (int, string) {
+		return post(t, h, `{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"`+url+`"}},{"type":"text","text":"what is it?"}]}]}`)
+	}
+	m := image.NewGray(image.Rect(0, 0, 640, 320))
+	if status, body := ask(dataURL(t, m)); status != 400 || !strings.Contains(body, "no pictures") {
+		t.Errorf("without a tower: status %d: %s", status, body)
+	}
+	s.pixels = 1 << 18
+	if status, body := ask(dataURL(t, m)); status != 200 || !strings.Contains(body, `"prompt_tokens":`+strconv.Itoa(len(e.promptIDs(t, s))+200)) {
+		t.Errorf("status %d: %s", status, body)
+	}
+	if len(e.shown) != 1 {
+		t.Errorf("the engine was shown %d pictures, want 1", len(e.shown))
+	}
+	if status, body := ask("https://example.com/a.png"); status != 400 || !strings.Contains(body, "data: URL") {
+		t.Errorf("a picture elsewhere: status %d: %s", status, body)
+	}
+	if strings.Contains(out.String(), "base64") {
+		t.Error("the log has a picture")
+	}
+}
+
+// promptIDs gives the same prompt with nothing between the picture's marks.
+func (e *script) promptIDs(t *testing.T, s *server) []int {
+	t.Helper()
+	c := &chat{Messages: []message{{Role: "user", Content: json.RawMessage(`"what is it?"`)}}}
+	ids, _, err := s.t.prompt(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return append(ids, s.t.special[seeOpen], s.t.special[seeClose])
 }
 
 // TestServeTurns has one caller leave while it holds the engine and one while it waits, and expects the next to be served.
