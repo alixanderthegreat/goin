@@ -13,7 +13,7 @@ import (
 
 var api struct {
 	init, deviceGet, deviceGetCount, deviceGetName, deviceGetAttribute, contextRetain, contextRelease,
-	contextSetCurrent, memInfo, alloc, free, upload, uploadAsync, download, fill, moduleLoad, moduleUnload,
+	contextSetCurrent, memInfo, alloc, free, upload, uploadAsync, copy, download, fill, moduleLoad, moduleUnload,
 	moduleGetFunction, streamCreate, streamDestroy, streamSync, streamWaitEvent, eventCreate, eventDestroy,
 	eventRecord, launch, errorName uintptr
 }
@@ -29,7 +29,7 @@ var bind = sync.OnceValue(func() error {
 		"cuDevicePrimaryCtxRetain": &api.contextRetain, "cuDevicePrimaryCtxRelease_v2": &api.contextRelease,
 		"cuCtxSetCurrent": &api.contextSetCurrent, "cuMemGetInfo_v2": &api.memInfo, "cuMemAlloc_v2": &api.alloc,
 		"cuMemFree_v2": &api.free, "cuMemcpyHtoD_v2": &api.upload, "cuMemcpyHtoDAsync_v2": &api.uploadAsync,
-		"cuMemcpyDtoH_v2": &api.download, "cuMemsetD32Async": &api.fill, "cuModuleLoadData": &api.moduleLoad,
+		"cuMemcpyDtoH_v2": &api.download, "cuMemcpyDtoDAsync_v2": &api.copy, "cuMemsetD32Async": &api.fill, "cuModuleLoadData": &api.moduleLoad,
 		"cuModuleUnload": &api.moduleUnload, "cuModuleGetFunction": &api.moduleGetFunction,
 		"cuStreamCreate": &api.streamCreate, "cuStreamDestroy_v2": &api.streamDestroy,
 		"cuStreamSynchronize": &api.streamSync, "cuStreamWaitEvent": &api.streamWaitEvent,
@@ -313,6 +313,13 @@ func (s *Stream) Clear(b Buf, n int) {
 	}
 }
 
+// Copy copies n 32-bit values from one place on the card to another.
+func (s *Stream) Copy(to, from Buf, n int) {
+	if s.err == nil && n > 0 {
+		s.err = check("cuMemcpyDtoDAsync", call(api.copy, uintptr(to), uintptr(from), uintptr(4*n), s.handle))
+	}
+}
+
 func (s *Stream) Record(e Event) {
 	if s.err == nil {
 		s.err = check("cuEventRecord", call(api.eventRecord, uintptr(e), s.handle))
@@ -331,6 +338,9 @@ func (s *Stream) Check(err error) {
 		s.err = err
 	}
 }
+
+// Err is the first error so far, without waiting for what is still running.
+func (s *Stream) Err() error { return s.err }
 
 // Sync waits for everything so far.
 func (s *Stream) Sync() error {

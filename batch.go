@@ -36,7 +36,8 @@ type batch struct {
 	shared                           gpuVec
 	pleFound, pleKey, pleVal, pleOut cuda.Buf
 	partRows                         int
-	pending                          bool // the last block's output is still to be added to the streams
+	undo                             *undo // set in a check
+	pending                          bool  // the last block's output is still to be added to the streams
 }
 
 const (
@@ -121,6 +122,10 @@ func (b *batch) run(ids []int, want bool, in, out []float32) error {
 	b.pending = false
 	for i := range b.layers {
 		l := &b.layers[i]
+		if b.undo != nil {
+			r := b.undo.layers[i]
+			b.mixed, b.lk, b.rates, b.iqk = r.mixed, r.lk, r.rates, r.iqk
+		}
 		if b.ple != nil && c.PLELayers[0] == b.from+i+1 {
 			b.pre(embedded, nil)
 			embedded = 0
@@ -145,6 +150,12 @@ func (b *batch) run(ids []int, want bool, in, out []float32) error {
 			return err
 		}
 		return cuda.Download(out[:b.rows*n], b.hyper)
+	}
+	if b.undo != nil {
+		b.mix(&b.mixer, 0)
+		b.quantize(b.in, c.Hidden)
+		b.mul(&b.head, b.in, b.undo.logits)
+		return s.Sync()
 	}
 	if !want {
 		return s.Sync()
@@ -241,17 +252,11 @@ func (b *batch) linear(n *gpuLinear) {
 	b.mul(&n.z, b.in, b.z)
 	b.mulPlain(n.a, heads, c.Hidden, b.in.f, b.a)
 	b.mulPlain(n.b, heads, c.Hidden, b.in.f, b.b)
-	s.Launch(b.k["delta_conv_rows"], cuda.Over(all, 256), b.mixed, n.conv, n.past, b.conv, all, c.LinConv, m)
+	b.convolve(n, b.mixed)
 	s.Launch(b.k["delta_gates_rows"], cuda.Over(m*heads, 64), b.b, b.a, n.bias, n.rate, b.rates, heads, m, float32(1))
 	s.Launch(b.k["delta_norm_rows"], cuda.Grid{X: c.LinKeyHeads, Y: m, Block: 128, Shared: 2 * 128 * 4},
 		b.conv, b.lq, b.lk, c.LinKeyHeads, kd, keys, all, float32(1/math.Sqrt(float64(kd))))
-	if kd == 128 && vd == 128 {
-		s.Launch(b.k["delta_rule_rows_128"], cuda.Grid{X: heads, Block: 128}, b.lq, b.lk, b.conv, b.rates, n.state, b.recalled,
-			heads, heads/c.LinKeyHeads, 2*keys, keys, all, m)
-	} else {
-		s.Launch(b.k["delta_rule_rows"], cuda.Over(values, 128), b.lq, b.lk, b.conv, b.rates, n.state, b.recalled,
-			heads, kd, vd, heads/c.LinKeyHeads, 2*keys, keys, all, m)
-	}
+	b.recall(n, b.lq, b.lk, b.rates)
 	norm, shared := "delta_gnorm_rows", 128*4
 	if c.OutputGate == "sigmoid" {
 		norm, shared = "q4_gnorm_sig_rows", 128*8
@@ -259,6 +264,28 @@ func (b *batch) linear(n *gpuLinear) {
 	s.Launch(b.k[norm], cuda.Grid{X: heads, Y: m, Block: 128, Shared: shared}, b.recalled, b.z, n.scale, b.linOut.f, heads, vd, float32(c.Eps))
 	b.quantize(b.linOut, values)
 	b.mul(&n.o, b.linOut, b.sub)
+}
+
+// convolve mixes every row with the ones before it, and moves the past on.
+func (b *batch) convolve(n *gpuLinear, mixed cuda.Buf) {
+	c := b.c
+	all := 2*c.LinKeyHeads*c.LinKeyDim + c.LinValueHeads*c.LinValueDim
+	b.gpu.s.Launch(b.k["delta_conv_rows"], cuda.Over(all, 256), mixed, n.conv, n.past, b.conv, all, c.LinConv, b.rows)
+}
+
+// recall reads the state for every row, and moves it on.
+func (b *batch) recall(n *gpuLinear, lq, lk, rates cuda.Buf) {
+	c, s := b.c, b.gpu.s
+	kd, vd, heads := c.LinKeyDim, c.LinValueDim, c.LinValueHeads
+	keys, values := c.LinKeyHeads*kd, heads*vd
+	all := 2*keys + values
+	if kd == 128 && vd == 128 {
+		s.Launch(b.k["delta_rule_rows_128"], cuda.Grid{X: heads, Block: 128}, lq, lk, b.conv, rates, n.state, b.recalled,
+			heads, heads/c.LinKeyHeads, 2*keys, keys, all, b.rows)
+	} else {
+		s.Launch(b.k["delta_rule_rows"], cuda.Over(values, 128), lq, lk, b.conv, rates, n.state, b.recalled,
+			heads, kd, vd, heads/c.LinKeyHeads, 2*keys, keys, all, b.rows)
+	}
 }
 
 // splits is how many pieces to cut the keys of tiles tiles into, so that the card has enough to do.
@@ -295,9 +322,7 @@ func (b *batch) attention(t *gpuAttention, turns [3]cuda.Buf, starts cuda.Buf) {
 		s.Launch(b.k["qsa_idx_compress"], cuda.Grid{X: full - first, Block: n}, b.iqk, wide, at, t.filling, t.normIK, b.indexFreq, n, half, c.Block,
 			pos, first, c.Eps, 1, 1.0, t.blocks, starts, full, 0, byRow, byCol, 1)
 	}
-	if row := max(full*c.Block-pos, 0); row < m {
-		s.Launch(b.k["qsa_idx_tail"], cuda.Grid{X: m - row, Block: n}, b.iqk, wide, at, n, c.Block, pos, row, t.filling)
-	}
+	b.fill(t, b.iqk)
 	const threads = 256
 	if full > 0 {
 		s.Launch(b.k["qsa_idx_scores"], cuda.Grid{X: (full + 63) / 64, Y: (m + 31) / 32, Block: threads}, b.iq, t.blocks, c.IndexHeads, n, c.Block,
@@ -338,6 +363,14 @@ func (b *batch) attention(t *gpuAttention, turns [3]cuda.Buf, starts cuda.Buf) {
 	s.Launch(b.k["delta_attn_gate"], cuda.Over(m*heads, 256), b.attnOut.f, b.gate, m*heads)
 	b.quantize(b.attnOut, heads)
 	b.mul(&t.o, b.attnOut, b.sub)
+}
+
+// fill keeps the index keys of the block that the rows leave unfinished.
+func (b *batch) fill(t *gpuAttention, iqk cuda.Buf) {
+	c, n := b.c, b.c.IndexDim
+	if row := max((b.start+b.rows)/c.Block*c.Block-b.start, 0); row < b.rows {
+		b.gpu.s.Launch(b.k["qsa_idx_tail"], cuda.Grid{X: b.rows - row, Block: n}, iqk, (c.IndexHeads+1)*n, c.IndexHeads*n, n, c.Block, b.start, row, t.filling)
+	}
 }
 
 const actSilu = 1
@@ -434,6 +467,10 @@ func (b *batch) addPLE(ids []int) {
 	b.norms(b.hyper, p.normQuery, b.norm)
 	s.Launch(b.k["q4_ple_gate_rows"], cuda.Grid{X: c.Streams, Y: m, Block: 256, Shared: 256 * 4}, b.pleKey, b.norm, b.pleVal, b.pleOut, c.Hidden,
 		float32(1/math.Sqrt(float64(c.Hidden))))
-	b.norms(b.pleOut, p.normConv, b.up)
-	s.Launch(b.k["q4_ple_conv_rows"], cuda.Over(streams, 256), b.up, b.pleOut, p.conv, p.past, b.hyper, streams, c.PLEConv, c.NGram, b.start, m)
+	normed := b.up
+	if b.undo != nil {
+		normed = b.undo.ple
+	}
+	b.norms(b.pleOut, p.normConv, normed)
+	s.Launch(b.k["q4_ple_conv_rows"], cuda.Over(streams, 256), normed, b.pleOut, p.conv, p.past, b.hyper, streams, c.PLEConv, c.NGram, b.start, m)
 }

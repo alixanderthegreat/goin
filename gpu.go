@@ -17,10 +17,11 @@ import (
 // gpus is a model on one or more cards, each with its own run of layers. Its sequences run at the same time: while one
 // is on a card, another can be on the next.
 type gpus struct {
-	parts []*gpu
-	rows  int // the most tokens in a batch, or 0
-	seqs  []*seq
-	tower *tower // on the first card, or nil
+	parts  []*gpu
+	rows   int // the most tokens in a batch, or 0
+	checks int // and in a check
+	seqs   []*seq
+	tower  *tower // on the first card, or nil
 }
 
 // seq is a sequence on the cards. It shares nothing with the others but the weights and the pool that its keys and
@@ -37,6 +38,8 @@ type seq struct {
 	row     []float32   // a token's streams on their way from one card to the next
 	streams [][]float32 // and a batch's: two buffers for every card
 	logits  []float32
+	checked []int        // the last check's tokens
+	before  []int        // and recent before them
 	stepped atomic.Int64 // when it last took a token alone, in Unix milliseconds
 }
 
@@ -46,6 +49,7 @@ type gpuSeq struct {
 	placed int           // how much of the table is on the card
 	layers [][2]cuda.Buf // past and state, or blocks and filling
 	ple    cuda.Buf
+	undo   *undo // nil if it does no checks
 }
 
 // gpu is one card's part. It takes the weights of a loaded model, and its n-gram table, which stays on the
@@ -190,7 +194,13 @@ func (a *gpus) open() (*seq, error) {
 		}
 	}
 	for i, g := range a.parts {
-		if err := g.d.Do(func() (err error) { q.own[i], err = g.newSeq(); return err }); err != nil {
+		err := g.d.Do(func() (err error) {
+			if q.own[i], err = g.newSeq(); err == nil && a.checks > 1 {
+				q.own[i].undo, err = g.newUndo(a.checks)
+			}
+			return err
+		})
+		if err != nil {
 			return nil, err
 		}
 	}
