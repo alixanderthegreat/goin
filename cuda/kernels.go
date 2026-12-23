@@ -6,7 +6,7 @@ import (
 	"maps"
 )
 
-// kernels are goinfer's, unchanged, but for vision.cu and speech.cu, which are goin's own. The .ptx files are what the driver compiles, the .cu files their source.
+// kernels are goinfer's, unchanged, but for vision.cu and speech.cu, which are goin's own, and encoder.cu, which is in part. The .ptx files are what the driver compiles, the .cu files their source.
 // See LICENSE-goinfer.
 //
 //go:embed kernels/*.ptx
@@ -66,6 +66,15 @@ func (d *Device) Speech() (map[string]Func, error) {
 		"gemm_f16_tc80":   {"gemm_f16f32_tc80", "linear_f16_rows", "attn_f16_hd64_tc80"},
 		"audio_encoder":   {"audio_im2col_k3"},
 		"whisper_decoder": {"whisper_attn"},
+	})
+}
+
+// Encoder loads the kernels of the small text models, which need them as well.
+func (d *Device) Encoder() (map[string]Func, error) {
+	return d.some(map[string][]string{
+		"encoder":       {"encoder_attn_hd128", "encoder_attn_hd256", "encoder_attn_hd512", "encoder_norm", "encoder_gate"},
+		"vision":        {"vision_rope"},
+		"gemm_f16_tc80": {"gemm_f16f32_tc80"},
 	})
 }
 

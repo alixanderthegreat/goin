@@ -100,7 +100,7 @@ func TestMelWindow(t *testing.T) {
 
 func mustSpeechTokenizer(t *testing.T) *tokenizer {
 	t.Helper()
-	k, err := loadWhisperTokenizer(filepath.Join("testdata", "speech", "tokenizer.json"))
+	k, err := loadByteTokenizer(filepath.Join("testdata", "speech", "tokenizer.json"), nextWhisper)
 	if err != nil {
 		t.Fatal(err)
 	}

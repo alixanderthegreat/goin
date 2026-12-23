@@ -75,7 +75,7 @@ func loadTranscriber(dir string, card int) (*transcriber, *whisper, error) {
 	if s.r.Before == 0 && len(s.r.Suppress) > 1 { // an older checkpoint doesn't name it
 		s.r.Before = s.r.Suppress[len(s.r.Suppress)-2]
 	}
-	if s.t, err = loadWhisperTokenizer(filepath.Join(dir, "tokenizer.json")); err != nil {
+	if s.t, err = loadByteTokenizer(filepath.Join(dir, "tokenizer.json"), nextWhisper); err != nil {
 		return nil, nil, err
 	}
 	w, err := loadWhisper(dir, card)
@@ -89,8 +89,8 @@ func loadTranscriber(dir string, card int) (*transcriber, *whisper, error) {
 	return s, w, nil
 }
 
-// loadWhisperTokenizer reads the vocabulary, whose ids are its ranks. Its file writes a byte as a letter.
-func loadWhisperTokenizer(path string) (*tokenizer, error) {
+// loadByteTokenizer reads the vocabulary of a tokenizer.json, whose ids are its ranks. The file writes a byte as a letter.
+func loadByteTokenizer(path string, cut func(string) int) (*tokenizer, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -110,7 +110,7 @@ func loadWhisperTokenizer(path string) (*tokenizer, error) {
 		}
 		letters[r] = byte(b)
 	}
-	t := &tokenizer{pieces: make([]string, len(file.Model.Vocab)), ranks: map[string]int{}, cut: nextWhisper}
+	t := &tokenizer{pieces: make([]string, len(file.Model.Vocab)), ranks: map[string]int{}, cut: cut}
 	for word, id := range file.Model.Vocab {
 		piece := make([]byte, 0, len(word))
 		for _, r := range word {
