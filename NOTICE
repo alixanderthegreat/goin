@@ -1,3 +1,5 @@
+goin, Copyright 2026 alixanderthegreat, Apache License 2.0; see LICENSE.
+
 The model code here is a Go implementation of Qwen4 as published in Hugging Face transformers
 v5.26.0 (src/transformers/models/qwen4_moe), Copyright 2026 The Qwen Team and The HuggingFace Inc.
 team, Apache License 2.0; see LICENSE-transformers. It is a rewrite in another language, for the
