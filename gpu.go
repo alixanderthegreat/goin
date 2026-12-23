@@ -52,7 +52,8 @@ type gpuSeq struct {
 // host; it uses none of that model's own state but the last few tokens the table is looked up by.
 //
 // The kernels multiply int4 weights by a vector quantized to int8 with one scale. When exact is set they take
-// the vector as it is: slower, but close enough to the reference to test everything else against it.
+// the vector as it is: slower, but close enough to the reference to test everything else against it. Then the cache
+// of keys and values is f32 too, and not f16.
 type gpu struct {
 	m     *model
 	c     *config
@@ -492,7 +493,7 @@ func newGPU(m *model, index, from, to, size, pool int, exact bool) (*gpu, error)
 	g := &gpu{m: m, c: m.c, d: d, exact: exact, from: from, to: to, size: pagesOf(size) * pageTokens, pool: pagesOf(pool) * pageTokens}
 	err = d.Do(func() error {
 		var err error
-		if g.k, err = d.Kernels(); err != nil {
+		if g.k, err = d.Kernels(!exact); err != nil {
 			return err
 		}
 		if g.s, err = d.NewStream(); err != nil {
@@ -658,6 +659,10 @@ func (g *gpu) upload() {
 	streams, heads := c.Streams*c.Hidden, c.Heads*c.HeadDim
 	keys, values := c.LinKeyHeads*c.LinKeyDim, c.LinValueHeads*c.LinValueDim
 	kv := c.KVHeads * c.HeadDim
+	cache := g.pool * kv
+	if !g.exact {
+		cache /= 2 // f16
+	}
 	blocks := g.size/c.Block + 1
 	for i := g.from; i < g.to; i++ {
 		y := &m.layers[i]
@@ -682,7 +687,7 @@ func (g *gpu) upload() {
 			l.attn = &gpuAttention{
 				q: g.weight(t.q), k: g.weight(t.k), v: g.weight(t.v), o: g.weight(t.o), index: g.plain(&t.index),
 				normQ: g.offsets(t.normQ), normK: g.offsets(t.normK), normIQ: g.offsets(t.normIQ), normIK: g.offsets(t.normIK),
-				keys: g.alloc(g.pool * kv), values: g.alloc(g.pool * kv),
+				keys: g.alloc(cache), values: g.alloc(cache),
 			}
 		}
 		g.layers = append(g.layers, l)
