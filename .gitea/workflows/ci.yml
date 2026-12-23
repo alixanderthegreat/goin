@@ -1,0 +1,17 @@
+# CI on every push: vet, build and test. No third-party actions: the job fetches the commit's
+# archive from the API address the runner provides.
+name: ci
+on: [push]
+jobs:
+  go:
+    runs-on: golang
+    steps:
+      - name: fetch this commit
+        run: |
+          curl -fsSL -H "Authorization: token $TOKEN" -o /tmp/src.tar.gz \
+            "$GITEA_API/repos/$GITHUB_REPOSITORY/archive/$GITHUB_SHA.tar.gz"
+          mkdir -p /tmp/src && tar -xzf /tmp/src.tar.gz -C /tmp/src --strip-components=1
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: vet, build and test
+        run: cd /tmp/src && go vet ./... && go build ./... && go test -count=1 ./...
