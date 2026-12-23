@@ -1,0 +1,522 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
+
+const (
+	endOfText  = "<|endoftext|>"
+	imStart    = "<|im_start|>"
+	imEnd      = "<|im_end|>"
+	thinkOpen  = "<think>"
+	thinkClose = "</think>"
+	callOpen   = "<tool_call>"
+	callClose  = "</tool_call>"
+)
+
+// chat is a conversation as OpenAI's API gives it.
+type chat struct {
+	Messages []message         `json:"messages"`
+	Tools    []json.RawMessage `json:"tools"`
+	Thinking *bool             `json:"enable_thinking"`
+	Effort   string            `json:"reasoning_effort"`
+}
+
+type message struct {
+	Role       string          `json:"role"`
+	Content    json.RawMessage `json:"content"`
+	Reasoning  json.RawMessage `json:"reasoning_content"`
+	Reasoning2 json.RawMessage `json:"reasoning"` // another name for it
+	Calls      []toolCall      `json:"tool_calls"`
+	CallID     string          `json:"tool_call_id"`
+}
+
+type toolCall struct {
+	ID       string `json:"id"`
+	Type     string `json:"type"`
+	Function struct {
+		Name      string          `json:"name"`
+		Arguments json.RawMessage `json:"arguments"`
+	} `json:"function"`
+}
+
+// effort gives the level of reasoning the model is told. Names that only other models have go to the nearest.
+func (c *chat) effort() (string, error) {
+	level, ok := map[string]string{"": "", "xhigh": "xhigh", "high": "high", "medium": "high", "low": "low", "minimal": "low",
+		"off": "off", "none": "off"}[strings.ToLower(c.Effort)]
+	if !ok {
+		return "", fmt.Errorf("reasoning_effort %q: want xhigh, high, low or off", c.Effort)
+	}
+	think := c.Thinking == nil || *c.Thinking
+	switch {
+	case level == "" && think:
+		return "high", nil
+	case level == "":
+		return "off", nil
+	case c.Thinking != nil && think == (level == "off"):
+		return "", fmt.Errorf("enable_thinking %v and reasoning_effort %q contradict each other", think, c.Effort)
+	}
+	return level, nil
+}
+
+// prompt gives the tokens of a chat up to where the model's reply starts, by the rules of the checkpoint's
+// encoding_qwen4.py. Every part of a message is tokenized on its own and as text, so what a message says can't
+// become a control token. system is the length of the part before the first message that isn't the system's.
+func (t *tokenizer) prompt(c *chat) (ids []int, system int, err error) {
+	effort, err := c.effort()
+	if err != nil {
+		return nil, 0, err
+	}
+	if len(c.Messages) == 0 {
+		return nil, 0, errors.New("no messages")
+	}
+	markup := func(s string) { ids = t.markup(ids, s) }
+	text := func(parts ...string) {
+		for _, s := range parts {
+			ids = t.text(ids, s)
+		}
+	}
+	markup(imStart + "system\n")
+	text("Reasoning effort is set to " + effort + ".")
+	if len(c.Tools) > 0 {
+		markup("\n\n")
+		markup("# Tools\n\nYou may call one or more functions to assist with the user query.\n\n" +
+			"You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n")
+		for i, raw := range c.Tools {
+			v, err := parseValue(raw)
+			if err != nil || v.kind != '{' {
+				return nil, 0, fmt.Errorf("tool %d isn't a JSON object", i)
+			}
+			if f, ok := v.fields["function"]; !ok || v.fields["type"].text != "function" {
+				if !ok {
+					f = v
+				}
+				v = value{kind: '{', keys: []string{"type", "function"}, fields: map[string]value{"type": {kind: '"', text: "function"}, "function": f}}
+			}
+			text(v.String())
+			markup("\n")
+		}
+		markup("</tools>\n\nIf you choose to call a function, use exactly this format:\n")
+		markup(callOpen + "\n")
+		text("<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n")
+		markup(callClose)
+	}
+	markup(imEnd + "\n")
+	leading := true
+	for i, m := range orderResults(c.Messages) {
+		if m.Role == "developer" {
+			m.Role = "system"
+		}
+		if leading = leading && m.Role == "system"; !leading && system == 0 {
+			system = len(ids)
+		}
+		content, err := parts(m.Content)
+		if err != nil {
+			return nil, 0, fmt.Errorf("message %d: %w", i, err)
+		}
+		switch m.Role {
+		case "system", "user":
+			markup(imStart + m.Role + "\n")
+			text(content...)
+			markup(imEnd + "\n")
+		case "tool":
+			markup(imStart + "tool\n")
+			text(content...)
+			markup("\n" + imEnd + "\n")
+		case "assistant":
+			raw := m.Reasoning
+			if raw == nil {
+				raw = m.Reasoning2
+			}
+			reasoning, err := reasoningText(raw)
+			if err != nil {
+				return nil, 0, fmt.Errorf("message %d's reasoning: %w", i, err)
+			}
+			markup(imStart + "assistant\n")
+			markup(thinkOpen)
+			text(strings.TrimFunc(reasoning, pySpace))
+			markup(thinkClose)
+			text(trimParts(content)...)
+			for _, call := range m.Calls {
+				body, err := callText(&call)
+				if err != nil {
+					return nil, 0, fmt.Errorf("message %d's call of %s: %w", i, call.Function.Name, err)
+				}
+				markup(callOpen + "\n")
+				text(body)
+				markup(callClose)
+			}
+			markup(imEnd)
+			markup("\n")
+		default:
+			return nil, 0, fmt.Errorf("message %d has the role %q", i, m.Role)
+		}
+	}
+	if leading {
+		system = len(ids)
+	}
+	markup(imStart + "assistant\n")
+	markup(thinkOpen)
+	if effort == "off" {
+		markup(thinkClose)
+	}
+	return ids, system, nil
+}
+
+// pySpace is what Python's strip takes off.
+func pySpace(r rune) bool { return unicode.IsSpace(r) || r >= 0x1c && r <= 0x1f }
+
+// trimParts trims the parts as if they were one text.
+func trimParts(all []string) []string {
+	all = slices.Clone(all)
+	for i := range all {
+		if all[i] = strings.TrimLeftFunc(all[i], pySpace); all[i] != "" {
+			break
+		}
+	}
+	for i := len(all) - 1; i >= 0; i-- {
+		if all[i] = strings.TrimRightFunc(all[i], pySpace); all[i] != "" {
+			break
+		}
+	}
+	return all
+}
+
+// parts gives a message's texts.
+func parts(raw json.RawMessage) (all []string, err error) {
+	if raw == nil {
+		return nil, nil
+	}
+	v, err := parseValue(raw)
+	if err != nil {
+		return nil, err
+	}
+	switch v.kind {
+	case 'n':
+		return nil, nil
+	case '"':
+		return []string{v.text}, nil
+	case '[':
+		for _, x := range v.items {
+			switch kind := x.fields["type"].text; {
+			case x.kind == '"':
+				all = append(all, x.text)
+			case kind == "text":
+				all = append(all, x.fields["text"].text)
+			default:
+				return nil, fmt.Errorf("content of type %q isn't supported", kind)
+			}
+		}
+		return all, nil
+	}
+	return []string{v.String()}, nil
+}
+
+func reasoningText(raw json.RawMessage) (string, error) {
+	if raw == nil {
+		return "", nil
+	}
+	v, err := parseValue(raw)
+	if err != nil {
+		return "", err
+	}
+	switch v.kind {
+	case 'n':
+		return "", nil
+	case '"':
+		return v.text, nil
+	case '[':
+		var b strings.Builder
+		for _, x := range v.items {
+			if kind, ok := x.fields["type"]; x.kind == '{' && (!ok || kind.kind == 'n' || kind.text == "text") {
+				x = x.fields["text"]
+			}
+			if x.kind == '"' {
+				b.WriteString(x.text)
+			} else if x.kind != 0 {
+				x.write(&b)
+			}
+		}
+		return b.String(), nil
+	}
+	return v.String(), nil
+}
+
+// callText writes a call as the model does. The arguments are a JSON object, or a list of them, and as OpenAI's
+// API has it, in a string.
+func callText(call *toolCall) (string, error) {
+	var b strings.Builder
+	b.WriteString("<function=" + call.Function.Name + ">\n")
+	args := value{kind: 'n'}
+	var err error
+	if raw := call.Function.Arguments; raw != nil {
+		if args, err = parseValue(raw); err != nil {
+			return "", err
+		}
+	}
+	if args.kind == '"' {
+		s := strings.TrimFunc(args.text, pySpace)
+		if args = (value{kind: 'n'}); s != "" {
+			if args, err = parseValue([]byte(s)); err != nil {
+				return "", fmt.Errorf("the arguments aren't JSON: %w", err)
+			}
+			if args.kind == 'n' {
+				return "", errors.New("the arguments aren't an object")
+			}
+		}
+	}
+	all := []value{args}
+	if args.kind == '[' {
+		all = args.items
+	} else if args.kind == 'n' {
+		all = nil
+	}
+	for _, x := range all {
+		if x.kind != '{' {
+			return "", errors.New("the arguments aren't an object")
+		}
+		for _, k := range x.keys {
+			s := x.fields[k].text
+			if x.fields[k].kind != '"' {
+				s = x.fields[k].String()
+			}
+			b.WriteString("<parameter=" + k + ">\n" + s + "\n</parameter>\n")
+		}
+	}
+	b.WriteString("</function>\n")
+	return b.String(), nil
+}
+
+// orderResults puts every run of tool results in the order of the calls they answer, if it is known for all.
+func orderResults(all []message) []message {
+	all = slices.Clone(all)
+	var calls []toolCall
+	for i := 0; i < len(all); i++ {
+		if all[i].Role == "assistant" {
+			calls = all[i].Calls
+		}
+		if all[i].Role != "tool" {
+			continue
+		}
+		from := i
+		for i < len(all) && all[i].Role == "tool" {
+			i++
+		}
+		run := all[from:i]
+		i--
+		at := func(m message) int {
+			return slices.IndexFunc(calls, func(c toolCall) bool { return c.ID != "" && c.ID == m.CallID })
+		}
+		if !slices.ContainsFunc(run, func(m message) bool { return at(m) < 0 }) {
+			slices.SortStableFunc(run, func(a, b message) int { return at(a) - at(b) })
+		}
+	}
+	return all
+}
+
+// delta is a piece of a reply: some text of one kind, or a whole call.
+type delta struct {
+	reasoning, content string
+	call               *toolCall
+}
+
+// reply reads the model's tokens. The parts are told apart by control tokens, not by what the text says.
+type reply struct {
+	t        *tokenizer
+	tools    []json.RawMessage
+	thinking bool
+	calling  bool
+	body     strings.Builder // of a call
+	held     string          // a character's first bytes
+	calls    int
+	done     bool // the model ended its turn
+}
+
+// newReply is for what follows a prompt of c.
+func (t *tokenizer) newReply(c *chat) *reply {
+	effort, _ := c.effort()
+	return &reply{t: t, tools: c.Tools, thinking: effort != "off"}
+}
+
+// add takes the next token, and gives what it completes, if anything.
+func (r *reply) add(id int) (d delta) {
+	name, special := r.t.names[id]
+	if !special {
+		if r.calling {
+			r.body.WriteString(r.t.piece(id))
+			return d
+		}
+		s := r.held + r.t.piece(id)
+		n := len(s)
+		for i := 1; i <= min(utf8.UTFMax-1, len(s)); i++ {
+			if c := s[len(s)-i]; utf8.RuneStart(c) {
+				if !utf8.FullRuneInString(s[len(s)-i:]) {
+					n = len(s) - i
+				}
+				break
+			}
+		}
+		r.held = s[n:]
+		return r.say(s[:n])
+	}
+	switch {
+	case name == imEnd || name == endOfText:
+		d = r.end()
+		r.done = true
+	case name == thinkClose && r.thinking:
+		d = r.flush()
+		r.thinking = false
+	case name == callOpen && !r.thinking && !r.calling:
+		d = r.flush()
+		r.calling = true
+		r.body.Reset()
+	case name == callClose && r.calling:
+		r.calling = false
+		if call := parseCall(r.body.String(), r.tools); call != nil {
+			call.ID = "call_" + strconv.Itoa(r.calls)
+			r.calls++
+			return delta{call: call}
+		}
+		return delta{content: strings.ToValidUTF8(callOpen+r.body.String()+callClose, "\ufffd")} // better seen than lost
+	case r.calling:
+		r.body.WriteString(name)
+	default:
+		d = r.say(r.held + name)
+		r.held = ""
+	}
+	return d
+}
+
+// end gives what is left when the reply stops, whether the model ended it or not.
+func (r *reply) end() delta {
+	if r.calling {
+		r.calling = false
+		return delta{content: strings.ToValidUTF8(callOpen+r.body.String(), "\ufffd")}
+	}
+	return r.flush()
+}
+
+func (r *reply) flush() delta {
+	s := r.held
+	r.held = ""
+	return r.say(s)
+}
+
+func (r *reply) say(s string) delta {
+	s = strings.ToValidUTF8(s, "\ufffd")
+	if r.thinking {
+		return delta{reasoning: s}
+	}
+	return delta{content: s}
+}
+
+var (
+	callPattern  = regexp.MustCompile(`(?s)^\s*<function=(.*?)>\r?\n(.*)</function>\s*$`)
+	paramPattern = regexp.MustCompile(`(?s)(?:^|\r?\n)<parameter=(.*?)>\r?\n(.*?)\r?\n</parameter>`)
+)
+
+// parseCall reads what is between a call's control tokens, or gives nil if it isn't a call.
+func parseCall(body string, tools []json.RawMessage) *toolCall {
+	m := callPattern.FindStringSubmatch(strings.ToValidUTF8(body, "\ufffd"))
+	if m == nil || strings.TrimSpace(m[1]) == "" {
+		return nil
+	}
+	call := &toolCall{Type: "function"}
+	call.Function.Name = strings.TrimSpace(m[1])
+	var schemas value
+	for _, raw := range tools {
+		tool, _ := parseValue(raw)
+		if f, ok := tool.fields["function"]; ok {
+			tool = f
+		}
+		if tool.fields["name"].text == call.Function.Name {
+			schemas = tool.fields["parameters"].fields["properties"]
+		}
+	}
+	args := value{kind: '{', fields: map[string]value{}}
+	for _, p := range paramPattern.FindAllStringSubmatch(m[2], -1) {
+		if _, ok := args.fields[p[1]]; !ok {
+			args.keys = append(args.keys, p[1])
+		}
+		args.fields[p[1]] = argument(p[2], schemaType(schemas.fields[p[1]]))
+	}
+	text, _ := json.Marshal(args.String()) // a string, as OpenAI's API has it
+	call.Function.Arguments = text
+	return call
+}
+
+// argument reads a parameter as its schema has it. What doesn't fit stays a string.
+func argument(s, kind string) value {
+	raw := value{kind: '"', text: s}
+	if kind == "string" {
+		return raw
+	}
+	v, err := parseValue([]byte(s))
+	if err != nil {
+		return raw
+	}
+	fits := true
+	switch kind {
+	case "integer":
+		if v.kind == '0' && strings.ContainsAny(v.text, ".eE") {
+			whole, isWhole := strings.CutSuffix(pyNumber(v.text), ".0")
+			v.text, fits = whole, isWhole
+		}
+		fits = fits && v.kind == '0'
+	case "number":
+		fits = v.kind == '0'
+	case "boolean":
+		fits = v.kind == 't' || v.kind == 'f'
+	case "object":
+		fits = v.kind == '{'
+	case "array":
+		fits = v.kind == '['
+	case "null":
+		fits = v.kind == 'n'
+	}
+	if !fits {
+		return raw
+	}
+	return v
+}
+
+// schemaType gives the type a JSON schema asks for, or "" when that isn't plain.
+func schemaType(v value) string {
+	kinds := v.fields["type"]
+	if kinds.kind == '"' {
+		return strings.ToLower(kinds.text)
+	}
+	if kinds.kind == '[' {
+		for _, x := range kinds.items {
+			if x.text != "null" {
+				return strings.ToLower(x.text)
+			}
+		}
+		return "null"
+	}
+	for _, union := range []string{"anyOf", "oneOf"} {
+		for _, x := range v.fields[union].items {
+			if kind := schemaType(x); kind != "" && kind != "null" {
+				return kind
+			}
+		}
+	}
+	if _, ok := v.fields["properties"]; ok {
+		return "object"
+	}
+	if _, ok := v.fields["items"]; ok {
+		return "array"
+	}
+	if all := v.fields["enum"].items; len(all) > 0 && !slices.ContainsFunc(all, func(x value) bool { return x.kind != '"' }) {
+		return "string"
+	}
+	return ""
+}
