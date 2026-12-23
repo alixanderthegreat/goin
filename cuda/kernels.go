@@ -6,7 +6,7 @@ import (
 	"maps"
 )
 
-// kernels are goinfer's, unchanged, but for vision.cu, which is goin's own. The .ptx files are what the driver compiles, the .cu files their source.
+// kernels are goinfer's, unchanged, but for vision.cu and speech.cu, which are goin's own. The .ptx files are what the driver compiles, the .cu files their source.
 // See LICENSE-goinfer.
 //
 //go:embed kernels/*.ptx
@@ -14,8 +14,7 @@ var kernels embed.FS
 
 // Kernels loads the kernels a Qwen4 model needs.
 func (d *Device) Kernels() (map[string]Func, error) {
-	all := map[string]Func{}
-	for file, names := range map[string][]string{
+	return d.some(map[string][]string{
 		"qwen4": {"q4_rep", "q4_group_norm", "q4_hc_down_act", "q4_hc_mix", "q4_hc_inject", "q4_gnorm_sig", "q4_ple_gate", "q4_ple_conv",
 			"q4_dequant_w4"},
 		"qsa": {"qsa_idx_query", "qsa_idx_compress", "qsa_idx_tail", "qsa_idx_scores", "qsa_idx_scores_row", "qsa_topk", "qsa_union",
@@ -36,20 +35,7 @@ func (d *Device) Kernels() (map[string]Func, error) {
 		"prefill_batched": {"quant_vec_batched", "qk_norm_batched"},
 		"gemv_w4a8_rn":    {"gemv_w4a8_rn"},
 		"gemv_w4a8_tile":  {"gemv_w4a8_tile"},
-	} {
-		ptx, err := kernels.ReadFile("kernels/" + file + ".ptx")
-		if err != nil {
-			return nil, err
-		}
-		some, err := d.Load(ptx, names...)
-		if err != nil {
-			return nil, fmt.Errorf("%s.ptx: %w", file, err)
-		}
-		for name, f := range some {
-			all[name] = f
-		}
-	}
-	return all, nil
+	})
 }
 
 // TensorCores loads the kernels that need the tensor cores of an Ampere card or a newer one. An older card's
@@ -65,12 +51,27 @@ func (d *Device) TensorCores() (map[string]Func, error) {
 
 // Vision loads the kernels of the picture tower, which need the tensor cores too.
 func (d *Device) Vision() (map[string]Func, error) {
-	all := map[string]Func{}
-	for file, names := range map[string][]string{
+	return d.some(map[string][]string{
 		"vision":         {"vision_norm", "vision_gelu", "vision_rope"},
 		"gemm_f16_tc80":  {"gemm_f16f32_tc80"},
 		"attn_fused_vit": {"attn_vit_hd72_bm128"},
-	} {
+	})
+}
+
+// Speech loads Whisper's kernels, which need them as well.
+func (d *Device) Speech() (map[string]Func, error) {
+	return d.some(map[string][]string{
+		"speech":          {"speech_add"},
+		"vision":          {"vision_norm", "vision_gelu"},
+		"gemm_f16_tc80":   {"gemm_f16f32_tc80", "linear_f16_rows", "attn_f16_hd64_tc80"},
+		"audio_encoder":   {"audio_im2col_k3"},
+		"whisper_decoder": {"whisper_attn"},
+	})
+}
+
+func (d *Device) some(files map[string][]string) (map[string]Func, error) {
+	all := map[string]Func{}
+	for file, names := range files {
 		ptx, err := kernels.ReadFile("kernels/" + file + ".ptx")
 		if err != nil {
 			return nil, err

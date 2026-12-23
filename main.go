@@ -1,4 +1,4 @@
-// An engine and a server for Qwen4-35B-A3B, on NVIDIA cards or the CPU.
+// An engine and a server for Qwen4-35B-A3B, on NVIDIA cards or the CPU, and for Whisper, on a card.
 package main
 
 import (
@@ -11,7 +11,7 @@ import (
 )
 
 const usage = `usage: goin run [-gpus LAYERS,...] DIR N ID...
-       goin serve -gpus LAYERS,... [flags] DIR
+       goin serve [-gpus LAYERS,...] [-whisper DIR] [flags] [DIR]
        goin pack SRC DST`
 
 func main() {

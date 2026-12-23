@@ -361,7 +361,7 @@ func TestTower(t *testing.T) {
 	for exact := range 2 {
 		err := q.on(0, func(g *gpu) error {
 			g.s.Upload(q.tower.x, x)
-			q.tower.gelu(q.tower.x, len(x), exact)
+			g.gelu(q.tower.x, len(x), exact)
 			if err := g.s.Sync(); err != nil {
 				return err
 			}

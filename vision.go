@@ -242,7 +242,7 @@ func (t *tower) see(p *picture, on func(func() error) error) error {
 		s.Upload(t.pixels, values)
 		s.Upload(t.cos, cos)
 		s.Upload(t.sin, sin)
-		t.mul(&t.patch, t.pixels, t.x, rows, true)
+		t.g.gemm(&t.patch, t.pixels, t.x, rows, true)
 		return s.Sync()
 	})
 	for i := 0; i < len(t.blocks) && err == nil; i++ {
@@ -253,10 +253,10 @@ func (t *tower) see(p *picture, on func(func() error) error) error {
 	}
 	vectors := make([]float32, tokens*c.Out)
 	err = on(func() error {
-		t.normalize(&t.norm, rows)
-		t.mul(&t.first, t.normed, t.x, tokens, false)
-		t.gelu(t.x, tokens*t.first.out, 1)
-		t.mul(&t.last, t.x, t.seen, tokens, false)
+		t.g.normalize(&t.norm, t.x, t.normed, rows, t.v.c.Hidden, 1e-6)
+		t.g.gemm(&t.first, t.normed, t.x, tokens, false)
+		t.g.gelu(t.x, tokens*t.first.out, 1)
+		t.g.gemm(&t.last, t.x, t.seen, tokens, false)
 		if err := s.Sync(); err != nil {
 			return err
 		}
@@ -270,38 +270,39 @@ func (t *tower) see(p *picture, on func(func() error) error) error {
 
 func (t *tower) block(b *towerBlock, rows int) {
 	s, c, n := t.g.s, t.v.c, rows*t.v.c.Hidden/2
-	t.normalize(&b.norm1, rows)
-	t.mul(&b.q, t.normed, t.q, rows, false)
-	t.mul(&b.k, t.normed, t.k, rows, false)
-	t.mul(&b.val, t.normed, t.val, rows, false)
+	t.g.normalize(&b.norm1, t.x, t.normed, rows, t.v.c.Hidden, 1e-6)
+	t.g.gemm(&b.q, t.normed, t.q, rows, false)
+	t.g.gemm(&b.k, t.normed, t.k, rows, false)
+	t.g.gemm(&b.val, t.normed, t.val, rows, false)
 	for _, x := range []cuda.Buf{t.q, t.k} {
 		s.Launch(t.g.k["vision_rope"], cuda.Over(n, 256), x, t.cos, t.sin, c.Heads, visionHead/2, n)
 	}
 	const tile, shared = 128, 2 * (64*(80+8) + 80*(64+8)) // of the kernel's keys and values, padded
 	s.Launch(t.g.k["attn_vit_hd72_bm128"], cuda.Grid{X: c.Heads, Y: (rows + tile - 1) / tile, Block: 256, Shared: shared},
 		t.q, t.k, t.val, c.Heads, c.Heads, float32(1/math.Sqrt(visionHead)), rows, t.seen)
-	t.mul(&b.proj, t.seen, t.x, rows, true)
-	t.normalize(&b.norm2, rows)
-	t.mul(&b.up, t.normed, t.wide, rows, false)
-	t.gelu(t.wide, rows*c.Inner, 0)
-	t.mul(&b.down, t.wide, t.x, rows, true)
+	t.g.gemm(&b.proj, t.seen, t.x, rows, true)
+	t.g.normalize(&b.norm2, t.x, t.normed, rows, t.v.c.Hidden, 1e-6)
+	t.g.gemm(&b.up, t.normed, t.wide, rows, false)
+	t.g.gelu(t.wide, rows*c.Inner, 0)
+	t.g.gemm(&b.down, t.wide, t.x, rows, true)
 }
 
-// mul sets y to w times every row of x, or adds that to y.
-func (t *tower) mul(w *towerMat, x, y cuda.Buf, rows int, add bool) {
+// gemm sets y to w times every row of x, or adds that to y.
+func (g *gpu) gemm(w *towerMat, x, y cuda.Buf, rows int, add bool) {
 	more := 0
 	if add {
 		more = 1
 	}
-	t.g.s.Launch(t.g.k["gemm_f16f32_tc80"], cuda.Grid{X: (w.out + 127) / 128, Y: (rows + 127) / 128, Block: 256},
+	g.s.Launch(g.k["gemm_f16f32_tc80"], cuda.Grid{X: (w.out + 127) / 128, Y: (rows + 127) / 128, Block: 256},
 		w.w, x, w.b, w.out, w.in, rows, y, more)
 }
 
-func (t *tower) normalize(n *towerNorm, rows int) {
-	t.g.s.Launch(t.g.k["vision_norm"], cuda.Grid{X: rows, Block: 256}, t.x, n.w, n.b, t.normed, t.v.c.Hidden, float32(1e-6))
+// normalize sets y to the layer norm of every row of x.
+func (g *gpu) normalize(n *towerNorm, x, y cuda.Buf, rows, cols int, eps float32) {
+	g.s.Launch(g.k["vision_norm"], cuda.Grid{X: rows, Block: 256}, x, n.w, n.b, y, cols, eps)
 }
 
 // gelu is the exact one if exact is 1, or its tanh approximation.
-func (t *tower) gelu(x cuda.Buf, n, exact int) {
-	t.g.s.Launch(t.g.k["vision_gelu"], cuda.Over(n, 256), x, n, exact)
+func (g *gpu) gelu(x cuda.Buf, n, exact int) {
+	g.s.Launch(g.k["vision_gelu"], cuda.Over(n, 256), x, n, exact)
 }
