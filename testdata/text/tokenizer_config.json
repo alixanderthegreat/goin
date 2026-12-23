@@ -1,0 +1,103 @@
+{
+ "added_tokens_decoder": {
+  "3000": {
+   "content": "<|endoftext|>"
+  },
+  "3001": {
+   "content": "<|im_start|>"
+  },
+  "3002": {
+   "content": "<|im_end|>"
+  },
+  "3003": {
+   "content": "<|object_ref_start|>"
+  },
+  "3004": {
+   "content": "<|object_ref_end|>"
+  },
+  "3005": {
+   "content": "<|box_start|>"
+  },
+  "3006": {
+   "content": "<|box_end|>"
+  },
+  "3007": {
+   "content": "<|quad_start|>"
+  },
+  "3008": {
+   "content": "<|quad_end|>"
+  },
+  "3009": {
+   "content": "<|vision_start|>"
+  },
+  "3010": {
+   "content": "<|vision_end|>"
+  },
+  "3011": {
+   "content": "<|vision_pad|>"
+  },
+  "3012": {
+   "content": "<|image_pad|>"
+  },
+  "3013": {
+   "content": "<|video_pad|>"
+  },
+  "3014": {
+   "content": "<tool_call>"
+  },
+  "3015": {
+   "content": "</tool_call>"
+  },
+  "3016": {
+   "content": "<|fim_prefix|>"
+  },
+  "3017": {
+   "content": "<|fim_middle|>"
+  },
+  "3018": {
+   "content": "<|fim_suffix|>"
+  },
+  "3019": {
+   "content": "<|fim_pad|>"
+  },
+  "3020": {
+   "content": "<|repo_name|>"
+  },
+  "3021": {
+   "content": "<|file_sep|>"
+  },
+  "3022": {
+   "content": "<tool_response>"
+  },
+  "3023": {
+   "content": "</tool_response>"
+  },
+  "3024": {
+   "content": "<think>"
+  },
+  "3025": {
+   "content": "</think>"
+  },
+  "3026": {
+   "content": "<|audio_start|>"
+  },
+  "3027": {
+   "content": "<|audio_end|>"
+  },
+  "3028": {
+   "content": "<tts_pad>"
+  },
+  "3029": {
+   "content": "<tts_text_bos>"
+  },
+  "3030": {
+   "content": "<tts_text_eod>"
+  },
+  "3031": {
+   "content": "<tts_text_bos_single>"
+  },
+  "3032": {
+   "content": "<|audio_pad|>"
+  }
+ }
+}

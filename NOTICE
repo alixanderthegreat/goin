@@ -8,3 +8,7 @@ CPU and with int4 weights. testdata/ was made with that code by tools/fixtures.p
 The GPU kernels in cuda/kernels are goinfer's, unchanged (github.com/townsendmerino/goinfer), Copyright (c) 2026
 Francis Townsend-Merino, MIT License; see LICENSE-goinfer. gpu.go follows its Qwen4 engine. gemv_quant is
 from the same author's aikit, under the same license.
+
+chat.go and token.go follow encoding_qwen4.py and tokenization_qwen4.py of the Qwen4-35B-A3B checkpoint, by the Qwen Team,
+Apache License 2.0. testdata/text was made with them by tools/text_fixtures.py, and holds the first 3000 tokens of the
+checkpoint's vocabulary.
