@@ -32,7 +32,8 @@ type server struct {
 	embed    *embedder
 	reranker *reranker
 	name     string
-	key      string // a caller must send it; "" for none
+	origins  map[string]origin // of each model, by its name
+	key      string            // a caller must send it; "" for none
 	t        *tokenizer
 	talks    *talks
 	pixels   int        // the most in a picture, or 0 if it takes none
@@ -41,7 +42,22 @@ type server struct {
 }
 
 func newServer(name, key string, t *tokenizer, k *talks, out io.Writer) *server {
-	return &server{name: name, key: key, t: t, talks: k, failed: make(chan error, 1), log: log.New(out, "", 0)}
+	return &server{name: name, key: key, t: t, talks: k, origins: map[string]origin{}, failed: make(chan error, 1), log: log.New(out, "", 0)}
+}
+
+// origin is where a model came from and where it is.
+type origin struct {
+	dir   string
+	cards []int // as this process counts them
+}
+
+// listed is a model as /v1/models has it: OpenAI's fields, and goin's own for whoever wants to know what is loaded.
+func (s *server) listed(name string) map[string]any {
+	m := map[string]any{"id": name, "object": "model", "owned_by": "goin"}
+	if p, ok := s.origins[name]; ok {
+		m["path"], m["cards"] = p.dir, p.cards
+	}
+	return m
 }
 
 // small gives the names of the models beside the chat's.
@@ -66,12 +82,14 @@ func (s *server) handler() http.Handler {
 	mux.HandleFunc("GET /v1/models", func(w http.ResponseWriter, _ *http.Request) {
 		list := []any{}
 		if s.talks != nil {
-			list = append(list, map[string]any{"id": s.name, "object": "model", "owned_by": "goin", "context_length": s.talks.size})
+			chat := s.listed(s.name)
+			chat["context_length"] = s.talks.size
+			list = append(list, chat)
 		}
 		for _, name := range s.small() {
-			list = append(list, map[string]any{"id": name, "object": "model", "owned_by": "goin"})
+			list = append(list, s.listed(name))
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": list})
+		writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": list, "build": build()})
 	})
 	if s.talks != nil {
 		mux.HandleFunc("POST /v1/chat/completions", s.complete)
@@ -670,6 +688,11 @@ func serve(args []string) error {
 		if err != nil {
 			return err
 		}
+		cards, _, err := parseSplit(*split)
+		if err != nil {
+			return err
+		}
+		s.origins[*name] = origin{dir, cards}
 	}
 	if *ear != "" {
 		t, w, err := loadTranscriber(*ear, *earCard)
@@ -678,6 +701,7 @@ func serve(args []string) error {
 		}
 		defer w.close()
 		s.speech = newSpeech(*earName, t)
+		s.origins[*earName] = origin{*ear, []int{*earCard}}
 	}
 	if *embed != "" {
 		x, e, err := loadEmbedder(*embed, *embedName, *embedCard)
@@ -686,6 +710,7 @@ func serve(args []string) error {
 		}
 		defer e.close()
 		s.embed = x
+		s.origins[*embedName] = origin{*embed, []int{*embedCard}}
 	}
 	if *rank != "" {
 		x, e, err := loadReranker(*rank, *rankName, *rankCard)
@@ -694,9 +719,10 @@ func serve(args []string) error {
 		}
 		defer e.close()
 		s.reranker = x
+		s.origins[*rankName] = origin{*rank, []int{*rankCard}}
 	}
 	names = append(names, s.small()...)
-	s.log.Printf("goin serving on %v: %s, loaded in %.1f s", l.Addr(), strings.Join(names, ", "), time.Since(began).Seconds())
+	s.log.Printf("goin serving on %v: %s, loaded in %.1f s, build %s", l.Addr(), strings.Join(names, ", "), time.Since(began).Seconds(), build())
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()

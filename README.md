@@ -82,7 +82,8 @@ Keep the original, beside the packed one: a large table of it is still read from
 goin serve -gpus 20,20 -model qwen4 Qwen4-35B-A3B.goin
 ```
 
-It is ready when it says `goin serving on 127.0.0.1:11435`.
+It is ready when it says `goin serving on 127.0.0.1:11435`. That line ends with the commit it was built from, and
+`/v1/models` gives it as `build`, with each model's folder (`path`) and `cards`.
 
 **4. Ask it something:**
 
