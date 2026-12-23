@@ -25,8 +25,10 @@ import (
 
 const maxBody = 64 << 20
 
-// server answers OpenAI's chat API for one model, some requests at a time.
+// server answers OpenAI's chat API for one model, some requests at a time, and its transcription API for another. It may
+// have only one of the two.
 type server struct {
+	speech *speech
 	name   string
 	key    string // a caller must send it; "" for none
 	t      *tokenizer
@@ -46,10 +48,21 @@ func (s *server) handler() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 	mux.HandleFunc("GET /v1/models", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{"object": "list",
-			"data": []any{map[string]any{"id": s.name, "object": "model", "owned_by": "goin", "context_length": s.talks.size}}})
+		list := []any{}
+		if s.talks != nil {
+			list = append(list, map[string]any{"id": s.name, "object": "model", "owned_by": "goin", "context_length": s.talks.size})
+		}
+		if s.speech != nil {
+			list = append(list, map[string]any{"id": s.speech.name, "object": "model", "owned_by": "goin"})
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": list})
 	})
-	mux.HandleFunc("POST /v1/chat/completions", s.complete)
+	if s.talks != nil {
+		mux.HandleFunc("POST /v1/chat/completions", s.complete)
+	}
+	if s.speech != nil {
+		mux.HandleFunc("POST /v1/audio/transcriptions", s.transcribe)
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if s.key != "" && subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+s.key)) != 1 {
 			writeError(w, &apiError{http.StatusUnauthorized, "the API key is missing or wrong"})
@@ -280,17 +293,7 @@ func (s *server) complete(w http.ResponseWriter, r *http.Request) {
 	}
 	status := http.StatusOK
 	if err != nil {
-		var known *apiError
-		if gone := r.Context().Err(); gone != nil && errors.Is(err, gone) {
-			known = &apiError{clientGone, "the caller left"}
-		} else if !errors.As(err, &known) {
-			known = &apiError{http.StatusInternalServerError, "the engine failed"}
-			s.log.Printf("error: %v", err)
-			select {
-			case s.failed <- err:
-			default:
-			}
-		}
+		known := s.known(r.Context(), err)
 		status = known.status
 		if out != nil && out.begun {
 			out.send(errorBody(known))
@@ -535,13 +538,30 @@ func (o *stream) send(x any) {
 }
 
 const serveUsage = `usage: goin serve -gpus LAYERS,... [flags] DIR
+       goin serve -whisper DIR [flags]
 
-It answers GET /health, GET /v1/models and POST /v1/chat/completions. With GOIN_API_KEY set, a caller must send that key
-as a bearer token; without it, only this machine may be served.
+It answers GET /health, GET /v1/models and POST /v1/chat/completions, and with -whisper POST /v1/audio/transcriptions, which
+takes 16 kHz WAV files. With GOIN_API_KEY set, a caller must send that key as a bearer token; without it, only this machine
+may be served.
 
 `
 
 var plainName = regexp.MustCompile(`^[A-Za-z0-9._/-]+$`)
+
+// nameOr gives a model's name: the folder's if there is none.
+func nameOr(name, dir string) (string, error) {
+	if name == "" {
+		full, err := filepath.Abs(dir)
+		if err != nil {
+			return "", err
+		}
+		name = filepath.Base(full)
+	}
+	if !plainName.MatchString(name) {
+		return "", fmt.Errorf("model name %q: only letters, digits and ._/-", name)
+	}
+	return name, nil
+}
 
 func serve(args []string) error {
 	f := flag.NewFlagSet("serve", flag.ExitOnError)
@@ -553,12 +573,16 @@ func serve(args []string) error {
 	batch := f.Int("batch", 1024, "`tokens` of a prompt to read at once")
 	pixels := f.Int("pixels", 1<<21, "the most `pixels` in a picture: a larger one is shrunk. A token is 1024 of them. 0 is for no pictures, and leaves 1.2 GB of the first card free")
 	name := f.String("model", "", "the model's `name` (default the folder's)")
+	ear := f.String("whisper", "", "the `folder` of a Whisper checkpoint, to transcribe speech with")
+	earName := f.String("whisper-model", "", "its `name` (default the folder's)")
+	earCard := f.Int("whisper-gpu", 0, "the `card` it goes on")
 	f.Usage = func() {
 		fmt.Fprint(f.Output(), serveUsage)
 		f.PrintDefaults()
 	}
 	f.Parse(args)
-	if f.NArg() != 1 || *split == "" {
+	chats := f.NArg() == 1 && *split != ""
+	if !chats && (f.NArg() > 0 || *split != "" || *ear == "") {
 		f.Usage()
 		os.Exit(2)
 	}
@@ -578,19 +602,16 @@ func serve(args []string) error {
 	if *count < 1 || *count > 16 || *pool < *size || *pool > *count**size {
 		return errors.New("-talks or -pool is out of range")
 	}
-	if *name == "" {
-		full, err := filepath.Abs(dir)
-		if err != nil {
+	var err error
+	if chats {
+		if *name, err = nameOr(*name, dir); err != nil {
 			return err
 		}
-		*name = filepath.Base(full)
 	}
-	if !plainName.MatchString(*name) {
-		return fmt.Errorf("-model %q: only letters, digits and ._/-", *name)
-	}
-	cards, layers, err := parseSplit(*split)
-	if err != nil {
-		return err
+	if *ear != "" {
+		if *earName, err = nameOr(*earName, *ear); err != nil {
+			return err
+		}
 	}
 	l, err := net.Listen("tcp", *addr)
 	if err != nil {
@@ -602,43 +623,28 @@ func serve(args []string) error {
 	}
 
 	began := time.Now()
-	t, err := loadTokenizer(dir)
-	if err != nil {
-		return err
-	}
-	m, err := load(dir)
-	if err != nil {
-		return err
-	}
-	g, err := newGPUs(m, cards, layers, *size, *pool, false)
-	if err != nil {
-		return err
-	}
-	defer g.close()
-	if err := g.batches(min(*batch, *size), true); err != nil {
-		return err
-	}
-	if m.vision == nil {
-		*pixels = 0
-	}
-	if *pixels > 0 {
-		if err := g.see(*pixels); err != nil {
-			return fmt.Errorf("%w (-pixels 0 does without pictures)", err)
+	s := newServer(*name, key, nil, nil, os.Stderr)
+	var names []string
+	if chats {
+		names = append(names, *name)
+		g, err := s.loadChat(dir, *split, *size, *pool, *batch, *count, *pixels)
+		if g != nil {
+			defer g.close()
 		}
-	}
-	engines := make([]engine, *count)
-	for i := range engines {
-		if engines[i], err = g.open(); err != nil {
+		if err != nil {
 			return err
 		}
 	}
-	k, err := newTalks(engines, *size, *pool)
-	if err != nil {
-		return err
+	if *ear != "" {
+		names = append(names, *earName)
+		t, w, err := loadTranscriber(*ear, *earCard)
+		if err != nil {
+			return err
+		}
+		defer w.close()
+		s.speech = newSpeech(*earName, t)
 	}
-	s := newServer(*name, key, t, k, os.Stderr)
-	s.pixels = *pixels
-	s.log.Printf("goin serving on %v: %s, loaded in %.1f s", l.Addr(), *name, time.Since(began).Seconds())
+	s.log.Printf("goin serving on %v: %s, loaded in %.1f s", l.Addr(), strings.Join(names, " and "), time.Since(began).Seconds())
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
@@ -655,9 +661,50 @@ func serve(args []string) error {
 	defer cancel()
 	if h.Shutdown(stop) != nil {
 		h.Close() // ends the requests that are left
-		for range *count {
-			k.turns <- struct{}{}
+		if s.talks != nil {
+			for range *count {
+				s.talks.turns <- struct{}{}
+			}
+		}
+		if s.speech != nil {
+			s.speech.turn <- struct{}{}
 		}
 	}
 	return err
+}
+
+// loadChat puts the chat model on the cards. They are the caller's to close, even after an error.
+func (s *server) loadChat(dir, split string, size, pool, batch, count, pixels int) (*gpus, error) {
+	cards, layers, err := parseSplit(split)
+	if err != nil {
+		return nil, err
+	}
+	if s.t, err = loadTokenizer(dir); err != nil {
+		return nil, err
+	}
+	m, err := load(dir)
+	if err != nil {
+		return nil, err
+	}
+	g, err := newGPUs(m, cards, layers, size, pool, false)
+	if err != nil {
+		return nil, err
+	}
+	if err := g.batches(min(batch, size), true); err != nil {
+		return g, err
+	}
+	if m.vision != nil && pixels > 0 {
+		if err := g.see(pixels); err != nil {
+			return g, fmt.Errorf("%w (-pixels 0 does without pictures)", err)
+		}
+		s.pixels = pixels
+	}
+	engines := make([]engine, count)
+	for i := range engines {
+		if engines[i], err = g.open(); err != nil {
+			return g, err
+		}
+	}
+	s.talks, err = newTalks(engines, size, pool)
+	return g, err
 }

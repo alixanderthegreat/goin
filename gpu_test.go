@@ -166,18 +166,6 @@ func makeModel(t *testing.T, seed uint64) string {
 	return dir
 }
 
-func fromF16(h uint16) float32 {
-	exp, frac := int(h>>10&31), float64(h&1023)
-	x := math.Ldexp(frac, -24)
-	if exp > 0 {
-		x = math.Ldexp(1024+frac, exp-25)
-	}
-	if h>>15 == 1 {
-		x = -x
-	}
-	return float32(x)
-}
-
 func TestF16(t *testing.T) {
 	for h := range uint16(0x7c00) {
 		if got := toF16(fromF16(h)); got != h {

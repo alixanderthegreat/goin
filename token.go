@@ -15,12 +15,14 @@ import (
 	"unicode/utf8"
 )
 
-// tokenizer turns text into Qwen4's tokens: byte pairs merged by rank, within the pieces that next cuts.
+// tokenizer turns text into a model's tokens: byte pairs merged by rank, within the pieces that
+// cut makes.
 type tokenizer struct {
 	pieces  []string // by id
 	ranks   map[string]int
 	special map[string]int // the control tokens
 	names   map[int]string
+	cut     func(string) int // gives the length of a text's first piece
 }
 
 // textFiles are the files of a checkpoint that a tokenizer is made of.
@@ -33,7 +35,7 @@ func loadTokenizer(dir string) (*tokenizer, error) {
 	if err != nil {
 		return nil, err
 	}
-	t := &tokenizer{ranks: map[string]int{}, special: map[string]int{}, names: map[int]string{}}
+	t := &tokenizer{ranks: map[string]int{}, special: map[string]int{}, names: map[int]string{}, cut: next}
 	lines := bufio.NewScanner(bytes.NewReader(data))
 	for lines.Scan() {
 		if lines.Text() == "" {
@@ -50,10 +52,8 @@ func loadTokenizer(dir string) (*tokenizer, error) {
 	if err := lines.Err(); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	for b := range 256 {
-		if _, ok := t.ranks[string([]byte{byte(b)})]; !ok {
-			return nil, fmt.Errorf("%s: no token for byte %d", path, b)
-		}
+	if err := t.whole(path); err != nil {
+		return nil, err
 	}
 
 	path = filepath.Join(dir, textFiles[1])
@@ -80,10 +80,20 @@ func loadTokenizer(dir string) (*tokenizer, error) {
 	return t, nil
 }
 
+// whole tells whether any text can be made of the pieces.
+func (t *tokenizer) whole(path string) error {
+	for b := range 256 {
+		if _, ok := t.ranks[string([]byte{byte(b)})]; !ok {
+			return fmt.Errorf("%s: no token for byte %d", path, b)
+		}
+	}
+	return nil
+}
+
 // text adds s to ids as plain text: a control token's name in it is only letters.
 func (t *tokenizer) text(ids []int, s string) []int {
 	for len(s) > 0 {
-		n := next(s)
+		n := t.cut(s)
 		ids = t.merge(ids, s[:n])
 		s = s[n:]
 	}
