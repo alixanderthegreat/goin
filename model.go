@@ -1,7 +1,6 @@
 package main
 
 import (
-	"fmt"
 	"math"
 	"os"
 	"strconv"
@@ -18,9 +17,11 @@ type model struct {
 	ple    *ple
 	mixer  hyper
 	head   mat
+	vision *vision // nil if the checkpoint has none
 
-	pos      int
-	cos, sin []float32 // the rotation at pos
+	pictures pictures // what the tokens to come may be of
+	spot     spot     // the last token's
+	cos, sin []float32
 	freq     []float32
 
 	x           []float32 // the streams
@@ -63,7 +64,7 @@ func load(dir string) (*model, error) {
 
 func newModel(l *loader) (*model, error) {
 	c := l.c
-	m := &model{c: c}
+	m := &model{c: c, spot: noSpot}
 	m.embed = l.plain("model.embed_tokens.weight", c.Vocab, c.Hidden)
 	m.head = l.weight("lm_head.weight", c.Vocab, c.Hidden)
 	m.mixer = newHyper(l, "model.hyper_connection_mixer.", false)
@@ -85,6 +86,9 @@ func newModel(l *loader) (*model, error) {
 		y.up = append(y.up, l.weight(at+"mlp.shared_expert.up_proj.weight", c.SharedDim, c.Hidden))
 		y.down = append(y.down, l.weight(at+"mlp.shared_expert.down_proj.weight", c.Hidden, c.SharedDim))
 		m.layers = append(m.layers, y)
+	}
+	if c.Vision != nil && l.tensors["model.visual.patch_embed.proj.weight"] != nil {
+		m.vision = newVision(l)
 	}
 	l.unused()
 	if l.err != nil {
@@ -124,20 +128,21 @@ func newModel(l *loader) (*model, error) {
 // step feeds one token. It gives the next token's logits if asked to, in a slice the next step reuses.
 func (m *model) step(id int, want bool) ([]float32, error) {
 	c := m.c
-	if id < 0 || id >= c.Vocab {
-		return nil, fmt.Errorf("token id %d is outside the vocabulary of %d", id, c.Vocab)
+	at, err := m.pictures.next(m.spot, id, c)
+	if err != nil {
+		return nil, err
 	}
+	m.spot = at
 	for i, f := range m.freq {
-		s, co := math.Sincos(float64(float32(m.pos) * f)) // the reference's angle is an f32 product
+		s, co := math.Sincos(float64(float32(at[c.axis(i)]) * f)) // the reference's angle is an f32 product
 		m.sin[i], m.cos[i] = float32(s), float32(co)
 	}
-	m.pos++
-	m.embed.row(id, m.x[:c.Hidden])
+	m.vector(m.pictures, id, m.x[:c.Hidden])
 	for s := 1; s < c.Streams; s++ {
 		copy(m.x[s*c.Hidden:], m.x[:c.Hidden])
 	}
 	if m.ple != nil {
-		m.ple.lookup(id)
+		m.ple.lookup(c.word(id))
 	}
 	for i := range m.layers {
 		y := &m.layers[i]

@@ -16,6 +16,8 @@ const (
 	endOfText  = "<|endoftext|>"
 	imStart    = "<|im_start|>"
 	imEnd      = "<|im_end|>"
+	seeOpen    = "<|vision_start|>"
+	seeClose   = "<|vision_end|>"
 	thinkOpen  = "<think>"
 	thinkClose = "</think>"
 	callOpen   = "<tool_call>"
@@ -28,6 +30,9 @@ type chat struct {
 	Tools    []json.RawMessage `json:"tools"`
 	Thinking *bool             `json:"enable_thinking"`
 	Effort   string            `json:"reasoning_effort"`
+
+	pixels   int      // the most a picture may have, or 0 if there can be none
+	pictures pictures // what prompt found
 }
 
 type message struct {
@@ -79,9 +84,20 @@ func (t *tokenizer) prompt(c *chat) (ids []int, system int, err error) {
 		return nil, 0, errors.New("no messages")
 	}
 	markup := func(s string) { ids = t.markup(ids, s) }
-	text := func(parts ...string) {
-		for _, s := range parts {
-			ids = t.text(ids, s)
+	text := func(s string) { ids = t.text(ids, s) }
+	c.pictures = pictures{}
+	say := func(parts []part) {
+		for _, x := range parts {
+			if x.picture == nil {
+				text(x.text)
+				continue
+			}
+			c.pictures[x.picture.id] = x.picture
+			markup(seeOpen)
+			for i := range x.picture.rows * x.picture.cols {
+				ids = append(ids, x.picture.id+i)
+			}
+			markup(seeClose)
 		}
 	}
 	markup(imStart + "system\n")
@@ -118,18 +134,18 @@ func (t *tokenizer) prompt(c *chat) (ids []int, system int, err error) {
 		if leading = leading && m.Role == "system"; !leading && system == 0 {
 			system = len(ids)
 		}
-		content, err := parts(m.Content)
+		content, err := parts(m.Content, c.pixels)
 		if err != nil {
 			return nil, 0, fmt.Errorf("message %d: %w", i, err)
 		}
 		switch m.Role {
 		case "system", "user":
 			markup(imStart + m.Role + "\n")
-			text(content...)
+			say(content)
 			markup(imEnd + "\n")
 		case "tool":
 			markup(imStart + "tool\n")
-			text(content...)
+			say(content)
 			markup("\n" + imEnd + "\n")
 		case "assistant":
 			raw := m.Reasoning
@@ -144,7 +160,7 @@ func (t *tokenizer) prompt(c *chat) (ids []int, system int, err error) {
 			markup(thinkOpen)
 			text(strings.TrimFunc(reasoning, pySpace))
 			markup(thinkClose)
-			text(trimParts(content)...)
+			say(trimParts(content))
 			for _, call := range m.Calls {
 				body, err := callText(&call)
 				if err != nil {
@@ -174,24 +190,30 @@ func (t *tokenizer) prompt(c *chat) (ids []int, system int, err error) {
 // pySpace is what Python's strip takes off.
 func pySpace(r rune) bool { return unicode.IsSpace(r) || r >= 0x1c && r <= 0x1f }
 
-// trimParts trims the parts as if they were one text.
-func trimParts(all []string) []string {
+// part is a piece of a message: a text or a picture.
+type part struct {
+	text    string
+	picture *picture
+}
+
+// trimParts trims the parts as if they were one text, up to a picture.
+func trimParts(all []part) []part {
 	all = slices.Clone(all)
 	for i := range all {
-		if all[i] = strings.TrimLeftFunc(all[i], pySpace); all[i] != "" {
+		if all[i].text = strings.TrimLeftFunc(all[i].text, pySpace); all[i] != (part{}) {
 			break
 		}
 	}
 	for i := len(all) - 1; i >= 0; i-- {
-		if all[i] = strings.TrimRightFunc(all[i], pySpace); all[i] != "" {
+		if all[i].text = strings.TrimRightFunc(all[i].text, pySpace); all[i] != (part{}) {
 			break
 		}
 	}
 	return all
 }
 
-// parts gives a message's texts.
-func parts(raw json.RawMessage) (all []string, err error) {
+// parts gives what a message says. Its pictures may have up to so many pixels.
+func parts(raw json.RawMessage, pixels int) (all []part, err error) {
 	if raw == nil {
 		return nil, nil
 	}
@@ -203,21 +225,33 @@ func parts(raw json.RawMessage) (all []string, err error) {
 	case 'n':
 		return nil, nil
 	case '"':
-		return []string{v.text}, nil
+		return []part{{text: v.text}}, nil
 	case '[':
 		for _, x := range v.items {
 			switch kind := x.fields["type"].text; {
 			case x.kind == '"':
-				all = append(all, x.text)
+				all = append(all, part{text: x.text})
 			case kind == "text":
-				all = append(all, x.fields["text"].text)
+				all = append(all, part{text: x.fields["text"].text})
+			case kind == "image_url" && pixels == 0:
+				return nil, errors.New("this server takes no pictures")
+			case kind == "image_url":
+				url := x.fields["image_url"]
+				if url.kind == '{' {
+					url = url.fields["url"]
+				}
+				p, err := readPicture(url.text, pixels)
+				if err != nil {
+					return nil, fmt.Errorf("a picture: %w", err)
+				}
+				all = append(all, part{picture: p})
 			default:
 				return nil, fmt.Errorf("content of type %q isn't supported", kind)
 			}
 		}
 		return all, nil
 	}
-	return []string{v.String()}, nil
+	return []part{{text: v.String()}}, nil
 }
 
 func reasoningText(raw json.RawMessage) (string, error) {

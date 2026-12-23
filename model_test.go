@@ -151,7 +151,7 @@ func TestGoldenBites(t *testing.T) {
 }
 
 func TestPack(t *testing.T) {
-	for _, name := range fixtures {
+	for _, name := range append([]string{"pictures"}, fixtures...) {
 		t.Run(name, func(t *testing.T) {
 			src, dst := filepath.Join("testdata", name), filepath.Join(t.TempDir(), "packed")
 			if err := pack(src, dst); err != nil {

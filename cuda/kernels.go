@@ -3,9 +3,10 @@ package cuda
 import (
 	"embed"
 	"fmt"
+	"maps"
 )
 
-// kernels are goinfer's, unchanged: the .ptx files are what the driver compiles, the .cu files their source.
+// kernels are goinfer's, unchanged, but for vision.cu, which is goin's own. The .ptx files are what the driver compiles, the .cu files their source.
 // See LICENSE-goinfer.
 //
 //go:embed kernels/*.ptx
@@ -22,17 +23,17 @@ func (d *Device) Kernels() (map[string]Func, error) {
 		"deltanet": {"delta_conv", "delta_gates", "delta_norm", "delta_rule_smem", "delta_rule_smem4", "delta_gnorm",
 			"delta_qsplit", "delta_attn_gate", "delta_conv_rows", "delta_gates_rows", "delta_norm_rows", "delta_rule_rows",
 			"delta_rule_rows_128", "delta_gnorm_rows"},
-		"gemv_fwd":   {"rope_kv"},
-		"fused_qkv":  {"qk_norm"},
-		"glue":       {"quant_vec", "glu_quant"},
-		"moe":        {"moe_route", "shared_gate_combine"},
-		"moe_rows":   {"gemv_w4a8_moe_slots", "glu_quant_rows", "gemv_w4a8_moe_wacc_slots", "gemv_w4a8_moe_pairs"},
-		"router_f32": {"gemv_f32_f32"},
-		"gemv_w4f32": {"gemv_w4f32", "gemv_w4f32_moe", "gemv_w4f32_moe_wacc", "glu_f32", "gemv_w4f32_rows"},
-		"gemv_quant": {"gemv_w4a8_fwd"},
+		"rope_mrope_prefill": {"rope_kv_mrope_batched"},
+		"fused_qkv":          {"qk_norm"},
+		"glue":               {"quant_vec", "glu_quant"},
+		"moe":                {"moe_route", "shared_gate_combine"},
+		"moe_rows":           {"gemv_w4a8_moe_slots", "glu_quant_rows", "gemv_w4a8_moe_wacc_slots", "gemv_w4a8_moe_pairs"},
+		"router_f32":         {"gemv_f32_f32"},
+		"gemv_w4f32":         {"gemv_w4f32", "gemv_w4f32_moe", "gemv_w4f32_moe_wacc", "glu_f32", "gemv_w4f32_rows"},
+		"gemv_quant":         {"gemv_w4a8_fwd"},
 		"qwen4_rows": {"q4_hc_pre_rows", "q4_group_norm_rows", "q4_hc_mix_rows", "q4_gnorm_sig_rows", "q4_ple_gate_rows",
 			"q4_ple_conv_rows", "q4_gemm_f32_rows", "q4_sgemm_f32", "q4_sgemm_f32_wide", "q4_gather_rows", "q4_route_rows", "q4_moe_fold_rows"},
-		"prefill_batched": {"quant_vec_batched", "qk_norm_batched", "rope_kv_batched"},
+		"prefill_batched": {"quant_vec_batched", "qk_norm_batched"},
 		"gemv_w4a8_rn":    {"gemv_w4a8_rn"},
 		"gemv_w4a8_tile":  {"gemv_w4a8_tile"},
 	} {
@@ -60,4 +61,25 @@ func (d *Device) TensorCores() (map[string]Func, error) {
 	}
 	return d.Load(ptx, "gemm_w4a8_tc80_bm16", "gemm_w4a8_tc80_bm32", "gemm_w4a8_tc80_bm48", "gemm_w4a8_tc80_bm64",
 		"gemm_w4a8_tc80_grouped_bm32", "gemm_w4a8_tc80_grouped_bm64")
+}
+
+// Vision loads the kernels of the picture tower, which need the tensor cores too.
+func (d *Device) Vision() (map[string]Func, error) {
+	all := map[string]Func{}
+	for file, names := range map[string][]string{
+		"vision":         {"vision_norm", "vision_gelu", "vision_rope"},
+		"gemm_f16_tc80":  {"gemm_f16f32_tc80"},
+		"attn_fused_vit": {"attn_vit_hd72_bm128"},
+	} {
+		ptx, err := kernels.ReadFile("kernels/" + file + ".ptx")
+		if err != nil {
+			return nil, err
+		}
+		some, err := d.Load(ptx, names...)
+		if err != nil {
+			return nil, fmt.Errorf("%s.ptx: %w", file, err)
+		}
+		maps.Copy(all, some)
+	}
+	return all, nil
 }

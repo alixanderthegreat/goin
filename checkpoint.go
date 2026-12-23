@@ -59,7 +59,13 @@ type config struct {
 		Type    string  `json:"rope_type"`
 		Theta   float64 `json:"rope_theta"`
 		Partial float64 `json:"partial_rotary_factor"`
+		// How many of the frequencies turn by a token's time, its row and its column. They take turns.
+		Section     [3]int `json:"mrope_section"`
+		Interleaved bool   `json:"mrope_interleaved"`
 	} `json:"rope_parameters"`
+
+	Vision *visionConfig `json:"-"`
+	pad    int           // the token that stands for a picture's
 
 	eos       []int
 	rotaryDim int
@@ -72,6 +78,8 @@ func readConfig(path string) (*config, error) {
 	}
 	var outer struct {
 		Text         json.RawMessage `json:"text_config"`
+		Vision       *visionConfig   `json:"vision_config"`
+		Pad          *int            `json:"image_token_id"`
 		Quantization any             `json:"quantization_config"`
 	}
 	if err := json.Unmarshal(data, &outer); err != nil {
@@ -90,7 +98,31 @@ func readConfig(path string) (*config, error) {
 	if err := c.check(); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
+	if outer.Vision != nil {
+		if c.Vision, c.pad = outer.Vision, -1; outer.Pad != nil {
+			c.pad = *outer.Pad
+		}
+		if err := c.Vision.check(c); err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
+		}
+	}
 	return c, nil
+}
+
+// axis gives which part of a token's spot the i-th frequency turns by.
+func (c *config) axis(i int) int {
+	if a := i % 3; i < 3*c.Rope.Section[a] {
+		return a
+	}
+	return 0
+}
+
+// word gives the token that the n-gram table knows a token by.
+func (c *config) word(id int) int {
+	if id >= firstPicture {
+		return c.pad
+	}
+	return id
 }
 
 // check refuses what this engine doesn't compute, by the rules of the reference's validate_architecture.
@@ -536,10 +568,11 @@ func (l *loader) ngramTable(prefix string, cols int) (table []shard) {
 	return table
 }
 
-// unused reports a tensor of the text model that nothing asked for: a part this engine would leave out.
+// unused reports a tensor that nothing asked for: a part this engine would leave out.
 func (l *loader) unused() {
 	for name, t := range l.tensors {
-		if !t.used && (strings.HasPrefix(name, "model.layers.") || strings.HasPrefix(name, "lm_head.")) {
+		if !t.used && (strings.HasPrefix(name, "model.layers.") || strings.HasPrefix(name, "lm_head.") ||
+			strings.HasPrefix(name, "model.visual.") && l.c.Vision != nil) {
 			l.fail("%s: unsupported tensor %s", t.path, name)
 		}
 	}

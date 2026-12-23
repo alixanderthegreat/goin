@@ -25,7 +25,8 @@ const gpuConfig = `{"model_type": "qwen4_moe_text", "vocab_size": 96, "hidden_si
 	"indexer_budget": 16, "indexer_compress_ratio": 4, "ple_layer_ids": [2], "ple_embed_dim": 64,
 	"ple_conv_kernel_size": 4, "ngram_size": 3, "heads_per_ngram": 4, "split_ngram_parts": 2, "rms_norm_eps": 1e-6,
 	"hidden_act": "silu", "output_gate_type": "sigmoid", "eos_token_id": 95,
-	"rope_parameters": {"rope_type": "default", "rope_theta": 10000, "partial_rotary_factor": 0.5}}`
+	"rope_parameters": {"rope_type": "default", "rope_theta": 10000, "partial_rotary_factor": 0.5,
+	"mrope_section": [3, 3, 2], "mrope_interleaved": true}}`
 
 // makeModel writes such a model. The weights the GPU holds as int4 are ones that int4 holds exactly, so that
 // the CPU's f32 products have the same answers.

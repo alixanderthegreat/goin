@@ -1,4 +1,4 @@
-// An engine and a server for Qwen4-35B-A3B, on NVIDIA cards or the CPU, text only.
+// An engine and a server for Qwen4-35B-A3B, on NVIDIA cards or the CPU.
 package main
 
 import (

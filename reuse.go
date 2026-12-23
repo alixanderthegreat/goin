@@ -16,6 +16,7 @@ type mark struct {
 
 // engine is what a talk needs of a seq.
 type engine interface {
+	show(pictures)
 	feed(ctx context.Context, ids []int, want bool) (logits []float32, n int, err error)
 	save() (*mark, error)
 	restore(*mark) error
@@ -42,6 +43,9 @@ type talk struct {
 }
 
 func newTalk(e engine) (*talk, error) { return &talk{e: e}, e.reset() }
+
+// show gives the pictures that the next request's tokens are of.
+func (t *talk) show(p pictures) { t.e.show(p) }
 
 // read makes the talk ids, and gives the logits after them and how many tokens it didn't have to read. It leaves
 // marks at cuts, which are lengths in rising order: places where a later request is likely to part from this one.
