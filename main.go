@@ -59,12 +59,18 @@ func run(dir, count string, words []string, split string) error {
 		if err != nil {
 			return err
 		}
-		g, err := newGPUs(m, cards, layers, len(ids)+n, false)
+		size := max(1, len(ids)+n)
+		g, err := newGPUs(m, cards, layers, size, size, false)
 		if err != nil {
 			return err
 		}
 		defer g.close()
-		step = g.step
+		q, err := g.open()
+		if err != nil {
+			return err
+		}
+		q.placeAll()
+		step = q.step
 	}
 	loaded := time.Now()
 	var logits []float32

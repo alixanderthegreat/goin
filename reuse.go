@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"time"
 )
 
 // mark is what an engine needs to go back to a point in its sequence.
@@ -13,12 +14,13 @@ type mark struct {
 	state  [][][]float32 // by card, then buffer
 }
 
-// engine is what a talk needs of gpus.
+// engine is what a talk needs of a seq.
 type engine interface {
 	feed(ctx context.Context, ids []int, want bool) (logits []float32, n int, err error)
 	save() (*mark, error)
 	restore(*mark) error
 	reset() error
+	place(at int, pages []int32)
 }
 
 // maxMarks limits a talk's marks. Each takes 66 MB of the host's memory for the 35B, however long the talk is.
@@ -30,6 +32,13 @@ type talk struct {
 	ids   []int   // what the engine has read
 	marks []*mark // oldest first, all within ids
 	lost  bool    // the engine failed part way, so what it holds is unknown
+	moved bool    // the engine isn't at the end of ids, and has to go back to a mark
+
+	in    *talks
+	pages []int32
+	used  time.Time // when the last request ended
+	busy  bool      // a request has it: only that one may change what is above
+	waits bool      // for pages
 }
 
 func newTalk(e engine) (*talk, error) { return &talk{e: e}, e.reset() }
@@ -43,6 +52,9 @@ func (t *talk) read(ctx context.Context, ids []int, cuts ...int) (logits []float
 	}
 	if !slices.IsSorted(cuts) {
 		return nil, 0, errors.New("the cuts aren't in order")
+	}
+	if err = t.in.claim(ctx, t, len(ids), true); err != nil {
+		return nil, 0, err
 	}
 	if reused, err = t.rewind(ids); err != nil {
 		return nil, 0, err
@@ -66,10 +78,15 @@ func (t *talk) read(ctx context.Context, ids []int, cuts ...int) (logits []float
 	return logits, reused, err
 }
 
-// step adds one token.
-func (t *talk) step(id int) ([]float32, error) {
+// step adds one token. If there is no room for it, the error is errFull, and the talk stays as it was.
+func (t *talk) step(ctx context.Context, id int) ([]float32, error) {
 	if t.lost {
 		return nil, errors.New("the conversation was lost to an earlier error")
+	}
+	if n := len(t.ids) + 1; n > len(t.pages)*pageTokens {
+		if err := t.in.claim(ctx, t, n, false); err != nil {
+			return nil, err
+		}
 	}
 	return t.feed(context.Background(), []int{id}, true)
 }
@@ -77,31 +94,59 @@ func (t *talk) step(id int) ([]float32, error) {
 // rewind goes back as little as it can to where the talk is a start of ids, short of all of it: the last token
 // must be read for its logits. It gives the length left.
 func (t *talk) rewind(ids []int) (int, error) {
-	same := 0
-	for same < min(len(t.ids), len(ids)-1) && t.ids[same] == ids[same] {
-		same++
+	n := t.reusable(ids)
+	if n > 0 && n == len(t.ids) && !t.moved {
+		return n, nil
 	}
-	if !t.lost && same == len(t.ids) {
-		return same, nil
-	}
-	for n := len(t.marks); n > 0 && t.marks[n-1].pos > same; n-- {
-		t.marks = t.marks[:n-1]
-	}
-	if n := len(t.marks); n > 0 && !t.lost {
-		k := t.marks[n-1]
-		if err := t.e.restore(k); err != nil {
+	if t.cut(n); n > 0 {
+		if err := t.e.restore(t.marks[len(t.marks)-1]); err != nil {
 			t.lost = true
 			return 0, err
 		}
-		t.ids = t.ids[:k.pos]
-		return k.pos, nil
+		t.moved = false
+		return n, nil
 	}
 	if err := t.e.reset(); err != nil {
 		t.lost = true
 		return 0, err
 	}
-	t.ids, t.marks, t.lost = t.ids[:0], nil, false
+	t.lost, t.moved = false, false
 	return 0, nil
+}
+
+// reusable gives the length that a talk of ids can go on from.
+func (t *talk) reusable(ids []int) int {
+	if t.lost {
+		return 0
+	}
+	same := 0
+	for same < min(len(t.ids), len(ids)-1) && t.ids[same] == ids[same] {
+		same++
+	}
+	if same == len(t.ids) && !t.moved {
+		return same
+	}
+	return t.markBefore(same)
+}
+
+// markBefore gives where the last mark up to n is, or 0.
+func (t *talk) markBefore(n int) int {
+	for i := len(t.marks) - 1; i >= 0; i-- {
+		if t.marks[i].pos <= n {
+			return t.marks[i].pos
+		}
+	}
+	return 0
+}
+
+// cut takes off the talk's end so that at most n tokens are left, up to a mark. The engine doesn't follow yet.
+func (t *talk) cut(n int) {
+	if n >= len(t.ids) {
+		return
+	}
+	n = t.markBefore(n)
+	t.marks = slices.DeleteFunc(t.marks, func(k *mark) bool { return k.pos > n })
+	t.ids, t.moved = t.ids[:n], true
 }
 
 func (t *talk) feed(ctx context.Context, ids []int, want bool) ([]float32, error) {

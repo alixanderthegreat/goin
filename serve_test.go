@@ -57,6 +57,7 @@ func (e *script) feed(ctx context.Context, ids []int, want bool) ([]float32, int
 func (e *script) save() (*mark, error)  { return &mark{pos: e.pos}, nil }
 func (e *script) restore(k *mark) error { e.pos = k.pos; return nil }
 func (e *script) reset() error          { e.pos = 0; return nil }
+func (e *script) place(int, []int32)    {}
 
 type lines struct {
 	mu sync.Mutex
@@ -75,15 +76,17 @@ func (l *lines) String() string {
 	return l.b.String()
 }
 
-func testServer(t *testing.T, says string) (*httptest.Server, *script, *server, *lines) {
+// testServer has a conversation for an engine that says something, and for each of more.
+func testServer(t *testing.T, says string, more ...engine) (*httptest.Server, *script, *server, *lines) {
 	t.Helper()
 	k := mustTokenizer(t, filepath.Join("testdata", "text"))
 	e := &script{vocab: slices.Max([]int{len(k.pieces) + len(k.names)}), says: k.markup(nil, says)}
 	out := &lines{}
-	s, err := newServer("test/model", "secret", k, e, 2000, out)
+	all, err := newTalks(append([]engine{e}, more...), 2000, 2000)
 	if err != nil {
 		t.Fatal(err)
 	}
+	s := newServer("test/model", "secret", k, all, out)
 	h := httptest.NewServer(s.handler())
 	t.Cleanup(h.Close)
 	return h, e, s, out
@@ -331,6 +334,29 @@ func TestServeTurns(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Errorf("the log: %s", out.String())
+}
+
+// TestServeTogether has a reply wait half way while another conversation gets its own.
+func TestServeTogether(t *testing.T) {
+	e2 := &script{}
+	h, e, _, _ := testServer(t, "</think>one two<|im_end|>", e2)
+	e2.vocab, e2.says = e.vocab, e.says
+	e.pause = make(chan struct{})
+	first := make(chan string)
+	go func() {
+		_, body := post(t, h, "{"+hello+"}")
+		first <- body
+	}()
+	e.pause <- struct{}{} // it has begun
+	for range 2 {
+		if status, body := post(t, h, "{"+hello+"}"); status != 200 || !strings.Contains(body, "one two") {
+			t.Errorf("status %d: %s", status, body)
+		}
+	}
+	close(e.pause)
+	if body := <-first; !strings.Contains(body, "one two") {
+		t.Error(body)
+	}
 }
 
 func TestServeFailure(t *testing.T) {

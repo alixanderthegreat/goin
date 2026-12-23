@@ -25,25 +25,18 @@ import (
 
 const maxBody = 64 << 20
 
-// server answers OpenAI's chat API for one model, one request at a time.
+// server answers OpenAI's chat API for one model, some requests at a time.
 type server struct {
 	name   string
 	key    string // a caller must send it; "" for none
 	t      *tokenizer
-	size   int           // tokens there's room for
-	turn   chan struct{} // held by the request that has the talk
-	talk   *talk
+	talks  *talks
 	failed chan error // the engine's first error: what it holds after that can't be trusted
 	log    *log.Logger
 }
 
-func newServer(name, key string, t *tokenizer, e engine, size int, out io.Writer) (*server, error) {
-	k, err := newTalk(e)
-	if err != nil {
-		return nil, err
-	}
-	return &server{name: name, key: key, t: t, size: size, turn: make(chan struct{}, 1), talk: k,
-		failed: make(chan error, 1), log: log.New(out, "", 0)}, nil
+func newServer(name, key string, t *tokenizer, k *talks, out io.Writer) *server {
+	return &server{name: name, key: key, t: t, talks: k, failed: make(chan error, 1), log: log.New(out, "", 0)}
 }
 
 func (s *server) handler() http.Handler {
@@ -53,7 +46,7 @@ func (s *server) handler() http.Handler {
 	})
 	mux.HandleFunc("GET /v1/models", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"object": "list",
-			"data": []any{map[string]any{"id": s.name, "object": "model", "owned_by": "goin", "context_length": s.size}}})
+			"data": []any{map[string]any{"id": s.name, "object": "model", "owned_by": "goin", "context_length": s.talks.size}}})
 	})
 	mux.HandleFunc("POST /v1/chat/completions", s.complete)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -231,10 +224,10 @@ func (s *server) prepare(body io.Reader) (*order, error) {
 	if q.ids, q.system, err = s.t.prompt(&q.chat); err != nil {
 		return nil, badRequest("%v", err)
 	}
-	if len(q.ids) >= s.size {
-		return nil, badRequest("the prompt has %d tokens, and the context holds %d", len(q.ids), s.size)
+	if len(q.ids) >= s.talks.size {
+		return nil, badRequest("the prompt has %d tokens, and the context holds %d", len(q.ids), s.talks.size)
 	}
-	q.most = s.size - len(q.ids)
+	q.most = s.talks.size - len(q.ids)
 	if q.MaxTokens == nil {
 		q.MaxTokens = q.MaxTokens2
 	}
@@ -340,19 +333,18 @@ func (s *server) logRequest(status int, q *order, a *answer) {
 
 // run waits for the request's turn and makes its reply. out gets it as it comes, if it isn't nil.
 func (s *server) run(ctx context.Context, q *order, a *answer, out *stream) error {
-	select {
-	case s.turn <- struct{}{}:
-		defer func() { <-s.turn }()
-	case <-ctx.Done():
-		return ctx.Err()
+	k, err := s.talks.take(ctx, q.ids)
+	if err != nil {
+		return err
 	}
+	defer s.talks.give(k)
 	a.started = time.Now()
 	if out != nil {
 		out.begin()
 	}
 	// A later request parts from this one after the system's part, or where the reply starts: its reasoning isn't
 	// sent back by every client.
-	logits, reused, err := s.talk.read(ctx, q.ids, q.system, len(q.ids))
+	logits, reused, err := k.read(ctx, q.ids, q.system, len(q.ids))
 	if err != nil {
 		return err
 	}
@@ -420,7 +412,10 @@ func (s *server) run(ctx context.Context, q *order, a *answer, out *stream) erro
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if logits, err = s.talk.step(id); err != nil {
+		if logits, err = k.step(ctx, id); errors.Is(err, errFull) {
+			a.finish = "length"
+			break
+		} else if err != nil {
 			return err
 		}
 	}
@@ -548,6 +543,8 @@ func serve(args []string) error {
 	f := flag.NewFlagSet("serve", flag.ExitOnError)
 	addr := f.String("addr", "127.0.0.1:11435", "`address` to listen on")
 	split := f.String("gpus", "", "how many `layers` go on each card, such as 20,20")
+	count := f.Int("talks", 2, "how many conversations to hold, and requests to answer at once")
+	pool := f.Int("pool", 0, "`tokens` of room for all conversations together (default half as much again as -size, or the same for one)")
 	size := f.Int("size", 131072, "`tokens` a conversation may have")
 	batch := f.Int("batch", 1024, "`tokens` of a prompt to read at once")
 	name := f.String("model", "", "the model's `name` (default the folder's)")
@@ -564,6 +561,14 @@ func serve(args []string) error {
 	os.Unsetenv("GOIN_API_KEY")
 	if *size < 1 || *size > math.MaxInt32 || *batch < 2 {
 		return errors.New("-size or -batch is out of range")
+	}
+	if *pool == 0 {
+		if *pool = *size; *count > 1 {
+			*pool += *size / 2
+		}
+	}
+	if *count < 1 || *count > 16 || *pool < *size || *pool > *count**size {
+		return errors.New("-talks or -pool is out of range")
 	}
 	if *name == "" {
 		full, err := filepath.Abs(dir)
@@ -597,7 +602,7 @@ func serve(args []string) error {
 	if err != nil {
 		return err
 	}
-	g, err := newGPUs(m, cards, layers, *size, false)
+	g, err := newGPUs(m, cards, layers, *size, *pool, false)
 	if err != nil {
 		return err
 	}
@@ -605,10 +610,17 @@ func serve(args []string) error {
 	if err := g.batches(min(*batch, *size), true); err != nil {
 		return err
 	}
-	s, err := newServer(*name, key, t, g, *size, os.Stderr)
+	engines := make([]engine, *count)
+	for i := range engines {
+		if engines[i], err = g.open(); err != nil {
+			return err
+		}
+	}
+	k, err := newTalks(engines, *size, *pool)
 	if err != nil {
 		return err
 	}
+	s := newServer(*name, key, t, k, os.Stderr)
 	s.log.Printf("goin serving on %v: %s, loaded in %.1f s", l.Addr(), *name, time.Since(began).Seconds())
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -626,7 +638,9 @@ func serve(args []string) error {
 	defer cancel()
 	if h.Shutdown(stop) != nil {
 		h.Close() // ends the requests that are left
-		s.turn <- struct{}{}
+		for range *count {
+			k.turns <- struct{}{}
+		}
 	}
 	return err
 }
