@@ -41,6 +41,7 @@ type seq struct {
 	checked []int        // the last check's tokens
 	before  []int        // and recent before them
 	stepped atomic.Int64 // when it last took a token alone, in Unix milliseconds
+	left    atomic.Int64 // how many tokens of a prompt it still has to read
 }
 
 // gpuSeq is what a card holds of a sequence, but for the keys and values.
@@ -50,6 +51,7 @@ type gpuSeq struct {
 	all    cuda.Buf   // what gpu.kept lists
 	blocks []cuda.Buf // the index blocks of each layer that has them, and of the guesser
 	undo   *undo      // nil if it does no checks
+	batch  *batch     // for its prompts, or nil
 }
 
 // gpu is one card's part. It takes the weights of a loaded model, and its n-gram table, which stays on the
@@ -103,9 +105,8 @@ type gpu struct {
 	sharedPair, sharedGateWork, sharedOut, sh cuda.Buf
 	shared                                    gpuVec
 
-	batch  *batch     // nil when it takes one token at a time
-	small  *batch     // for the few rows of a check, which may run between two layers of a batch
-	prompt sync.Mutex // for one batch at a time: another may not run while it lets others go first
+	batch *batch // what the sequences' own are made of, or nil when it takes one token at a time
+	small *batch // for the few rows of a check, which may run between two layers of a batch
 }
 
 // gpuMat is a matrix on the card: int4 codes with an f16 scale for every 32, or f32.
@@ -202,6 +203,9 @@ func (a *gpus) open() (*seq, error) {
 			if q.own[i], err = g.newSeq(); err == nil && a.checks > 1 {
 				q.own[i].undo, err = g.newUndo(a.checks)
 			}
+			if err == nil && g.batch != nil {
+				q.own[i].batch, err = g.batch.own(a.rows, g.batch.fast)
+			}
 			return err
 		})
 		if err != nil {
@@ -244,13 +248,10 @@ func (q *seq) on(i int, f func(g *gpu) error) error {
 }
 
 // run runs a batch on a card. Whoever waits for the card meanwhile has it between two layers: a layer takes milliseconds,
-// and all of them so long that a reply would crawl.
+// and all of them so long that a reply would crawl, and a short prompt wait.
 func (q *seq) run(i int, ids []int, want bool, in, out []float32) error {
-	g := q.parts[i]
-	g.prompt.Lock()
-	defer g.prompt.Unlock()
 	return q.on(i, func(g *gpu) error {
-		return g.batch.run(ids, want, in, out, func() error {
+		return q.own[i].batch.run(ids, want, in, out, func() error {
 			if g.line.yield() {
 				return g.use(q, i)
 			}
@@ -388,7 +389,7 @@ func (a *gpus) batches(rows int, fast bool) error {
 			if g.batch, err = g.newBatch(rows, fast); err != nil {
 				return err
 			}
-			g.small, err = g.batch.newSmall(min(rows, mostDrafts+1))
+			g.small, err = g.batch.own(min(rows, mostDrafts+1), false)
 			return err
 		})
 		if err != nil {
@@ -425,14 +426,18 @@ func (q *seq) feed(ctx context.Context, ids []int, want bool) (logits []float32,
 	return logits, len(ids), nil
 }
 
-// besideRows is how many tokens a batch may have while another sequence makes a reply, which waits for one of its layers
-// each time it needs a card. With more the reply loses more than the prompt gains.
+// besideRows is how many tokens a batch may have while another sequence makes a reply or reads a shorter prompt, which
+// waits for one of its layers each time it needs a card. With more the reply loses more than the prompt gains.
 var besideRows = 256
 
 // most is how many tokens the next batch may have.
 func (q *seq) most() int {
 	for _, x := range q.seqs {
-		if x != q && time.Now().UnixMilli()-x.stepped.Load() < 1000 {
+		if x == q {
+			continue
+		}
+		left := x.left.Load()
+		if shorter := left > 0 && left < q.left.Load(); shorter || time.Now().UnixMilli()-x.stepped.Load() < 1000 {
 			return min(q.rows, besideRows)
 		}
 	}
@@ -447,6 +452,7 @@ func (q *seq) passes(ctx context.Context, ids []int, want bool) (taken int, err 
 		want    bool
 		streams []float32
 	}
+	defer q.left.Store(0)
 	errs := make([]error, len(q.parts))
 	stop := make(chan struct{}) // closed at the first error
 	var once sync.Once
@@ -480,6 +486,7 @@ func (q *seq) passes(ctx context.Context, ids []int, want bool) (taken int, err 
 					if taken == len(ids) || ctx.Err() != nil {
 						return
 					}
+					q.left.Store(int64(len(ids) - taken))
 					x.ids = ids[taken:min(taken+q.most(), len(ids))]
 					x.want = want && taken+len(x.ids) == len(ids)
 				}

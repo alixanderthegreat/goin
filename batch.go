@@ -57,11 +57,10 @@ func (g *gpu) newBatch(rows int, fast bool) (*batch, error) {
 	if c.Streams > maxPreStream {
 		return nil, fmt.Errorf("batches take at most %d streams", maxPreStream)
 	}
-	b := &batch{gpu: g, most: rows, fast: fast}
+	b := &batch{gpu: g, most: rows, fast: fast} // without what own makes
 	streams, heads, kv := c.Streams*c.Hidden, c.Heads*c.HeadDim, c.KVHeads*c.HeadDim
 	keys, values := c.LinKeyHeads*c.LinKeyDim, c.LinValueHeads*c.LinValueDim
-	b.hyper, b.norm, b.up = g.alloc(rows*streams), g.alloc(rows*streams), g.alloc(rows*streams)
-	b.down, b.inj, b.sub = g.alloc(rows*c.LowRank), g.alloc(rows*c.Streams), g.alloc(rows*c.Hidden)
+	b.norm, b.up, b.down = g.alloc(rows*streams), g.alloc(rows*streams), g.alloc(rows*c.LowRank)
 	b.in, b.linOut, b.attnOut = g.rowVec(rows, c.Hidden), g.rowVec(rows, values), g.rowVec(rows, heads)
 	if fast {
 		b.wide = g.alloc(c.LowRank * streams)
@@ -96,7 +95,6 @@ func (g *gpu) newBatch(rows int, fast bool) (*batch, error) {
 		b.pleFound, b.pleKey = g.alloc(rows*c.PLEDim), g.alloc(rows*streams)
 		b.pleVal, b.pleOut = g.alloc(rows*c.Hidden), g.alloc(rows*streams)
 	}
-	b.turns = g.alloc(turnsFor(c, rows))
 	if p := g.mtp; p != nil {
 		p.before, p.turns = g.alloc((rows+1)*streams), g.alloc(turnsFor(c, rows))
 	}
@@ -106,14 +104,14 @@ func (g *gpu) newBatch(rows int, fast bool) (*batch, error) {
 	return b, g.err
 }
 
-// newSmall makes a batch of up to rows tokens that can run between two layers of b, with a step's bits. All that b still
-// needs after a layer, it has its own of. The rest they share.
-func (b *batch) newSmall(rows int) (*batch, error) {
-	c, small := b.c, *b
-	small.most, small.fast = rows, false
-	small.hyper, small.sub = b.alloc(rows*c.Streams*c.Hidden), b.alloc(rows*c.Hidden)
-	small.inj, small.turns = b.alloc(rows*c.Streams), b.alloc(turnsFor(c, rows))
-	return &small, b.err
+// own makes a batch of up to rows tokens that can run between two layers of the others made so. It has its own of all that
+// it still needs after a layer. The rest they share.
+func (b *batch) own(rows int, fast bool) (*batch, error) {
+	c, o := b.c, *b
+	o.most, o.fast = rows, fast
+	o.hyper, o.sub = b.alloc(rows*c.Streams*c.Hidden), b.alloc(rows*c.Hidden)
+	o.inj, o.turns = b.alloc(rows*c.Streams), b.alloc(turnsFor(c, rows))
+	return &o, b.err
 }
 
 // run takes the next tokens. in is every row's streams from the card before, and out is for the card after. rest, if there
