@@ -100,8 +100,8 @@ func (g *gpu) newBatch(rows int, fast bool) (*batch, error) {
 	return b, g.err
 }
 
-// run takes the next tokens. The streams come and go as in step, for every row.
-func (b *batch) run(ids []int, want bool, streams []float32) error {
+// run takes the next tokens. in is every row's streams from the card before, and out is for the card after.
+func (b *batch) run(ids []int, want bool, in, out []float32) error {
 	c, s := b.gpu.c, b.gpu.s
 	b.rows, b.start = len(ids), b.pos
 	n := c.Streams * c.Hidden
@@ -111,7 +111,7 @@ func (b *batch) run(ids []int, want bool, streams []float32) error {
 		s.Upload(b.sub, b.host[:b.rows*c.Hidden])
 		embedded = b.sub
 	} else {
-		s.Upload(b.hyper, streams[:b.rows*n])
+		s.Upload(b.hyper, in[:b.rows*n])
 	}
 	b.pending = false
 	for i := range b.layers {
@@ -139,7 +139,7 @@ func (b *batch) run(ids []int, want bool, streams []float32) error {
 		if err := s.Sync(); err != nil {
 			return err
 		}
-		return cuda.Download(streams[:b.rows*n], b.hyper)
+		return cuda.Download(out[:b.rows*n], b.hyper)
 	}
 	if !want {
 		return s.Sync()
