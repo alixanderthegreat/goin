@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 
 	"github.com/alixanderthegreat/goin/cuda"
@@ -53,6 +54,8 @@ type gpu struct {
 	pairs, gates, gateScales, gateWork        cuda.Buf
 	sharedPair, sharedGateWork, sharedOut, sh cuda.Buf
 	shared                                    gpuVec
+
+	batch *batch // nil when it takes one token at a time
 }
 
 // gpuMat is a matrix on the card: int4 codes with an f16 scale for every 32, or f32.
@@ -149,7 +152,7 @@ func (a *gpus) step(id int, want bool) ([]float32, error) {
 		return nil, fmt.Errorf("no room for more than %d tokens", first.size)
 	}
 	for _, g := range a.parts {
-		if err := g.d.Do(func() error { return g.step(id, want, a.streams) }); err != nil {
+		if err := g.d.Do(func() error { return g.step(id, want, a.streams[:first.c.Streams*first.c.Hidden]) }); err != nil {
 			return nil, err
 		}
 	}
@@ -157,6 +160,69 @@ func (a *gpus) step(id int, want bool) ([]float32, error) {
 		return nil, nil
 	}
 	return first.m.logits, nil
+}
+
+// batches makes prompts run up to rows tokens at a time, on the tensor cores if fast is set and the cards have them.
+func (a *gpus) batches(rows int, fast bool) error {
+	for _, g := range a.parts {
+		if g.exact {
+			return errors.New("batches need quantized activations")
+		}
+		err := g.d.Do(func() (err error) {
+			if fast {
+				more, err := g.d.TensorCores()
+				if err == nil {
+					maps.Copy(g.k, more)
+				}
+				fast = err == nil
+			}
+			g.batch, err = g.newBatch(rows, fast)
+			return err
+		})
+		if err != nil {
+			return err
+		}
+	}
+	a.streams = make([]float32, rows*len(a.streams))
+	return nil
+}
+
+// feed takes many tokens, and gives the logits after the last if asked to.
+func (a *gpus) feed(ids []int, want bool) (logits []float32, err error) {
+	first := a.parts[0]
+	for _, id := range ids {
+		if id < 0 || id >= first.c.Vocab {
+			return nil, fmt.Errorf("token id %d is outside the vocabulary of %d", id, first.c.Vocab)
+		}
+	}
+	if len(ids) > first.size-first.pos {
+		return nil, fmt.Errorf("no room for more than %d tokens", first.size)
+	}
+	for len(ids) > 0 {
+		n := 1
+		if first.batch != nil {
+			n = min(len(ids), first.batch.most)
+		}
+		last := want && n == len(ids)
+		if n == 1 {
+			logits, err = a.step(ids[0], last)
+		} else {
+			for _, g := range a.parts {
+				if err = g.d.Do(func() error { return g.batch.run(ids[:n], last, a.streams) }); err != nil {
+					break
+				}
+			}
+			logits = first.m.logits
+		}
+		if err != nil {
+			return nil, err
+		}
+		ids = ids[n:]
+	}
+	if !want {
+		return nil, nil
+	}
+	return logits, nil
 }
 
 func newGPU(m *model, index, from, to, size int, exact bool) (*gpu, error) {
@@ -471,6 +537,12 @@ func (g *gpu) step(id int, want bool, streams []float32) error {
 	if !want {
 		return s.Sync()
 	}
+	return g.finish()
+}
+
+// finish gives the logits after the token whose streams are in x.
+func (g *gpu) finish() error {
+	c, s := g.c, g.s
 	g.mix(&g.mixer)
 	g.quantize(g.input, c.Hidden)
 	g.mul(&g.head, g.input, g.logits)
