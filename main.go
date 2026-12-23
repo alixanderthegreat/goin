@@ -9,8 +9,8 @@ import (
 	"time"
 )
 
-const usage = `usage: goinfer-optimized run DIR N ID...
-       goinfer-optimized pack SRC DST`
+const usage = `usage: goin run DIR N ID...
+       goin pack SRC DST`
 
 func main() {
 	args := os.Args[1:]
@@ -25,7 +25,7 @@ func main() {
 		os.Exit(2)
 	}
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "goinfer-optimized:", err)
+		fmt.Fprintln(os.Stderr, "goin:", err)
 		os.Exit(1)
 	}
 }
