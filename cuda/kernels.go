@@ -12,9 +12,10 @@ import (
 //go:embed kernels/*.ptx
 var kernels embed.FS
 
-// Kernels loads the kernels a Qwen4 model needs.
-func (d *Device) Kernels() (map[string]Func, error) {
-	return d.some(map[string][]string{
+// Kernels loads the kernels a Qwen4 model needs. With half set, those that use the cache of keys and values keep it in
+// f16, not f32: the same source, compiled with -DKV_F16.
+func (d *Device) Kernels(half bool) (map[string]Func, error) {
+	files := map[string][]string{
 		"qwen4": {"q4_rep", "q4_group_norm", "q4_hc_down_act", "q4_hc_mix", "q4_hc_inject", "q4_gnorm_sig", "q4_ple_gate", "q4_ple_conv",
 			"q4_dequant_w4"},
 		"qsa": {"qsa_idx_query", "qsa_idx_compress", "qsa_idx_tail", "qsa_idx_scores", "qsa_idx_scores_row", "qsa_topk", "qsa_union",
@@ -35,7 +36,14 @@ func (d *Device) Kernels() (map[string]Func, error) {
 		"prefill_batched": {"quant_vec_batched", "qk_norm_batched"},
 		"gemv_w4a8_rn":    {"gemv_w4a8_rn"},
 		"gemv_w4a8_tile":  {"gemv_w4a8_tile"},
-	})
+	}
+	if half {
+		for _, file := range []string{"qsa", "rope_mrope_prefill"} {
+			files[file+"_kv16"] = files[file]
+			delete(files, file)
+		}
+	}
+	return d.some(files)
 }
 
 // TensorCores loads the kernels that need the tensor cores of an Ampere card or a newer one. An older card's
