@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"slices"
 )
@@ -14,7 +15,7 @@ type mark struct {
 
 // engine is what a talk needs of gpus.
 type engine interface {
-	feed(ids []int, want bool) ([]float32, error)
+	feed(ctx context.Context, ids []int, want bool) (logits []float32, n int, err error)
 	save() (*mark, error)
 	restore(*mark) error
 	reset() error
@@ -35,7 +36,8 @@ func newTalk(e engine) (*talk, error) { return &talk{e: e}, e.reset() }
 
 // read makes the talk ids, and gives the logits after them and how many tokens it didn't have to read. It leaves
 // marks at cuts, which are lengths in rising order: places where a later request is likely to part from this one.
-func (t *talk) read(ids []int, cuts ...int) (logits []float32, reused int, err error) {
+// When ctx ends, what was read by then stays, and the same request can go on from there.
+func (t *talk) read(ctx context.Context, ids []int, cuts ...int) (logits []float32, reused int, err error) {
 	if len(ids) == 0 {
 		return nil, 0, errors.New("nothing to read")
 	}
@@ -50,7 +52,7 @@ func (t *talk) read(ids []int, cuts ...int) (logits []float32, reused int, err e
 			continue
 		}
 		if cut > len(t.ids) {
-			if logits, err = t.feed(ids[len(t.ids):cut], cut == len(ids)); err != nil {
+			if logits, err = t.feed(ctx, ids[len(t.ids):cut], cut == len(ids)); err != nil {
 				return nil, 0, err
 			}
 		}
@@ -59,7 +61,7 @@ func (t *talk) read(ids []int, cuts ...int) (logits []float32, reused int, err e
 		}
 	}
 	if len(t.ids) < len(ids) {
-		logits, err = t.feed(ids[len(t.ids):], true)
+		logits, err = t.feed(ctx, ids[len(t.ids):], true)
 	}
 	return logits, reused, err
 }
@@ -69,7 +71,7 @@ func (t *talk) step(id int) ([]float32, error) {
 	if t.lost {
 		return nil, errors.New("the conversation was lost to an earlier error")
 	}
-	return t.feed([]int{id}, true)
+	return t.feed(context.Background(), []int{id}, true)
 }
 
 // rewind goes back as little as it can to where the talk is a start of ids, short of all of it: the last token
@@ -102,13 +104,16 @@ func (t *talk) rewind(ids []int) (int, error) {
 	return 0, nil
 }
 
-func (t *talk) feed(ids []int, want bool) ([]float32, error) {
-	logits, err := t.e.feed(ids, want)
-	if err != nil {
+func (t *talk) feed(ctx context.Context, ids []int, want bool) ([]float32, error) {
+	logits, n, err := t.e.feed(ctx, ids, want)
+	if err != nil && (ctx.Err() == nil || !errors.Is(err, ctx.Err())) {
 		t.lost = true
 		return nil, err
 	}
-	t.ids = append(t.ids, ids...)
+	t.ids = append(t.ids, ids[:n]...)
+	if err != nil {
+		return nil, err
+	}
 	return logits, nil
 }
 
@@ -120,6 +125,7 @@ func (t *talk) mark() error {
 	}
 	k, err := t.e.save()
 	if err != nil {
+		t.lost = true
 		return err
 	}
 	if len(t.marks) == maxMarks {

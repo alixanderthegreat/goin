@@ -29,7 +29,7 @@ func TestBatch(t *testing.T) {
 					for _, id := range ids[at : at+n] {
 						want = must(one.step(id, true))(t)
 					}
-					got := must(many.feed(ids[at:at+n], true))(t)
+					got := must(fed(many.feed(t.Context(), ids[at:at+n], true)))(t)
 					at += n
 					if i%4 == 3 { // and one alone
 						want, got = must(one.step(ids[at], true))(t), must(many.step(ids[at], true))(t)

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -228,39 +229,44 @@ func (a *gpus) batches(rows int, fast bool) error {
 	return nil
 }
 
-// feed takes many tokens, and gives the logits after the last if asked to.
-func (a *gpus) feed(ids []int, want bool) (logits []float32, err error) {
+// feed takes many tokens, and gives the logits after the last if asked to. When ctx ends it stops at the next batch,
+// with its error. n is how many tokens were taken; after any other error it isn't known what the cards hold.
+func (a *gpus) feed(ctx context.Context, ids []int, want bool) (logits []float32, n int, err error) {
 	first := a.parts[0]
 	for _, id := range ids {
 		if id < 0 || id >= first.c.Vocab {
-			return nil, fmt.Errorf("token id %d is outside the vocabulary of %d", id, first.c.Vocab)
+			return nil, 0, fmt.Errorf("token id %d is outside the vocabulary of %d", id, first.c.Vocab)
 		}
 	}
 	if len(ids) > first.size-first.pos {
-		return nil, fmt.Errorf("no room for more than %d tokens", first.size)
+		return nil, 0, fmt.Errorf("no room for more than %d tokens", first.size)
 	}
 	if first.batch != nil && len(ids) > 1 {
-		if err := a.passes(ids, want); err != nil || !want {
-			return nil, err
+		if n, err = a.passes(ctx, ids, want); err != nil || !want {
+			return nil, n, err
 		}
-		return first.m.logits, nil
+		return first.m.logits, n, nil
 	}
 	for i, id := range ids {
+		if err := ctx.Err(); err != nil {
+			return nil, i, err
+		}
 		if logits, err = a.step(id, want && i == len(ids)-1); err != nil {
-			return nil, err
+			return nil, i, err
 		}
 	}
-	return logits, nil
+	return logits, len(ids), nil
 }
 
 // passes runs ids in batches, every card on its own: while one is at a batch, the card before is at the next.
-func (a *gpus) passes(ids []int, want bool) error {
+// Only the first card heeds ctx: the others finish what it began, so all end at the same token.
+func (a *gpus) passes(ctx context.Context, ids []int, want bool) (taken int, err error) {
 	type pass struct {
 		ids     []int
+		want    bool
 		streams []float32
 	}
 	most := a.parts[0].batch.most
-	count := (len(ids) + most - 1) / most
 	errs := make([]error, len(a.parts))
 	stop := make(chan struct{}) // closed at the first error
 	var once sync.Once
@@ -276,16 +282,26 @@ func (a *gpus) passes(ids []int, want bool) error {
 		}
 		from, done := in, back
 		all.Go(func() {
-			for n := range count {
+			if out != nil {
+				defer close(out)
+			}
+			for {
 				var x, y pass
 				if from != nil {
+					var more bool
 					select {
-					case x = <-from:
+					case x, more = <-from:
 					case <-stop:
+					}
+					if !more {
 						return
 					}
 				} else {
-					x.ids = ids[n*most : min((n+1)*most, len(ids))]
+					if taken == len(ids) || ctx.Err() != nil {
+						return
+					}
+					x.ids = ids[taken:min(taken+most, len(ids))]
+					x.want = want && taken+len(x.ids) == len(ids)
 				}
 				if free != nil {
 					select {
@@ -294,7 +310,7 @@ func (a *gpus) passes(ids []int, want bool) error {
 						return
 					}
 				}
-				err := g.d.Do(func() error { return g.batch.run(x.ids, want && n == count-1, x.streams, y.streams) })
+				err := g.d.Do(func() error { return g.batch.run(x.ids, x.want, x.streams, y.streams) })
 				if err != nil {
 					errs[i] = err
 					once.Do(func() { close(stop) })
@@ -302,9 +318,11 @@ func (a *gpus) passes(ids []int, want bool) error {
 				}
 				if done != nil {
 					done <- x
+				} else {
+					taken += len(x.ids)
 				}
 				if out != nil {
-					y.ids = x.ids
+					y.ids, y.want = x.ids, x.want
 					out <- y
 				}
 			}
@@ -312,7 +330,13 @@ func (a *gpus) passes(ids []int, want bool) error {
 		in, back = out, free
 	}
 	all.Wait()
-	return errors.Join(errs...)
+	if err := errors.Join(errs...); err != nil {
+		return taken, err
+	}
+	if taken < len(ids) {
+		return taken, ctx.Err()
+	}
+	return taken, nil
 }
 
 func newGPU(m *model, index, from, to, size int, exact bool) (*gpu, error) {

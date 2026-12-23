@@ -23,9 +23,12 @@ type tokenizer struct {
 	names   map[int]string
 }
 
+// textFiles are the files of a checkpoint that a tokenizer is made of.
+var textFiles = []string{"tiktoken.model", "tokenizer_config.json"}
+
 // loadTokenizer reads the files of a released checkpoint.
 func loadTokenizer(dir string) (*tokenizer, error) {
-	path := filepath.Join(dir, "tiktoken.model")
+	path := filepath.Join(dir, textFiles[0])
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -53,7 +56,7 @@ func loadTokenizer(dir string) (*tokenizer, error) {
 		}
 	}
 
-	path = filepath.Join(dir, "tokenizer_config.json")
+	path = filepath.Join(dir, textFiles[1])
 	if data, err = os.ReadFile(path); err != nil {
 		return nil, err
 	}

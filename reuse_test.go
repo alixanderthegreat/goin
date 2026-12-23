@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"math/rand/v2"
 	"slices"
@@ -14,17 +15,21 @@ type tape struct {
 	fail bool
 }
 
-func (e *tape) feed(ids []int, want bool) ([]float32, error) {
+func (e *tape) feed(ctx context.Context, ids []int, want bool) ([]float32, int, error) {
 	if e.fail {
 		e.ids = append(e.ids, -1)
-		return nil, errors.New("failed")
+		return nil, 0, errors.New("failed")
+	}
+	if ctx.Err() != nil { // half way
+		e.ids = append(e.ids, ids[:len(ids)/2]...)
+		return nil, len(ids) / 2, ctx.Err()
 	}
 	e.ids = append(e.ids, ids...)
 	e.fed += len(ids)
 	if !want {
-		return nil, nil
+		return nil, len(ids), nil
 	}
-	return e.logits(), nil
+	return e.logits(), len(ids), nil
 }
 
 func (e *tape) logits() []float32 {
@@ -85,7 +90,7 @@ func TestTalk(t *testing.T) {
 		{"one token again", upTo(1), nil, 0},
 	} {
 		e.fed = 0
-		logits, reused, err := k.read(x.ids, x.cuts...)
+		logits, reused, err := k.read(t.Context(), x.ids, x.cuts...)
 		if err != nil {
 			t.Fatalf("%s: %v", x.name, err)
 		}
@@ -96,10 +101,10 @@ func TestTalk(t *testing.T) {
 			t.Errorf("%s: got the logits of other tokens", x.name)
 		}
 	}
-	if _, _, err := k.read(nil); err == nil {
+	if _, _, err := k.read(t.Context(), nil); err == nil {
 		t.Error("read nothing without an error")
 	}
-	if _, _, err := k.read(upTo(9), 5, 3); err == nil {
+	if _, _, err := k.read(t.Context(), upTo(9), 5, 3); err == nil {
 		t.Error("took cuts out of order")
 	}
 }
@@ -108,22 +113,40 @@ func TestTalk(t *testing.T) {
 func TestTalkFailure(t *testing.T) {
 	e := &tape{}
 	k, _ := newTalk(e)
-	if _, _, err := k.read(upTo(50), 20, 50); err != nil {
+	if _, _, err := k.read(t.Context(), upTo(50), 20, 50); err != nil {
 		t.Fatal(err)
 	}
 	e.fail = true
-	if _, _, err := k.read(upTo(60)); err == nil {
+	if _, _, err := k.read(t.Context(), upTo(60)); err == nil {
 		t.Fatal("no error")
 	}
 	e.fail = false
 	if _, err := k.step(1); err == nil {
 		t.Error("stepped on after a failure")
 	}
-	logits, reused, err := k.read(upTo(60))
+	logits, reused, err := k.read(t.Context(), upTo(60))
 	if err != nil || reused != 0 || !slices.Equal(logits, (&tape{ids: upTo(60)}).logits()) {
 		t.Errorf("after a failure: reused %d, error %v", reused, err)
 	}
 }
+
+// TestTalkCancel expects a request that was given up to be taken up where it was left.
+func TestTalkCancel(t *testing.T) {
+	e := &tape{}
+	k, _ := newTalk(e)
+	gone, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, _, err := k.read(gone, upTo(100)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("error %v", err)
+	}
+	logits, reused, err := k.read(t.Context(), upTo(100))
+	if err != nil || reused != 50 || !slices.Equal(logits, (&tape{ids: upTo(100)}).logits()) {
+		t.Errorf("reused %d, error %v", reused, err)
+	}
+}
+
+// fed drops the count of tokens.
+func fed(x []float32, _ int, err error) ([]float32, error) { return x, err }
 
 // TestTalkRandom compares every answer with a fresh engine's, over requests that part from the last anywhere.
 func TestTalkRandom(t *testing.T) {
@@ -136,7 +159,7 @@ func TestTalkRandom(t *testing.T) {
 			ids = append(ids, r.IntN(3))
 		}
 		cuts := []int{r.IntN(len(ids) + 1), len(ids)}
-		logits, reused, err := k.read(ids, cuts...)
+		logits, reused, err := k.read(t.Context(), ids, cuts...)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -188,7 +211,7 @@ func TestReuse(t *testing.T) {
 			{a[:301], []int{43, 299}, 0}, {part(420, 300), []int{419}, 299}, {part(450, 300), nil, 419},
 			{part(333, 100), []int{331}, 43}, {part(333, 100), nil, 331}, {part(500, 20), nil, 0},
 		} {
-			got, reused, err := k.read(x.ids, x.cuts...)
+			got, reused, err := k.read(t.Context(), x.ids, x.cuts...)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -198,7 +221,7 @@ func TestReuse(t *testing.T) {
 			if err := whole.reset(); err != nil {
 				t.Fatal(err)
 			}
-			want := must(whole.feed(x.ids, true))(t)
+			want := must(fed(whole.feed(t.Context(), x.ids, true)))(t)
 			for j := range 12 { // and a reply, which depends on all the state
 				if !slices.Equal(got, want) {
 					t.Fatalf("layers %v, request %d: other logits %d tokens on", layers, i, j)
@@ -217,7 +240,7 @@ func TestReuseBites(t *testing.T) {
 	g := mustGPUs(t, mustLoad(t, dir), []int{index, index}, []int{2, 3}, 320, false)
 	ids := testIDs(g.parts[0].c, 120, 1)
 	const cut = 99
-	must(g.feed(ids[:cut], false))(t)
+	must(fed(g.feed(t.Context(), ids[:cut], false)))(t)
 	k, err := g.save()
 	if err != nil {
 		t.Fatal(err)

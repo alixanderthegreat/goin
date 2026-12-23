@@ -1,0 +1,395 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"math/rand/v2"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// script is an engine that says what it is told to after a prompt, whatever the prompt is.
+type script struct {
+	mu    sync.Mutex
+	vocab int
+	says  []int
+	at    int
+	pos   int
+	pause chan struct{} // if set, a step waits for it or its close
+	err   error
+}
+
+func (e *script) feed(ctx context.Context, ids []int, want bool) ([]float32, int, error) {
+	if e.pause != nil && len(ids) == 1 {
+		<-e.pause
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.err != nil {
+		return nil, 0, e.err
+	}
+	if len(ids) > 1 {
+		e.at = 0
+	}
+	e.pos += len(ids)
+	logits := make([]float32, e.vocab)
+	if e.at < len(e.says) {
+		logits[e.says[e.at]] = 100
+	}
+	if want {
+		e.at++
+	}
+	return logits, len(ids), nil
+}
+
+func (e *script) save() (*mark, error)  { return &mark{pos: e.pos}, nil }
+func (e *script) restore(k *mark) error { e.pos = k.pos; return nil }
+func (e *script) reset() error          { e.pos = 0; return nil }
+
+type lines struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (l *lines) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lines) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+func testServer(t *testing.T, says string) (*httptest.Server, *script, *server, *lines) {
+	t.Helper()
+	k := mustTokenizer(t, filepath.Join("testdata", "text"))
+	e := &script{vocab: slices.Max([]int{len(k.pieces) + len(k.names)}), says: k.markup(nil, says)}
+	out := &lines{}
+	s, err := newServer("test/model", "secret", k, e, 2000, out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := httptest.NewServer(s.handler())
+	t.Cleanup(h.Close)
+	return h, e, s, out
+}
+
+func post(t *testing.T, h *httptest.Server, body string) (int, string) {
+	t.Helper()
+	r, _ := http.NewRequest("POST", h.URL+"/v1/chat/completions", strings.NewReader(body))
+	r.Header.Set("Authorization", "Bearer secret")
+	resp, err := http.DefaultClient.Do(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp.StatusCode, string(b)
+}
+
+type completion struct {
+	ID, Object, Model string
+	Choices           []struct {
+		Message, Delta struct {
+			Role, Content string
+			Reasoning     string `json:"reasoning_content"`
+			Calls         []struct {
+				Index    int
+				ID, Type string
+				Function struct{ Name, Arguments string }
+			} `json:"tool_calls"`
+		}
+		Finish *string `json:"finish_reason"`
+	}
+	Usage *struct {
+		Prompt     int `json:"prompt_tokens"`
+		Completion int `json:"completion_tokens"`
+		Total      int `json:"total_tokens"`
+		Details    struct {
+			Cached int `json:"cached_tokens"`
+		} `json:"prompt_tokens_details"`
+		Made struct {
+			Reasoning int `json:"reasoning_tokens"`
+		} `json:"completion_tokens_details"`
+	}
+}
+
+const hello = `"messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"Hello"}]`
+
+// requestLine is what the log's readers let through: a line of any other form is dropped.
+var requestLine = regexp.MustCompile(`^request: (POST|GET) /v1/[a-z/]+ model=[A-Za-z0-9._/-]+ status=[0-9]{3}( [a-z_]+=([A-Za-z0-9/._:,<>()-]*|"[A-Za-z0-9 ,._=<>/()-]{0,160}"))*$`)
+
+func TestServe(t *testing.T) {
+	const call = "<tool_call>\n<function=look>\n<parameter=at>\n7\n</parameter>\n</function>\n</tool_call>"
+	for _, x := range []struct {
+		name, says, ask            string
+		reasoning, content, finish string
+		calls                      []string
+		made, thought              int
+	}{
+		{name: "plain", says: "hm</think>Hi 🙂<|im_end|>", reasoning: "hm", content: "Hi 🙂", finish: "stop"},
+		{name: "no thinking", says: "Hi<|im_end|>", ask: `,"chat_template_kwargs":{"enable_thinking":false}`, content: "Hi", finish: "stop"},
+		{name: "a call", says: "x</think>See:" + call + call + "<|im_end|>", reasoning: "x", content: "See:", finish: "tool_calls",
+			calls: []string{`look {"at": 7}`, `look {"at": 7}`}},
+		{name: "a stop", says: "</think>one two three<|im_end|>", ask: `,"stop":["zzz"," two t"]`, content: "one", finish: "stop"},
+		{name: "half a stop", says: "</think>one two<|im_end|>", ask: `,"stop":" two t"`, content: "one two", finish: "stop"},
+		{name: "a stop in thought", says: "one</think>two<|im_end|>", ask: `,"stop":"one"`, reasoning: "one", content: "two", finish: "stop"},
+		{name: "cut off", says: "</think>aaaaaaaaaaaaa", ask: `,"max_tokens":1`, finish: "length", made: 1},
+		{name: "a budget", says: strings.Repeat("!", 40), ask: `,"thinking_token_budget":3,"max_tokens":8`, finish: "length", made: 8, thought: 3},
+		{name: "a budget of nothing", says: "?" + strings.Repeat("!", 9), ask: `,"thinking_token_budget":0,"max_tokens":3`, finish: "length", made: 3},
+		{name: "room to answer", says: strings.Repeat("? ", 40), ask: `,"max_tokens":8`, finish: "length", made: 8, thought: 6},
+	} {
+		t.Run(x.name, func(t *testing.T) {
+			h, _, _, out := testServer(t, x.says)
+			status, body := post(t, h, "{"+hello+x.ask+"}")
+			var c completion
+			if err := json.Unmarshal([]byte(body), &c); err != nil || status != 200 || len(c.Choices) != 1 || c.Usage == nil {
+				t.Fatalf("status %d: %s", status, body)
+			}
+			m := c.Choices[0].Message
+			var calls []string
+			ids := map[string]bool{}
+			for _, k := range m.Calls {
+				calls = append(calls, k.Function.Name+" "+k.Function.Arguments)
+				ids[k.ID] = true
+			}
+			check := func(how, reasoning, content, finish string, calls []string) {
+				t.Helper()
+				if x.reasoning != "" && reasoning != x.reasoning || x.content != "" && content != x.content || finish != x.finish || !slices.Equal(calls, x.calls) {
+					t.Errorf("%s: reasoning %q, content %q, finish %q, calls %q", how, reasoning, content, finish, calls)
+				}
+			}
+			check("whole", m.Reasoning, m.Content, *c.Choices[0].Finish, calls)
+			if len(ids) != len(m.Calls) {
+				t.Error("two calls have one id")
+			}
+			u := c.Usage
+			if x.made != 0 && u.Completion != x.made || x.thought != 0 && u.Made.Reasoning != x.thought || u.Total != u.Prompt+u.Completion || u.Details.Cached != 0 {
+				t.Errorf("usage %+v", *u)
+			}
+
+			// The same as a stream, which reads nothing of the prompt but its last token again.
+			status, body = post(t, h, "{"+hello+x.ask+`,"stream":true,"stream_options":{"include_usage":true}}`)
+			if status != 200 || !strings.HasSuffix(body, "data: [DONE]\n\n") {
+				t.Fatalf("status %d: %s", status, body)
+			}
+			var reasoning, content, finish string
+			calls = nil
+			in := bufio.NewScanner(strings.NewReader(strings.TrimSuffix(body, "data: [DONE]\n\n")))
+			var usage *completion
+			for in.Scan() {
+				if in.Text() == "" {
+					continue
+				}
+				var c completion
+				if err := json.Unmarshal([]byte(strings.TrimPrefix(in.Text(), "data: ")), &c); err != nil {
+					t.Fatalf("%q: %v", in.Text(), err)
+				}
+				if c.Usage != nil {
+					usage = &c
+					continue
+				}
+				d := c.Choices[0].Delta
+				reasoning, content = reasoning+d.Reasoning, content+d.Content
+				for _, k := range d.Calls {
+					if k.Index != len(calls) || k.ID == "" {
+						t.Errorf("call %+v", k)
+					}
+					calls = append(calls, k.Function.Name+" "+k.Function.Arguments)
+				}
+				if c.Choices[0].Finish != nil {
+					finish = *c.Choices[0].Finish
+				}
+			}
+			check("stream", reasoning, content, finish, calls)
+			if usage == nil || usage.Usage.Completion != u.Completion || len(usage.Choices) != 0 {
+				t.Errorf("the stream's usage: %+v", usage)
+			}
+			if usage != nil && (usage.Usage.Details.Cached == 0 || usage.Usage.Details.Cached >= u.Prompt) {
+				t.Errorf("the second request reused %d of %d", usage.Usage.Details.Cached, u.Prompt)
+			}
+			for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+				if !requestLine.MatchString(line) {
+					t.Errorf("log line %q", line)
+				}
+			}
+		})
+	}
+}
+
+func TestServeRefuses(t *testing.T) {
+	h, _, _, out := testServer(t, "</think>x<|im_end|>")
+	for name, x := range map[string]struct {
+		status int
+		body   string
+	}{
+		"not JSON":     {400, `{`},
+		"no messages":  {400, `{}`},
+		"model":        {404, `{"model":"other",` + hello + `}`},
+		"grammar":      {400, `{` + hello + `,"grammar":"root ::= \"a\""}`},
+		"format":       {400, `{` + hello + `,"response_format":{"type":"json_object"}}`},
+		"choice":       {400, `{` + hello + `,"tool_choice":"required"}`},
+		"n":            {400, `{` + hello + `,"n":2}`},
+		"temperature":  {400, `{` + hello + `,"temperature":-1}`},
+		"max_tokens":   {400, `{` + hello + `,"max_tokens":0}`},
+		"budget":       {400, `{` + hello + `,"thinking_token_budget":-1}`},
+		"stop":         {400, `{` + hello + `,"stop":[""]}`},
+		"penalty":      {400, `{` + hello + `,"presence_penalty":0.5}`},
+		"too long":     {400, `{"messages":[{"role":"user","content":"` + strings.Repeat("a b ", 2000) + `"}]}`},
+		"all the same": {200, `{"model":"test/model",` + hello + `,"grammar":"","n":1,"tool_choice":"auto","response_format":{"type":"text"},"stop":null,"logprobs":false}`},
+	} {
+		status, body := post(t, h, x.body)
+		var e struct{ Error struct{ Message string } }
+		if json.Unmarshal([]byte(body), &e); status != x.status || (status != 200) != (e.Error.Message != "") {
+			t.Errorf("%s: status %d: %s", name, status, body)
+		}
+	}
+	if strings.Contains(out.String(), "a b") {
+		t.Error("the log has what was said")
+	}
+	for _, path := range []string{"/health", "/v1/models"} {
+		for key, want := range map[string]int{"": 401, "Bearer wrong": 401, "Bearer secret": 200} {
+			r, _ := http.NewRequest("GET", h.URL+path, nil)
+			r.Header.Set("Authorization", key)
+			resp, err := http.DefaultClient.Do(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != want {
+				t.Errorf("%s with key %q: %d", path, key, resp.StatusCode)
+			}
+		}
+	}
+}
+
+// TestServeTurns has one caller leave while it holds the engine and one while it waits, and expects the next to be served.
+func TestServeTurns(t *testing.T) {
+	h, e, s, out := testServer(t, "</think>"+strings.Repeat("x ", 500))
+	e.pause = make(chan struct{})
+	start := func() (cancel func(), done chan struct{}) {
+		ctx, stop := context.WithCancel(t.Context())
+		done = make(chan struct{})
+		r, _ := http.NewRequestWithContext(ctx, "POST", h.URL+"/v1/chat/completions", strings.NewReader("{"+hello+"}"))
+		r.Header.Set("Authorization", "Bearer secret")
+		go func() {
+			defer close(done)
+			if resp, err := http.DefaultClient.Do(r); err == nil {
+				resp.Body.Close()
+			}
+		}()
+		return stop, done
+	}
+	leave, left := start()
+	e.pause <- struct{}{} // the first one is making its reply
+	leave2, left2 := start()
+	time.Sleep(50 * time.Millisecond)
+	leave2()
+	<-left2
+	leave()
+	<-left
+	close(e.pause)
+	status, body := post(t, h, "{"+hello+`,"max_tokens":4}`)
+	if status != 200 {
+		t.Errorf("status %d: %s", status, body)
+	}
+	for range 100 {
+		if strings.Count(out.String(), "status=499") == 2 {
+			select {
+			case err := <-s.failed:
+				t.Errorf("a caller that left passed for a failure of the engine: %v", err)
+			default:
+			}
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Errorf("the log: %s", out.String())
+}
+
+func TestServeFailure(t *testing.T) {
+	h, e, s, out := testServer(t, "</think>x<|im_end|>")
+	e.err = errors.New("the card's private words")
+	status, body := post(t, h, "{"+hello+"}")
+	if status != 500 || strings.Contains(body, "private") {
+		t.Errorf("status %d: %s", status, body)
+	}
+	select {
+	case <-s.failed:
+	default:
+		t.Error("the server doesn't know")
+	}
+	if status, body = post(t, h, "{"+hello+`,"stream":true}`); status != 200 || !strings.Contains(body, `"error"`) || strings.Contains(body, "[DONE]") {
+		t.Errorf("stream: status %d: %s", status, body)
+	}
+	if !strings.Contains(out.String(), "status=500") {
+		t.Errorf("the log: %s", out.String())
+	}
+}
+
+// TestSampler compares how often tokens are drawn with their shares.
+func TestSampler(t *testing.T) {
+	r := rand.New(rand.NewPCG(1, 1))
+	logits := make([]float32, 3000)
+	for i := range logits {
+		logits[i] = float32(r.NormFloat64()) - 8
+	}
+	for i, x := range []float32{2, 1.5, 1.5, 1, 0} {
+		logits[700*i+3] = x
+	}
+	for _, x := range []struct {
+		s    sampler
+		want []int // the tokens that can be drawn
+	}{
+		{sampler{temperature: 0}, []int{3}},
+		{sampler{temperature: 1, topK: 1, topP: 1}, []int{3}},
+		{sampler{temperature: 1, topK: 3, topP: 1}, []int{3, 703, 1403}},
+		{sampler{temperature: 0.7, topK: 20, topP: 0.5}, []int{3, 703}},
+		{sampler{temperature: 1, topK: 20, topP: 0}, []int{3}},
+		{sampler{temperature: 1, topK: 0, topP: 1, minP: 0.3}, []int{3, 703, 1403, 2103}},
+		{sampler{temperature: 2, topK: 1000, topP: 1, minP: 0.3}, []int{3, 703, 1403, 2103, 2803}},
+	} {
+		s := x.s
+		s.random = r
+		const n = 4000
+		drawn := map[int]int{}
+		for range n {
+			drawn[s.pick(logits)]++
+		}
+		sum := 0.0
+		for _, id := range x.want {
+			sum += math.Exp(float64(logits[id]) / max(s.temperature, 1e-9) * float64(min(1, len(x.want)-1)))
+		}
+		name := fmt.Sprintf("temperature %v, top %d, %v, %v", s.temperature, s.topK, s.topP, s.minP)
+		if len(drawn) != len(x.want) {
+			t.Errorf("%s: drew %v", name, drawn)
+			continue
+		}
+		if len(x.want) > 1 {
+			for _, id := range x.want {
+				share := math.Exp(float64(logits[id])/s.temperature) / sum
+				if got := float64(drawn[id]) / n; math.Abs(got-share) > 0.035 {
+					t.Errorf("%s: drew %d %.3f of the time, want %.3f", name, id, got, share)
+				}
+			}
+		}
+	}
+}

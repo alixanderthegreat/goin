@@ -336,6 +336,7 @@ type reply struct {
 	calling  bool
 	body     strings.Builder // of a call
 	held     string          // a character's first bytes
+	callID   string          // what its calls' names start with
 	calls    int
 	done     bool // the model ended its turn
 }
@@ -343,7 +344,7 @@ type reply struct {
 // newReply is for what follows a prompt of c.
 func (t *tokenizer) newReply(c *chat) *reply {
 	effort, _ := c.effort()
-	return &reply{t: t, tools: c.Tools, thinking: effort != "off"}
+	return &reply{t: t, tools: c.Tools, thinking: effort != "off", callID: "call_"}
 }
 
 // add takes the next token, and gives what it completes, if anything.
@@ -381,7 +382,7 @@ func (r *reply) add(id int) (d delta) {
 	case name == callClose && r.calling:
 		r.calling = false
 		if call := parseCall(r.body.String(), r.tools); call != nil {
-			call.ID = "call_" + strconv.Itoa(r.calls)
+			call.ID = r.callID + strconv.Itoa(r.calls)
 			r.calls++
 			return delta{call: call}
 		}
