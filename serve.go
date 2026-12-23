@@ -292,6 +292,7 @@ type answer struct {
 	calls                    []*toolCall
 	finish                   string
 	made, thought, reused    int
+	guessed, right           int       // tokens
 	begin, started, answered time.Time // the request, its turn, its first token
 }
 
@@ -352,8 +353,8 @@ func (s *server) logRequest(status int, q *order, a *answer) {
 		if finish == "" {
 			finish = "-"
 		}
-		line += fmt.Sprintf(" prompt_tokens=%d completion_tokens=%d ttft=%s total=%s reused=%d queued=%s thought=%d finish=%s id=%s", len(q.ids), a.made,
-			since(a.begin, a.answered), since(a.begin, time.Now()), a.reused, since(a.begin, a.started), a.thought, finish, a.id)
+		line += fmt.Sprintf(" prompt_tokens=%d completion_tokens=%d ttft=%s total=%s reused=%d queued=%s thought=%d finish=%s id=%s guessed=%d right=%d", len(q.ids), a.made,
+			since(a.begin, a.answered), since(a.begin, time.Now()), a.reused, since(a.begin, a.started), a.thought, finish, a.id, a.guessed, a.right)
 	}
 	s.log.Print(line)
 }
@@ -378,6 +379,7 @@ func (s *server) run(ctx context.Context, q *order, a *answer, out *stream) erro
 		return err
 	}
 	a.reused = reused
+	defer func() { a.guessed, a.right = k.tried, k.right }()
 	r := s.t.newReply(&q.chat)
 	r.callID = "call_" + strings.TrimPrefix(a.id, "chatcmpl-")[:12] + "_"
 	cut := stopper{stops: q.stops}
@@ -593,6 +595,7 @@ func serve(args []string) error {
 	pool := f.Int("pool", 0, "`tokens` of room for all conversations together (default half as much again as -size, or the same for one)")
 	size := f.Int("size", 131072, "`tokens` a conversation may have")
 	batch := f.Int("batch", 1024, "`tokens` of a prompt to read at once")
+	draft := f.Int("draft", mostDrafts, "how many `tokens` of a reply to guess at most, by copying, and check at once: the reply is the same without, but slower. 0 is for none")
 	pixels := f.Int("pixels", 1<<21, "the most `pixels` in a picture: a larger one is shrunk. A token is 1024 of them. 0 is for no pictures, and leaves 1.2 GB of the first card free")
 	name := f.String("model", "", "the model's `name` (default the folder's)")
 	ear := f.String("whisper", "", "the `folder` of a Whisper checkpoint, to transcribe speech with")
@@ -623,6 +626,9 @@ func serve(args []string) error {
 		if *pool = *size; *count > 1 {
 			*pool += *size / 2
 		}
+	}
+	if *draft < 0 || *draft > mostDrafts {
+		return errors.New("-draft is out of range")
 	}
 	if *pixels != 0 && (*pixels < 1<<18 || *pixels > mostPixels) {
 		return errors.New("-pixels is out of range")
@@ -657,7 +663,7 @@ func serve(args []string) error {
 	var names []string
 	if chats {
 		names = append(names, *name)
-		g, err := s.loadChat(dir, *split, *size, *pool, *batch, *count, *pixels)
+		g, err := s.loadChat(dir, *split, *size, *pool, *batch, *count, *pixels, *draft)
 		if g != nil {
 			defer g.close()
 		}
@@ -726,7 +732,7 @@ func serve(args []string) error {
 }
 
 // loadChat puts the chat model on the cards. They are the caller's to close, even after an error.
-func (s *server) loadChat(dir, split string, size, pool, batch, count, pixels int) (*gpus, error) {
+func (s *server) loadChat(dir, split string, size, pool, batch, count, pixels, draft int) (*gpus, error) {
 	cards, layers, err := parseSplit(split)
 	if err != nil {
 		return nil, err
@@ -751,12 +757,18 @@ func (s *server) loadChat(dir, split string, size, pool, batch, count, pixels in
 		}
 		s.pixels = pixels
 	}
+	g.drafts(draft + 1)
 	engines := make([]engine, count)
 	for i := range engines {
 		if engines[i], err = g.open(); err != nil {
 			return g, err
 		}
 	}
-	s.talks, err = newTalks(engines, size, pool)
-	return g, err
+	if s.talks, err = newTalks(engines, size, pool); err != nil {
+		return g, err
+	}
+	for _, k := range s.talks.all {
+		k.drafts = min(draft, g.checks-1)
+	}
+	return g, nil
 }

@@ -36,6 +36,13 @@ type talk struct {
 	lost  bool    // the engine failed part way, so what it holds is unknown
 	moved bool    // the engine isn't at the end of ids, and has to go back to a mark
 
+	drafts int // how many tokens to guess at most, if the engine is a checker
+	copier copier
+	ahead  []int // the guesses the engine has taken, which come after ids if they are right
+	row    int   // which of its last check's tokens is the end of ids
+	tried  int   // the guesses since the last read, and how many were right
+	right  int
+
 	in    *talks
 	pages []int32
 	used  time.Time // when the last request ended
@@ -58,6 +65,10 @@ func (t *talk) read(ctx context.Context, ids []int, cuts ...int) (logits []float
 	if !slices.IsSorted(cuts) {
 		return nil, 0, errors.New("the cuts aren't in order")
 	}
+	if err = t.settle(); err != nil {
+		return nil, 0, err
+	}
+	t.tried, t.right = 0, 0
 	if err = t.in.claim(ctx, t, len(ids), true); err != nil {
 		return nil, 0, err
 	}
@@ -93,12 +104,52 @@ func (t *talk) step(ctx context.Context, id int) ([]float32, error) {
 	if t.lost {
 		return nil, errors.New("the conversation was lost to an earlier error")
 	}
+	if len(t.ahead) > 0 && t.ahead[0] == id { // a guess was right
+		t.ids, t.ahead, t.row = append(t.ids, id), t.ahead[1:], t.row+1
+		t.right++
+		return t.answer()
+	}
+	if err := t.settle(); err != nil {
+		return nil, err
+	}
 	if n := len(t.ids) + 1; n > len(t.pages)*pageTokens {
 		if err := t.in.claim(ctx, t, n, false); err != nil {
 			return nil, err
 		}
 	}
+	if e, ok := t.e.(checker); ok && t.drafts > 0 {
+		t.ids = append(t.ids, id)
+		if guess := t.copier.next(t.ids, t.drafts); len(guess) > 0 {
+			n, err := e.check(append([]int{id}, guess...))
+			if err != nil {
+				t.lost = true
+				return nil, err
+			}
+			t.ahead, t.row = guess[:n-1], 0
+			t.tried += n - 1
+			return t.answer()
+		}
+		t.ids = t.ids[:len(t.ids)-1]
+	}
 	return t.feed(context.Background(), []int{id}, true)
+}
+
+// answer gives the logits at the end of ids, from the last check.
+func (t *talk) answer() ([]float32, error) {
+	logits, err := t.e.(checker).after(t.row)
+	t.lost = err != nil
+	return logits, err
+}
+
+// settle has the engine take back the guesses that weren't asked for.
+func (t *talk) settle() error {
+	if t.lost || len(t.ahead) == 0 {
+		return nil
+	}
+	t.ahead = nil
+	err := t.e.(checker).keep(t.row + 1)
+	t.lost = err != nil
+	return err
 }
 
 // rewind goes back as little as it can to where the talk is a start of ids. That is all of it only at a mark with the
@@ -162,7 +213,7 @@ func (t *talk) cut(n int) {
 	}
 	n = t.markBefore(n)
 	t.marks = slices.DeleteFunc(t.marks, func(k *mark) bool { return k.pos > n })
-	t.ids, t.moved = t.ids[:n], true
+	t.ids, t.moved, t.ahead = t.ids[:n], true, nil
 }
 
 func (t *talk) feed(ctx context.Context, ids []int, want bool) ([]float32, error) {
