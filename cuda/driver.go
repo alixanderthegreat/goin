@@ -325,6 +325,13 @@ func (s *Stream) Wait(e Event) {
 	}
 }
 
+// Check makes err the stream's error, if there is one and it is the first.
+func (s *Stream) Check(err error) {
+	if s.err == nil {
+		s.err = err
+	}
+}
+
 // Sync waits for everything so far.
 func (s *Stream) Sync() error {
 	if s.err == nil {
