@@ -135,6 +135,9 @@ func (c *config) word(id int) int {
 
 // check refuses what this engine doesn't compute, by the rules of the reference's validate_architecture.
 func (c *config) check() error {
+	if c.ModelType == museType {
+		return errors.New("Muse Glimmer only runs with `goin run`, on the CPU, so far")
+	}
 	sizes := map[string]int{
 		"vocab_size": c.Vocab, "hidden_size": c.Hidden, "num_hidden_layers": c.Layers,
 		"num_attention_heads": c.Heads, "num_key_value_heads": c.KVHeads, "head_dim": c.HeadDim,
@@ -160,18 +163,9 @@ func (c *config) check() error {
 			return fmt.Errorf("%s is missing or out of range: %d", name, n)
 		}
 	}
-	if len(c.EOS) > 0 && string(c.EOS) != "null" {
-		if json.Unmarshal(c.EOS, &c.eos) != nil {
-			c.eos = make([]int, 1)
-			if err := json.Unmarshal(c.EOS, &c.eos[0]); err != nil {
-				return fmt.Errorf("eos_token_id: %w", err)
-			}
-		}
-		for _, id := range c.eos {
-			if id < 0 || id >= c.Vocab {
-				return fmt.Errorf("eos_token_id %d is outside the vocabulary", id)
-			}
-		}
+	var err error
+	if c.eos, err = endTokens(c.EOS, c.Vocab); err != nil {
+		return err
 	}
 	if c.OutputGate == "" {
 		c.OutputGate = c.Act
@@ -227,6 +221,25 @@ func (c *config) check() error {
 		}
 	}
 	return nil
+}
+
+// endTokens reads an eos_token_id: none, one, or a list.
+func endTokens(raw json.RawMessage, vocab int) (ids []int, err error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil, nil
+	}
+	if json.Unmarshal(raw, &ids) != nil {
+		ids = make([]int, 1)
+		if err := json.Unmarshal(raw, &ids[0]); err != nil {
+			return nil, fmt.Errorf("eos_token_id: %w", err)
+		}
+	}
+	for _, id := range ids {
+		if id < 0 || id >= vocab {
+			return nil, fmt.Errorf("eos_token_id %d is outside the vocabulary", id)
+		}
+	}
+	return ids, nil
 }
 
 // tensor is one stored tensor, its leading dimensions folded into rows.
@@ -356,6 +369,16 @@ func open(dir string) (*loader, error) {
 	if err != nil {
 		return nil, err
 	}
+	l, err := openFiles(dir)
+	if err != nil {
+		return nil, err
+	}
+	l.c = c
+	return l, nil
+}
+
+// openFiles is open without the config.
+func openFiles(dir string) (*loader, error) {
 	paths, err := filepath.Glob(filepath.Join(dir, "*.safetensors"))
 	if err != nil {
 		return nil, err
@@ -363,7 +386,7 @@ func open(dir string) (*loader, error) {
 	if len(paths) == 0 {
 		return nil, fmt.Errorf("%s: no *.safetensors files", dir)
 	}
-	l := &loader{c: c, dir: dir, tensors: map[string]*tensor{}}
+	l := &loader{dir: dir, tensors: map[string]*tensor{}}
 	for _, path := range paths {
 		if err := readTensors(path, l.tensors); err != nil {
 			return nil, err
@@ -400,6 +423,9 @@ func (l *loader) find(name string, rows, cols int) *tensor {
 
 // view gives a matrix without planning to pack it.
 func (l *loader) view(name string, rows, cols int) mat {
+	if l.tensors[name+"_packed"] != nil {
+		return l.viewF4(name, rows, cols)
+	}
 	t := l.find(name, rows, cols)
 	if t == nil {
 		return mat{}
@@ -409,6 +435,25 @@ func (l *loader) view(name string, rows, cols int) mat {
 		l.fail("%s: %s: %w", t.path, name, err)
 	}
 	return m
+}
+
+// viewF4 is view for a matrix in Meta's int4 form: codes, and in tensors beside them an f16 scale and offset for each f4Group.
+func (l *loader) viewF4(name string, rows, cols int) mat {
+	if cols%f4Group != 0 {
+		l.fail("%s: %s: %d columns are not a multiple of %d", l.dir, name, cols, f4Group)
+	}
+	part := func(suffix, dtype string, width, size int) []byte {
+		t := l.find(name+suffix, rows, width)
+		if t == nil {
+			return nil
+		}
+		if t.dtype != dtype || len(t.data) != rows*width*size {
+			l.fail("%s: %s%s is %d bytes of %s, not %d of %s", t.path, name, suffix, len(t.data), t.dtype, rows*width*size, dtype)
+		}
+		return t.data
+	}
+	return mat{rows: rows, cols: cols, f4: part("_packed", "U8", cols/2, 1),
+		scales: part("_scale", "F16", cols/f4Group, 2), offsets: part("_offset", "F16", cols/f4Group, 2)}
 }
 
 func asMat(dtype string, rows, cols int, data []byte) (mat, error) {

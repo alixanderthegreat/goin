@@ -197,15 +197,9 @@ func (w *whisper) upload(l *loader) {
 
 // openTensors reads the tensors of a checkpoint that isn't packed.
 func openTensors(dir string) (*loader, error) {
-	l := &loader{dir: dir, tensors: map[string]*tensor{}}
-	paths, err := filepath.Glob(filepath.Join(dir, "*.safetensors"))
+	l, err := openFiles(dir)
 	if err != nil {
 		return nil, err
-	}
-	for _, path := range paths {
-		if err := readTensors(path, l.tensors); err != nil {
-			return nil, err
-		}
 	}
 	for name, t := range l.tensors {
 		if size := map[string]int{"BF16": 2, "F16": 2, "F32": 4}[t.dtype]; size == 0 || len(t.data) != t.rows*t.cols*size {
