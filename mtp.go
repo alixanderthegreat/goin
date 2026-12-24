@@ -179,5 +179,6 @@ func (q *seq) guess(id, most int) (ids []int, err error) {
 	return ids, err
 }
 
-// leastRight is the chance of being right that a guess must have to be worth its row in a check.
-const leastRight = 0.5
+// leastRight is the chance of being right that a guess must have to be worth its row in a check. The guesser is too sure of
+// itself: of those it gives 0.6 to 0.7, fewer than half are right.
+const leastRight = 0.7

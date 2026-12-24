@@ -77,14 +77,16 @@ Together these took fresh text from about 2,300 to 4,200 tokens a second. What i
 
 ### Guessing
 
-A pass over several tokens costs little more than one over a single token: 18 ms for 4, where one takes 10. So goin guesses what
+A pass over several tokens costs little more than one over a single token: 16 ms for 4, where one takes 10. So goin guesses what
 comes next and checks it in one pass:
 
 1. If the last tokens occurred before and at least five can be copied from there, it copies, up to nine.
-2. Otherwise the model's own guesser gives up to five.
+2. Otherwise the model's own guesser gives up to five, and stops where the chance that all of them are right falls under 0.7. It is
+   too sure of itself: of the guesses it gives 0.6 to 0.7, fewer than half are right. In prose, a lower bar costs more than it brings.
 3. If that has none, a shorter copy will do.
 
-Wrong guesses are taken back, state and all. Over four kinds of request the time a token went from 10.85 to 7.30 ms; code and
+Wrong guesses are taken back, state and all, so a check first copies the state. That and the rest of what only a check does
+take 0.8 ms. Over four kinds of request the time a token went from 10.85 to 7.30 ms; code and
 edits gain most, stories least.
 
 ### Sharing the cards

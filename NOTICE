@@ -17,8 +17,8 @@ their lines there:
 - Both: deltanet.cu, gemv_w4f32.cu, moe.cu and moe_rows.cu, mostly Francis Townsend-Merino's; gemm_f16_tc80.cu, mostly
   alixanderthegreat's.
 
-They are unchanged but for qwen4_rows.cu, where one thread takes each double division. vision.cu and speech.cu were written for
-goin, and so was encoder.cu but for its attention, which is the fork's tower_attn_seg.cu, changed: mostly alixanderthegreat's,
+They are unchanged but for qwen4_rows.cu, where one thread takes each double division. vision.cu, speech.cu and check.cu were
+written for goin, and so was encoder.cu but for its attention, which is the fork's tower_attn_seg.cu, changed: mostly alixanderthegreat's,
 in part Francis Townsend-Merino's.
 
 gpu.go, gpus.go and upload.go follow the fork's Qwen4 engine for CUDA, and the check for silence in sound.go follows

@@ -202,7 +202,13 @@ func (b *batch) pre(embedded cuda.Buf, h *gpuHyper) {
 		return
 	}
 	n := c.Streams * c.Hidden
-	if apart := h != nil && 4*b.rows <= b.d.Units; apart { // the kernel has one block a row, which leaves most of the card idle
+	few := 4*b.rows <= b.d.Units // too few for a kernel with one block a row, which would leave most of the card idle
+	if few && b.pending && embedded == 0 {
+		b.gpu.s.Launch(b.k["check_inject"], cuda.Grid{X: (n + 255) / 256, Y: b.rows, Block: 256}, b.hyper, b.sub, b.inj, c.Hidden, c.Streams,
+			1/float32(c.Streams))
+		b.pending = false
+	}
+	if few && h != nil {
 		b.pre(embedded, nil)
 		b.norms(b.hyper, h.scale, b.norm)
 		if h.inject != 0 {
@@ -255,6 +261,10 @@ func (b *batch) mulPlain(w cuda.Buf, rows, cols int, x, y cuda.Buf) {
 
 // mulSame is mulPlain with a step's bits.
 func (b *batch) mulSame(w cuda.Buf, rows, cols int, x, y cuda.Buf) {
+	if rows*b.rows <= 8*b.d.Units { // a block for each number, if the card can run them all at once
+		b.gpu.s.Launch(b.k["gemv_f32_f32_rows"], cuda.Grid{X: rows, Y: b.rows, Block: 256, Shared: 256 * 4}, w, x, rows, cols, y)
+		return
+	}
 	b.gpu.s.Launch(b.k["q4_gemm_f32_rows"], cuda.Grid{X: (rows + 3) / 4, Y: (b.rows + 7) / 8, Block: 256}, w, x, rows, cols, b.rows, y)
 }
 
@@ -347,8 +357,11 @@ func (b *batch) attention(t *gpuAttention, turns [3]cuda.Buf, starts cuda.Buf) {
 	const threads = 256
 	if full > 0 {
 		name, grid := "qsa_idx_scores", cuda.Grid{X: (full + 63) / 64, Y: (m + 31) / 32, Block: threads}
-		if m > 32 { // the same bits
+		switch { // all with the same bits
+		case m > 32:
 			name, grid = "qsa_idx_scores_wide", cuda.Grid{X: (full + 127) / 128, Y: (m + 63) / 64, Block: threads}
+		case m <= 8 && n%4 == 0:
+			name, grid = "qsa_idx_scores_row", cuda.Grid{X: (full + threads - 1) / threads, Y: m, Block: threads}
 		}
 		s.Launch(b.k[name], grid, b.iq, t.blocks, c.IndexHeads, n, c.Block,
 			pos, m, float32(1/math.Sqrt(float64(n))), full, b.scores)

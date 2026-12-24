@@ -149,17 +149,17 @@ It speaks plain HTTP, so keep it on a network you trust, or behind something tha
 
 ## How fast
 
-Qwen4-35B-A3B on two RTX 5060 Ti with 16 GB each, 20 layers on each, as `goin bench` measures it (the median; build 392934e4b):
+Qwen4-35B-A3B on two RTX 5060 Ti with 16 GB each, 20 layers on each, as `goin bench` measures it (the median, 2026-12-24; the last row is from build 392934e4b):
 
 | | |
 |---|---|
-| Reading 500 tokens of new text | first token after 0.23 s |
-| 2,000 | 0.60 s |
+| Reading 500 tokens of new text | first token after 0.22 s |
+| 2,000 | 0.59 s |
 | 16,000 | 3.3 s, or 4,700 tokens a second |
-| 64,000 | 13.1 s, or 4,800 a second |
+| 64,000 | 13.0 s, or 4,800 a second |
 | The next turn after those 64,000 | 0.08 s: it reads only what is new |
-| A reply in prose | 101 tokens a second |
-| A code edit, or JSON | 204 and 194: more of it can be guessed |
+| A reply in prose: a story, or an explanation | 112 and 132 tokens a second |
+| A code edit, or JSON | 216 and 211: more of it can be guessed |
 | A reply while 16,000 tokens are read for someone else | 66 a second, and those take 6.1 s |
 
 To time your own server, or another one that speaks OpenAI's API, while nothing else uses it:
