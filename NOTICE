@@ -5,12 +5,23 @@ v5.26.0 (src/transformers/models/qwen4_moe), Copyright 2026 The Qwen Team and Th
 team, Apache License 2.0; see LICENSE-transformers. It is a rewrite in another language, for the
 CPU and with int4 weights. testdata/ was made with that code by tools/fixtures.py.
 
-The GPU kernels in cuda/kernels are goinfer's (github.com/townsendmerino/goinfer), Copyright (c) 2026
-Francis Townsend-Merino, MIT License; see LICENSE-goinfer. They are unchanged but for qwen4_rows.cu, where one thread
-takes each double division. Only vision.cu and speech.cu are goin's own,
-and encoder.cu in part: its attention is goinfer's tower_attn_seg.cu, changed. gpu.go follows
-its Qwen4 engine, whisper.go its Whisper engine, and the check for silence in sound.go its own. gemv_quant is
-from the same author's aikit, under the same license.
+Most of the GPU kernels in cuda/kernels come from alixanderthegreat's fork (github.com/alixanderthegreat/goinfer) of goinfer
+(github.com/townsendmerino/goinfer), Copyright (c) 2026 Francis Townsend-Merino, MIT License; see LICENSE-goinfer. By who wrote
+their lines there:
+
+- Francis Townsend-Merino: attn_fused_vit.cu, audio_encoder.cu, fused_qkv.cu, gemv_quant.cu (also in the same author's aikit,
+  under the same license), gemv_w4a8_rn.cu, glue.cu, prefill_batched.cu, rope_mrope_prefill.cu, router_f32.cu, and the headers
+  attnscore.cuh, kvpage.cuh and kvtype.cuh.
+- alixanderthegreat: gemm_w4a8_tc80.cu, gemv_w4a8_tile.cu, qsa.cu, qwen4.cu, qwen4_rows.cu and whisper_decoder.cu.
+- Both: deltanet.cu, gemv_w4f32.cu, moe.cu and moe_rows.cu, mostly Francis Townsend-Merino's; gemm_f16_tc80.cu, mostly
+  alixanderthegreat's.
+
+They are unchanged but for qwen4_rows.cu, where one thread takes each double division. vision.cu and speech.cu were written for
+goin, and so was encoder.cu but for its attention, which is the fork's tower_attn_seg.cu, changed: mostly alixanderthegreat's,
+in part Francis Townsend-Merino's.
+
+gpu.go follows the fork's Qwen4 engine for CUDA, and the check for silence in sound.go follows goinfer's. Both are mostly
+alixanderthegreat's, and build on goinfer. whisper.go follows goinfer's Whisper engine, by both.
 
 chat.go and token.go follow encoding_qwen4.py and tokenization_qwen4.py of the Qwen4-35B-A3B checkpoint, by the Qwen Team,
 Apache License 2.0. testdata/text was made with them by tools/text_fixtures.py, and holds the first 3000 tokens of the

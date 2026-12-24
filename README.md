@@ -169,5 +169,6 @@ GOIN_TEST_GPU=0 go test ./...   # on card 0 too
 
 ## License
 
-Apache-2.0. The kernels are mostly [goinfer](https://github.com/townsendmerino/goinfer)'s, by Francis Townsend-Merino, under the MIT
-license, and the model code follows Hugging Face's Transformers. [NOTICE](NOTICE) has the details.
+Apache-2.0. Most of the kernels come from [our fork](https://github.com/alixanderthegreat/goinfer) of
+[goinfer](https://github.com/townsendmerino/goinfer), by Francis Townsend-Merino, under the MIT license. Those for Qwen4 are ours, and
+many of the others are his. The model code follows Hugging Face's Transformers. [NOTICE](NOTICE) has the details.

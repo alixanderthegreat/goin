@@ -38,7 +38,7 @@ logits that Hugging Face's own code gives for them, and this engine is held to t
 wrong kernel is caught without the 35B, on any card.
 
 `cuda/` calls the driver without cgo and loads kernels that were compiled beforehand (`.ptx`, with the source beside each as `.cu`).
-Most are goinfer's, unchanged. After a change to a `.cu`, its `.ptx` has to be compiled again: nothing does that for you.
+Most come from our fork of goinfer, all but one unchanged ([NOTICE](../NOTICE) says who wrote which). After a change to a `.cu`, its `.ptx` has to be compiled again: nothing does that for you.
 
 **What is in which precision:** weights int4, with a 16-bit scale for every 32; inputs of a product int8; keys and values 16-bit
 floats. `exact` in the code means unquantized inputs and a 32-bit cache. Only tests use it.

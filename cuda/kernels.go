@@ -6,8 +6,8 @@ import (
 	"maps"
 )
 
-// kernels are goinfer's, unchanged, but for vision.cu and speech.cu, which are goin's own, and encoder.cu, which is in part. The .ptx files are what the driver compiles, the .cu files their source.
-// See LICENSE-goinfer.
+// kernels come from our fork of goinfer, but for vision.cu and speech.cu, which are goin's own, and encoder.cu, which is in part. The .ptx files are what the driver compiles, the .cu files their source.
+// NOTICE says who wrote which. See LICENSE-goinfer.
 //
 //go:embed kernels/*.ptx
 var kernels embed.FS
