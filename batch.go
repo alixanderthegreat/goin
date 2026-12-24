@@ -11,7 +11,7 @@ import (
 // many steps would.
 //
 // With fast unset every kernel gives the bits its one-token twin does. With it set, the products run on the
-// tensor cores and the sums are taken in another order.
+// tensor cores, the f32 ones with their inputs in f16, and the sums are taken in another order.
 type batch struct {
 	*gpu
 	fast        bool
@@ -20,7 +20,7 @@ type batch struct {
 
 	host, found                      []float32
 	hyper, norm, up, down, inj, sub  cuda.Buf
-	wide                             cuda.Buf // a mixing matrix as f32
+	sums                             cuda.Buf // the parts of the streams' long sums
 	in, linOut, attnOut              gpuVec
 	mixed, conv, z, a, b, rates      cuda.Buf
 	lq, lk, recalled                 cuda.Buf
@@ -64,7 +64,7 @@ func (g *gpu) newBatch(rows int, fast bool) (*batch, error) {
 	b.norm, b.up, b.down = g.alloc(rows*streams), g.alloc(rows*streams), g.alloc(rows*c.LowRank)
 	b.in, b.linOut, b.attnOut = g.rowVec(rows, c.Hidden), g.rowVec(rows, values), g.rowVec(rows, heads)
 	if fast {
-		b.wide = g.alloc(c.LowRank * streams)
+		b.sums = g.alloc(c.Streams * rows * c.LowRank)
 	}
 
 	b.mixed, b.conv, b.z = g.alloc(rows*(2*keys+values)), g.alloc(rows*(2*keys+values)), g.alloc(rows*values)
@@ -194,6 +194,9 @@ func (b *batch) run(ids []int, want bool, in, out []float32, rest func() error) 
 	return b.follow(ids, b.start, b.hyper)
 }
 
+// quick is whether the kernels of mix.cu can mix the streams. They keep b.norm in f16.
+func (b *batch) quick() bool { return b.fast && b.c.Streams == 4 && b.c.Hidden <= 2048 }
+
 // pre brings the streams up to date, with the embeddings or the last block's output, and for a mixer norms them
 // and computes how much of its block's output each will take.
 func (b *batch) pre(embedded cuda.Buf, h *gpuHyper) {
@@ -202,6 +205,18 @@ func (b *batch) pre(embedded cuda.Buf, h *gpuHyper) {
 		return
 	}
 	n := c.Streams * c.Hidden
+	if b.quick() {
+		var sub, scale, inject cuda.Buf
+		if b.pending {
+			sub = b.sub
+		}
+		if h != nil {
+			scale, inject = h.scale, h.inject
+		}
+		b.gpu.s.Launch(b.k["mix_pre"], cuda.Grid{X: (b.rows + 1) / 2, Block: 256}, b.hyper, embedded, sub, b.inj, scale, inject, b.norm, b.inj, c.Hidden, b.rows, float32(c.Eps))
+		b.pending = false
+		return
+	}
 	few := 4*b.rows <= b.d.Units // too few for a kernel with one block a row, which would leave most of the card idle
 	if few && b.pending && embedded == 0 {
 		b.gpu.s.Launch(b.k["check_inject"], cuda.Grid{X: (n + 255) / 256, Y: b.rows, Block: 256}, b.hyper, b.sub, b.inj, c.Hidden, c.Streams,
@@ -231,6 +246,14 @@ func (b *batch) pre(embedded cuda.Buf, h *gpuHyper) {
 func (b *batch) mix(h *gpuHyper, embedded cuda.Buf) {
 	c, s, part := b.c, b.gpu.s, 1/float32(b.c.Streams)
 	b.pre(embedded, h)
+	if b.quick() {
+		s.Launch(b.k["mix_down"], cuda.Grid{X: (c.LowRank + 63) / 64, Y: (b.rows + 63) / 64, Z: c.Streams, Block: 256},
+			h.down.codes, h.down.scales, b.norm, c.LowRank, h.down.cols, b.rows, c.Streams, b.sums)
+		s.Launch(b.k["mix_act"], cuda.Over(b.rows*c.LowRank, 256), b.sums, b.rows*c.LowRank, c.Streams, part, b.down)
+		s.Launch(b.k["mix_up"], cuda.Grid{X: c.Hidden / 16, Y: (b.rows + 63) / 64, Block: 256},
+			h.up.codes, h.up.scales, b.down, b.norm, c.Hidden, c.LowRank, b.rows, b.in.f)
+		return
+	}
 	b.mulMix(&h.down, b.norm, b.down)
 	s.Launch(b.k["q4_hc_down_act"], cuda.Over(b.rows*c.LowRank, 256), b.down, b.rows*c.LowRank, part)
 	b.mulMix(&h.up, b.down, b.up)
@@ -238,25 +261,16 @@ func (b *batch) mix(h *gpuHyper, embedded cuda.Buf) {
 }
 
 func (b *batch) mulMix(w *gpuMat, x, y cuda.Buf) {
-	s := b.gpu.s
-	if b.fast {
-		s.Launch(b.k["q4_dequant_w4"], cuda.Over(w.rows*w.cols, 256), w.codes, w.scales, w.rows, w.cols, b.wide)
-		b.mulPlain(b.wide, w.rows, w.cols, x, y)
-		return
-	}
-	s.Launch(b.k["gemv_w4f32_rows"], cuda.Grid{X: (w.rows + 7) / 8, Y: b.rows, Block: 256}, w.codes, x, w.scales, w.rows, w.cols/8, w.cols/32, b.rows, y)
+	b.gpu.s.Launch(b.k["gemv_w4f32_rows"], cuda.Grid{X: (w.rows + 7) / 8, Y: b.rows, Block: 256},
+		w.codes, x, w.scales, w.rows, w.cols/8, w.cols/32, b.rows, y)
 }
 
 func (b *batch) mulPlain(w cuda.Buf, rows, cols int, x, y cuda.Buf) {
-	name, grid := "q4_sgemm_f32", cuda.Grid{X: (rows + 63) / 64, Y: (b.rows + 63) / 64, Block: 256}
-	if wide := (cuda.Grid{X: (rows + 127) / 128, Y: (b.rows + 127) / 128, Block: 256}); wide.X*wide.Y >= 2*b.d.Units {
-		name, grid = "q4_sgemm_f32_wide", wide
-	}
-	if !b.fast || rows < 64 {
+	if !b.fast || rows < 64 || cols%32 != 0 {
 		b.mulSame(w, rows, cols, x, y)
 		return
 	}
-	b.gpu.s.Launch(b.k[name], grid, w, x, rows, cols, b.rows, y)
+	b.gpu.s.Launch(b.k["mul_plain"], cuda.Grid{X: (rows + 63) / 64, Y: (b.rows + 63) / 64, Block: 256}, w, x, rows, cols, b.rows, y)
 }
 
 // mulSame is mulPlain with a step's bits.
@@ -303,6 +317,12 @@ func (b *batch) linear(n *gpuLinear) {
 	s.Launch(b.k["delta_norm_rows"], cuda.Grid{X: c.LinKeyHeads, Y: m, Block: 128, Shared: 2 * 128 * 4},
 		b.conv, b.lq, b.lk, c.LinKeyHeads, kd, keys, all, float32(1/math.Sqrt(float64(kd))))
 	b.recall(n, b.lq, b.lk, b.rates)
+	if b.fast && c.OutputGate == "sigmoid" {
+		s.Launch(b.k["out_norm"], cuda.Grid{X: heads, Y: (m + 7) / 8, Block: 256}, b.recalled, b.z, n.scale, b.linOut.f, heads, vd, m, float32(c.Eps))
+		b.quantize(b.linOut, values)
+		b.mul(&n.o, b.linOut, b.sub)
+		return
+	}
 	norm, shared := "delta_gnorm_rows", 128*4
 	if c.OutputGate == "sigmoid" {
 		norm, shared = "q4_gnorm_sig_rows", 128*8
@@ -316,6 +336,11 @@ func (b *batch) linear(n *gpuLinear) {
 func (b *batch) convolve(n *gpuLinear, mixed cuda.Buf) {
 	c := b.c
 	all := 2*c.LinKeyHeads*c.LinKeyDim + c.LinValueHeads*c.LinValueDim
+	if past := c.LinConv - 1; b.fast && past == 3 && b.rows >= past {
+		b.gpu.s.Launch(b.k["conv_rows"], cuda.Grid{X: (all + 255) / 256, Y: (b.rows + 15) / 16, Block: 256}, mixed, n.conv, n.past, b.conv, all, b.rows)
+		b.gpu.s.Copy(n.past, mixed+cuda.Buf(4*(b.rows-past)*all), past*all)
+		return
+	}
 	b.gpu.s.Launch(b.k["delta_conv_rows"], cuda.Over(all, 256), mixed, n.conv, n.past, b.conv, all, c.LinConv, b.rows)
 }
 
@@ -326,7 +351,11 @@ func (b *batch) recall(n *gpuLinear, lq, lk, rates cuda.Buf) {
 	keys, values := c.LinKeyHeads*kd, heads*vd
 	all := 2*keys + values
 	if kd == 128 && vd == 128 {
-		s.Launch(b.k["delta_rule_rows_128"], cuda.Grid{X: heads, Block: 128}, lq, lk, b.conv, rates, n.state, b.recalled,
+		name := "delta_rule_rows_128"
+		if b.fast {
+			name = "recall"
+		}
+		s.Launch(b.k[name], cuda.Grid{X: heads, Block: 128}, lq, lk, b.conv, rates, n.state, b.recalled,
 			heads, heads/c.LinKeyHeads, 2*keys, keys, all, b.rows)
 	} else {
 		s.Launch(b.k["delta_rule_rows"], cuda.Over(values, 128), lq, lk, b.conv, rates, n.state, b.recalled,
@@ -355,7 +384,11 @@ func (b *batch) attention(t *gpuAttention, turns [3]cuda.Buf, starts cuda.Buf) {
 	s.Launch(b.k["qsa_idx_query"], cuda.Grid{X: m, Block: c.IndexHeads * n}, b.iqk, (c.IndexHeads+1)*n, t.normIQ, b.indexFreq, c.IndexHeads, n,
 		c.rotaryDim/2, pos, c.Eps, 1, 1.0, b.iq, turns[0], turns[1], turns[2], 3*c.Rope.Section[1], 3*c.Rope.Section[2], 1)
 	const threads = 256
-	if full > 0 {
+	switch {
+	case full > 0 && b.fast && c.IndexHeads == 4 && n%32 == 0:
+		s.Launch(b.k["index_scores"], cuda.Grid{X: (full + 127) / 128, Y: (m + 63) / 64, Block: threads}, b.iq, t.blocks, n, c.Block,
+			pos, m, float32(1/math.Sqrt(float64(n))), full, b.scores)
+	case full > 0:
 		name, grid := "qsa_idx_scores", cuda.Grid{X: (full + 63) / 64, Y: (m + 31) / 32, Block: threads}
 		switch { // all with the same bits
 		case m > 32:
@@ -462,7 +495,7 @@ func (b *batch) experts(l *gpuLayer) {
 		norm = 1
 	}
 	b.quantize(b.in, h)
-	b.mulSame(l.router, c.Experts, h, b.in.f, b.logits)
+	b.mulPlain(l.router, c.Experts, h, b.in.f, b.logits)
 	s.Launch(b.k["q4_route_rows"], cuda.Grid{X: m, Block: 256}, b.logits, b.noBias, b.picks, b.shares, c.Experts, c.Active, 0, norm, float32(1))
 	if b.fast {
 		b.grouped(l)

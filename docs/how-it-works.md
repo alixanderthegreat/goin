@@ -55,7 +55,9 @@ This decides how a change is tested:
   another reply when it is read in other pieces.
 
 A change to the fast path is therefore measured by quality: the logits at many places in a long text, against those of the exact
-path. The last such change had the same first choice at 39 of 40 places, as before it, and a mean divergence of 0.013 (0.022 before).
+path, or of the reference implementation. After the last such change, the chance goin gave each next token of six texts was as far
+from the reference's as before it (0.466 and 0.464 on average, as logarithms), and it expected two texts of 40,000 tokens as well as
+before.
 
 ## Why it is fast
 
@@ -70,10 +72,15 @@ the last mark before the change. Asking exactly the same again reads nothing.
 - **Both cards work at once.** While the second is at one batch, the first is at the next.
 - **The table is read ahead.** 16 scattered reads a token, one after the other, kept the first card waiting 85 to 150 ms a batch. Now
   the system is told four batches early which pages will be wanted, and a batch is looked up together: 1.4 ms.
-- **Attention runs on the tensor cores**: 12 ms a batch, where it was 111.
+- **Almost every product runs on the tensor cores.** Attention takes 12 ms a batch there, where it was 111. The f32 products (mixing the
+  streams, the router, the scores of the index) have their inputs rounded to f16 for it, and their sums stay f32.
+- **The recurrence takes 16 rows at a time.** Each row changes the state that the next one reads. But what 16 rows do to each other
+  follows from the products of their keys and queries, 16 by 32 numbers. So the big state is read once and changed once for all of
+  them, both as products (`recall` in `long.cu` has the sums). That takes 0.34 ms for 1,024 rows, where row by row took 1.27.
+- **What is only limited by the memory reads it once**: the step before the mixing, the convolution, the norm of an output.
 
-Together these took fresh text from about 2,300 to 4,200 tokens a second. What is left is spread thin: no kernel takes more than
-26 of some 195 ms a batch.
+Together these took fresh text from about 2,300 to 7,400 tokens a second. A batch takes some 135 ms on each card. The most of it, a
+third, are the int4 products, then attention.
 
 ### Guessing
 

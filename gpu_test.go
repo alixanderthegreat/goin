@@ -21,7 +21,7 @@ const gpuConfig = `{"model_type": "qwen4_moe_text", "vocab_size": 96, "hidden_si
 	"num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 32, "linear_conv_kernel_dim": 4,
 	"linear_key_head_dim": 32, "linear_value_head_dim": 64, "linear_num_key_heads": 2, "linear_num_value_heads": 4,
 	"moe_intermediate_size": 32, "shared_expert_intermediate_size": 64, "num_experts": 8, "num_experts_per_tok": 3,
-	"hc_count": 4, "hc_lowrank": 32, "indexer_n_heads": 2, "indexer_kv_heads": 1, "indexer_head_dim": 32,
+	"hc_count": 4, "hc_lowrank": 32, "indexer_n_heads": 4, "indexer_kv_heads": 1, "indexer_head_dim": 32,
 	"indexer_budget": 16, "indexer_compress_ratio": 4, "ple_layer_ids": [2], "ple_embed_dim": 64,
 	"ple_conv_kernel_size": 4, "ngram_size": 3, "heads_per_ngram": 4, "split_ngram_parts": 2, "rms_norm_eps": 1e-6,
 	"hidden_act": "silu", "output_gate_type": "sigmoid", "eos_token_id": 95,
@@ -34,8 +34,9 @@ func makeModel(t *testing.T, seed uint64) string {
 	t.Helper()
 	dir := t.TempDir()
 	text := gpuConfig
-	if seed%2 == 1 {
-		text = strings.Replace(text, `"output_gate_type": "sigmoid"`, `"output_gate_type": "silu"`, 1)
+	if seed%2 == 1 { // the other gate, and the sizes that some kernels are only for
+		text = strings.NewReplacer(`"output_gate_type": "sigmoid"`, `"output_gate_type": "silu"`,
+			`"linear_key_head_dim": 32, "linear_value_head_dim": 64`, `"linear_key_head_dim": 128, "linear_value_head_dim": 128`).Replace(text)
 	}
 	write(t, filepath.Join(dir, "config.json"), []byte(text))
 	c, err := readConfig(filepath.Join(dir, "config.json"))
