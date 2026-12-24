@@ -183,6 +183,7 @@ type order struct {
 	grammar *grammar
 }
 
+// prepare reads a request and checks all of it, so that what is wrong with it is told before it waits for its turn.
 func (s *server) prepare(body io.Reader) (*order, error) {
 	q := &order{}
 	if err := json.NewDecoder(body).Decode(&q.request); err != nil {
@@ -195,55 +196,89 @@ func (s *server) prepare(body io.Reader) (*order, error) {
 	if q.Model != "" && q.Model != s.name {
 		return nil, &apiError{http.StatusNotFound, fmt.Sprintf("no model %q here, only %q", q.Model, s.name)}
 	}
-	given := func(raw json.RawMessage) bool { return raw != nil && string(raw) != "null" && string(raw) != `""` }
-	choice := string(q.ToolChoice)
-	switch {
-	case q.N != nil && *q.N != 1:
-		return nil, badRequest("n: only one choice is supported")
-	case q.ResponseFormat != nil && q.ResponseFormat.Type != "" && q.ResponseFormat.Type != "text":
-		return nil, badRequest("response_format %q isn't supported", q.ResponseFormat.Type)
-	case given(q.ToolChoice) && choice != `"auto"` && choice != `"none"`:
-		return nil, badRequest("tool_choice %s isn't supported", choice)
-	case q.Logprobs:
-		return nil, badRequest("logprobs aren't supported")
-	case len(q.LogitBias) > 0:
-		return nil, badRequest("logit_bias isn't supported")
-	case q.Frequency != 0 || q.Presence != 0:
-		return nil, badRequest("penalties aren't supported")
-	}
-	if choice == `"none"` {
-		q.Tools = nil
-	}
-	if q.Grammar != "" {
-		if len(q.Tools) > 0 {
-			return nil, badRequest("a grammar and tools aren't supported together")
-		}
-		var err error
-		if q.grammar, err = parseGrammar(q.Grammar); err != nil {
-			return nil, badRequest("grammar: %v", err)
-		}
-	}
 	if q.Thinking == nil {
 		q.Thinking = q.Template.Thinking
 	}
 	if q.Effort == "" {
 		q.Effort = q.Template.Effort
 	}
-	if given(q.Stop) {
-		var one string
-		if json.Unmarshal(q.Stop, &one) == nil {
-			q.stops = []string{one}
-		} else if json.Unmarshal(q.Stop, &q.stops) != nil {
-			return nil, badRequest("stop isn't a string or a list of them")
-		}
-		for _, x := range q.stops {
-			if x == "" {
-				return nil, badRequest("a stop is empty")
-			}
+	for _, step := range []func() error{q.supported, q.readGrammar, q.readStops, q.readSampler} {
+		if err := step(); err != nil {
+			return nil, err
 		}
 	}
+	var err error
+	q.pixels = s.pixels
+	if q.ids, q.system, err = s.t.prompt(&q.chat); err != nil {
+		return nil, badRequest("%v", err)
+	}
+	if err := q.limit(s.talks.size); err != nil {
+		return nil, err
+	}
+	return q, nil
+}
 
-	// What a request leaves out is as the checkpoint's generation_config.json has it.
+// given tells if a field was sent with something in it.
+func given(raw json.RawMessage) bool {
+	return raw != nil && string(raw) != "null" && string(raw) != `""`
+}
+
+// supported refuses what this server doesn't do.
+func (q *order) supported() error {
+	choice := string(q.ToolChoice)
+	switch {
+	case q.N != nil && *q.N != 1:
+		return badRequest("n: only one choice is supported")
+	case q.ResponseFormat != nil && q.ResponseFormat.Type != "" && q.ResponseFormat.Type != "text":
+		return badRequest("response_format %q isn't supported", q.ResponseFormat.Type)
+	case given(q.ToolChoice) && choice != `"auto"` && choice != `"none"`:
+		return badRequest("tool_choice %s isn't supported", choice)
+	case q.Logprobs:
+		return badRequest("logprobs aren't supported")
+	case len(q.LogitBias) > 0:
+		return badRequest("logit_bias isn't supported")
+	case q.Frequency != 0 || q.Presence != 0:
+		return badRequest("penalties aren't supported")
+	}
+	if choice == `"none"` {
+		q.Tools = nil
+	}
+	return nil
+}
+
+func (q *order) readGrammar() (err error) {
+	if q.Grammar == "" {
+		return nil
+	}
+	if len(q.Tools) > 0 {
+		return badRequest("a grammar and tools aren't supported together")
+	}
+	if q.grammar, err = parseGrammar(q.Grammar); err != nil {
+		return badRequest("grammar: %v", err)
+	}
+	return nil
+}
+
+func (q *order) readStops() error {
+	if !given(q.Stop) {
+		return nil
+	}
+	var one string
+	if json.Unmarshal(q.Stop, &one) == nil {
+		q.stops = []string{one}
+	} else if json.Unmarshal(q.Stop, &q.stops) != nil {
+		return badRequest("stop isn't a string or a list of them")
+	}
+	for _, x := range q.stops {
+		if x == "" {
+			return badRequest("a stop is empty")
+		}
+	}
+	return nil
+}
+
+// readSampler sets how tokens are picked. What a request leaves out is as the checkpoint's generation_config.json has it.
+func (q *order) readSampler() error {
 	q.sampler = sampler{temperature: 1, topK: 20, topP: 0.95}
 	seed := mrand.Uint64()
 	for _, x := range []struct {
@@ -256,7 +291,7 @@ func (s *server) prepare(body io.Reader) (*order, error) {
 	} {
 		if x.from != nil {
 			if *x.to = *x.from; !(*x.from >= x.low && *x.from <= x.top) {
-				return nil, badRequest("%s %v is out of range", x.name, *x.from)
+				return badRequest("%s %v is out of range", x.name, *x.from)
 			}
 		}
 	}
@@ -267,33 +302,32 @@ func (s *server) prepare(body io.Reader) (*order, error) {
 		seed = *q.Seed
 	}
 	q.sampler.random = mrand.New(mrand.NewPCG(seed, 0))
+	return nil
+}
 
-	var err error
-	q.pixels = s.pixels
-	if q.ids, q.system, err = s.t.prompt(&q.chat); err != nil {
-		return nil, badRequest("%v", err)
+// limit sets how many tokens to make, in a context of size.
+func (q *order) limit(size int) error {
+	if len(q.ids) >= size {
+		return badRequest("the prompt has %d tokens, and the context holds %d", len(q.ids), size)
 	}
-	if len(q.ids) >= s.talks.size {
-		return nil, badRequest("the prompt has %d tokens, and the context holds %d", len(q.ids), s.talks.size)
-	}
-	q.most = s.talks.size - len(q.ids)
+	q.most = size - len(q.ids)
 	if q.MaxTokens == nil {
 		q.MaxTokens = q.MaxTokens2
 	}
 	if n := q.MaxTokens; n != nil {
 		if *n < 1 {
-			return nil, badRequest("max_tokens %d is out of range", *n)
+			return badRequest("max_tokens %d is out of range", *n)
 		}
 		q.most = min(q.most, *n)
 	}
 	q.think = q.most - q.most/4 // so that there's room for an answer
 	if n := q.ThinkingBudget; n != nil {
 		if *n < 0 {
-			return nil, badRequest("thinking_token_budget %d is out of range", *n)
+			return badRequest("thinking_token_budget %d is out of range", *n)
 		}
 		q.think = min(q.think, *n)
 	}
-	return q, nil
+	return nil
 }
 
 // answer is what a chat completion came to.
@@ -392,83 +426,126 @@ func (s *server) run(ctx context.Context, q *order, a *answer, out *stream) erro
 	}
 	a.reused = reused
 	defer func() { a.guessed, a.right = k.tried, k.right }()
-	r := s.t.newReply(&q.chat)
-	r.callID = "call_" + strings.TrimPrefix(a.id, "chatcmpl-")[:12] + "_"
-	cut := stopper{stops: q.stops}
-	say := func(d delta, last bool) {
-		d.content = cut.add(d.content)
-		if last || d.call != nil {
-			d.content += cut.flush()
-		}
-		if d.call != nil {
-			a.calls = append(a.calls, d.call)
-		}
-		a.reasoning.WriteString(d.reasoning)
-		a.content.WriteString(d.content)
-		if out != nil {
-			out.say(d, len(a.calls)-1)
-		}
+	p := s.newReplier(q, a, out)
+	if err := p.make(ctx, k, logits); err != nil {
+		return err
 	}
-	// A grammar is for the answer. The reasoning before it is free, but can't be the end.
-	var held *constraint
-	var allow func(id int) bool
+	if !p.cut.hit && !p.r.done {
+		p.say(p.r.end(), true)
+	}
+	if a.finish == "stop" && len(a.calls) > 0 {
+		a.finish = "tool_calls"
+	}
+	return nil
+}
+
+// replier makes one reply, and puts it in a and in out as it comes.
+type replier struct {
+	t    *tokenizer
+	q    *order
+	a    *answer
+	out  *stream // or nil
+	r    *reply
+	cut  stopper
+	held *constraint // by the request's grammar, or nil
+}
+
+func (s *server) newReplier(q *order, a *answer, out *stream) *replier {
+	p := &replier{t: s.t, q: q, a: a, out: out, r: s.t.newReply(&q.chat), cut: stopper{stops: q.stops}}
+	p.r.callID = "call_" + strings.TrimPrefix(a.id, "chatcmpl-")[:12] + "_"
 	if q.grammar != nil {
-		held = s.t.constrain(q.grammar)
-		allow = func(id int) bool {
-			if r.thinking {
-				return !s.t.ending(id)
-			}
-			return held.allows(id)
-		}
+		p.held = s.t.constrain(q.grammar)
+	}
+	return p
+}
+
+// make picks tokens until the reply ends or has no more room. logits are for the first.
+func (p *replier) make(ctx context.Context, k *talk, logits []float32) error {
+	a := p.a
+	var allow func(id int) bool
+	if p.held != nil {
+		allow = p.allows
 	}
 	for {
-		id := q.sampler.pick(logits, allow)
-		if held != nil && held.m.err != nil {
-			return badRequest("grammar: %v", held.m.err)
+		id, err := p.pick(logits, allow)
+		if err != nil {
+			return err
 		}
-		if id < 0 {
-			return errors.New("no token can be picked")
-		}
-		if r.thinking && a.thought >= q.think {
-			id = s.t.special[thinkClose]
-		}
-		if a.made++; a.made == 1 {
-			a.answered = time.Now()
-		}
-		answering := !r.thinking
-		d := r.add(id)
-		say(d, r.done)
-		if r.thinking {
-			a.thought++
-		}
-		if held != nil && answering {
-			held.add(id)
-		}
-		if r.done || cut.hit || held != nil && !r.thinking && held.m.done(held.at) {
+		if p.add(id) {
 			a.finish = "stop"
-			break
+			return nil
 		}
-		if a.made == q.most {
+		if a.made == p.q.most {
 			a.finish = "length"
-			break
+			return nil
 		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if logits, err = k.step(ctx, id); errors.Is(err, errFull) {
 			a.finish = "length"
-			break
+			return nil
 		} else if err != nil {
 			return err
 		}
 	}
-	if !cut.hit && !r.done {
-		say(r.end(), true)
+}
+
+// allows tells if the grammar lets a token come next. It is for the answer: the reasoning before it is free, but can't be
+// the end.
+func (p *replier) allows(id int) bool {
+	if p.r.thinking {
+		return !p.t.ending(id)
 	}
-	if a.finish == "stop" && len(a.calls) > 0 {
-		a.finish = "tool_calls"
+	return p.held.allows(id)
+}
+
+func (p *replier) pick(logits []float32, allow func(id int) bool) (int, error) {
+	id := p.q.sampler.pick(logits, allow)
+	if p.held != nil && p.held.m.err != nil {
+		return 0, badRequest("grammar: %v", p.held.m.err)
 	}
-	return nil
+	if id < 0 {
+		return 0, errors.New("no token can be picked")
+	}
+	if p.r.thinking && p.a.thought >= p.q.think {
+		id = p.t.special[thinkClose]
+	}
+	return id, nil
+}
+
+// add puts a token in the reply, and tells if it ends there.
+func (p *replier) add(id int) (ends bool) {
+	a, r := p.a, p.r
+	if a.made++; a.made == 1 {
+		a.answered = time.Now()
+	}
+	answering := !r.thinking
+	d := r.add(id)
+	p.say(d, r.done)
+	if r.thinking {
+		a.thought++
+	}
+	if p.held != nil && answering {
+		p.held.add(id)
+	}
+	return r.done || p.cut.hit || p.held != nil && !r.thinking && p.held.m.done(p.held.at)
+}
+
+// say passes on what a token added. last is for the reply's end, when nothing has to be held back any more.
+func (p *replier) say(d delta, last bool) {
+	d.content = p.cut.add(d.content)
+	if last || d.call != nil {
+		d.content += p.cut.flush()
+	}
+	if d.call != nil {
+		p.a.calls = append(p.a.calls, d.call)
+	}
+	p.a.reasoning.WriteString(d.reasoning)
+	p.a.content.WriteString(d.content)
+	if p.out != nil {
+		p.out.say(d, len(p.a.calls)-1)
+	}
 }
 
 // stopper ends a text at the first of its stops. It holds back what may be the start of one.
