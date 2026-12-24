@@ -86,18 +86,29 @@ func (t *tokenizer) prompt(c *chat) (ids []int, system int, err error) {
 	markup := func(s string) { ids = t.markup(ids, s) }
 	text := func(s string) { ids = t.text(ids, s) }
 	c.pictures = pictures{}
+	see := func(p *picture) {
+		c.pictures[p.id] = p
+		markup(seeOpen)
+		for i := range p.rows * p.cols {
+			ids = append(ids, p.id+i)
+		}
+		markup(seeClose)
+	}
 	say := func(parts []part) {
 		for _, x := range parts {
-			if x.picture == nil {
+			switch {
+			case x.picture != nil:
+				see(x.picture)
+			case x.video != nil:
+				// The checkpoint's processing_qwen4.py leaves marks around it all too. transformers 5.26 and vLLM take them off, and
+				// the model tells better without them what happens when.
+				for i, p := range x.video.pairs {
+					markup(fmt.Sprintf("<%.1f seconds>", x.video.times[i]))
+					see(p)
+				}
+			default:
 				text(x.text)
-				continue
 			}
-			c.pictures[x.picture.id] = x.picture
-			markup(seeOpen)
-			for i := range x.picture.rows * x.picture.cols {
-				ids = append(ids, x.picture.id+i)
-			}
-			markup(seeClose)
 		}
 	}
 	markup(imStart + "system\n")
@@ -190,10 +201,11 @@ func (t *tokenizer) prompt(c *chat) (ids []int, system int, err error) {
 // pySpace is what Python's strip takes off.
 func pySpace(r rune) bool { return unicode.IsSpace(r) || r >= 0x1c && r <= 0x1f }
 
-// part is a piece of a message: a text or a picture.
+// part is a piece of a message: a text, a picture or a video.
 type part struct {
 	text    string
 	picture *picture
+	video   *video
 }
 
 // trimParts trims the parts as if they were one text, up to a picture.
@@ -233,7 +245,7 @@ func parts(raw json.RawMessage, pixels int) (all []part, err error) {
 				all = append(all, part{text: x.text})
 			case kind == "text":
 				all = append(all, part{text: x.fields["text"].text})
-			case kind == "image_url" && pixels == 0:
+			case (kind == "image_url" || kind == "video") && pixels == 0:
 				return nil, errors.New("this server takes no pictures")
 			case kind == "image_url":
 				url := x.fields["image_url"]
@@ -245,6 +257,12 @@ func parts(raw json.RawMessage, pixels int) (all []part, err error) {
 					return nil, fmt.Errorf("a picture: %w", err)
 				}
 				all = append(all, part{picture: p})
+			case kind == "video":
+				v, err := videoPart(x, pixels)
+				if err != nil {
+					return nil, fmt.Errorf("a video: %w", err)
+				}
+				all = append(all, part{video: v})
 			default:
 				return nil, fmt.Errorf("content of type %q isn't supported", kind)
 			}
@@ -252,6 +270,25 @@ func parts(raw json.RawMessage, pixels int) (all []part, err error) {
 		return all, nil
 	}
 	return []part{{text: v.String()}}, nil
+}
+
+// videoPart reads {"type": "video", "video": [the frames' URLs], "fps": how many of them there are to a second}.
+func videoPart(x value, pixels int) (*video, error) {
+	frames, rate := x.fields["video"], float64(usualRate)
+	if frames.kind != '[' {
+		return nil, errors.New("want its frames, as a list of data: URLs")
+	}
+	urls := make([]string, len(frames.items))
+	for i, f := range frames.items {
+		urls[i] = f.text
+	}
+	if fps, ok := x.fields["fps"]; ok && fps.kind != 'n' {
+		var err error
+		if rate, err = strconv.ParseFloat(fps.String(), 64); err != nil {
+			return nil, errors.New("fps isn't a number")
+		}
+	}
+	return readVideo(urls, rate, pixels)
 }
 
 func reasoningText(raw json.RawMessage) (string, error) {

@@ -64,8 +64,9 @@ type config struct {
 		Interleaved bool   `json:"mrope_interleaved"`
 	} `json:"rope_parameters"`
 
-	Vision *visionConfig `json:"-"`
-	pad    int           // the token that stands for a picture's
+	Vision   *visionConfig `json:"-"`
+	pad      int           // the token that stands for a picture's
+	framePad int           // and for a video's
 
 	eos       []int
 	rotaryDim int
@@ -80,6 +81,7 @@ func readConfig(path string) (*config, error) {
 		Text         json.RawMessage `json:"text_config"`
 		Vision       *visionConfig   `json:"vision_config"`
 		Pad          *int            `json:"image_token_id"`
+		Frames       *int            `json:"video_token_id"`
 		Quantization any             `json:"quantization_config"`
 	}
 	if err := json.Unmarshal(data, &outer); err != nil {
@@ -99,8 +101,12 @@ func readConfig(path string) (*config, error) {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	if outer.Vision != nil {
-		if c.Vision, c.pad = outer.Vision, -1; outer.Pad != nil {
+		c.Vision, c.pad, c.framePad = outer.Vision, -1, -1
+		if outer.Pad != nil {
 			c.pad = *outer.Pad
+		}
+		if outer.Frames != nil {
+			c.framePad = *outer.Frames
 		}
 		if err := c.Vision.check(c); err != nil {
 			return nil, fmt.Errorf("%s: %w", path, err)
@@ -119,7 +125,9 @@ func (c *config) axis(i int) int {
 
 // word gives the token that the n-gram table knows a token by.
 func (c *config) word(id int) int {
-	if id >= firstPicture {
+	if id >= firstFrames {
+		return c.framePad
+	} else if id >= firstPicture {
 		return c.pad
 	}
 	return id

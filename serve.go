@@ -614,7 +614,7 @@ func serve(args []string) error {
 	size := f.Int("size", 131072, "`tokens` a conversation may have")
 	batch := f.Int("batch", 1024, "`tokens` of a prompt to read at once")
 	draft := f.Int("draft", mostDrafts, "how many `tokens` of a reply to guess at most, and check at once, by copying and with the model's own guesser: the reply is the same without, but slower. 0 is for none")
-	pixels := f.Int("pixels", 1<<21, "the most `pixels` in a picture: a larger one is shrunk. A token is 1024 of them. 0 is for no pictures, and leaves 1.2 GB of the first card free")
+	pixels := f.Int("pixels", 1<<21, "the most `pixels` in a picture or a video's frame: a larger one is shrunk. A token is 1024 of them. 0 is for no pictures, and leaves 1.2 GB of the first card free")
 	name := f.String("model", "", "the model's `name` (default the folder's)")
 	ear := f.String("whisper", "", "the `folder` of a Whisper checkpoint, to transcribe speech with")
 	earName := f.String("whisper-model", "", "its `name` (default the folder's)")

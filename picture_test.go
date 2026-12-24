@@ -136,7 +136,7 @@ func TestResize(t *testing.T) {
 
 func TestPatches(t *testing.T) {
 	p := newPicture(paint(128, 32), 4, 1)
-	got := p.values()
+	got := p.values(p.rgb)
 	const plane = patchSide * patchSide
 	for i, row := range readPictures(t).Patches {
 		for j, want := range row { // of each color's two frames, which are the same
