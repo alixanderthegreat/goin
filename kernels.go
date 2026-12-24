@@ -36,6 +36,9 @@ func exp8(x *float32, c *[14]float32, n int)
 func quant32(q *int8, x *float32) (big float32, sum int32)
 
 //go:noescape
+func look16(dst *float32, codes *byte, table *[16]float32, n int)
+
+//go:noescape
 func axpy8(dst, x *float32, k float32, n int)
 
 //go:noescape
@@ -100,12 +103,9 @@ func (m *mat) f4Row(i int, dst []float32) {
 		scale, offset := fromF16(binary.LittleEndian.Uint16(m.scales[at:])), fromF16(binary.LittleEndian.Uint16(m.offsets[at:]))
 		var value [16]float32
 		for q := range value {
-			value[q] = bf16(toBF16((float32(q) + offset) * scale))
+			value[q] = roundBF16((float32(q) + offset) * scale)
 		}
-		out := dst[g*f4Group:][:f4Group]
-		for j, c := range codes[g*f4Group/2:][:f4Group/2] {
-			out[2*j], out[2*j+1] = value[c&15], value[c>>4]
-		}
+		look16(&dst[g*f4Group:][:f4Group][0], &codes[g*f4Group/2:][:f4Group/2][0], &value, f4Group/2)
 	}
 }
 

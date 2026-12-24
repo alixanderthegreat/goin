@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"math"
 	"math/rand/v2"
 	"slices"
@@ -223,5 +224,47 @@ func TestMulAll(t *testing.T) {
 		if !slices.Equal(p.y, want) {
 			t.Errorf("%dx%d: rows differ", p.m.rows, p.m.cols)
 		}
+	}
+}
+
+// f4Matrix makes a random matrix in Meta's int4 form.
+func f4Matrix(rows, cols int) mat {
+	r := rand.New(rand.NewPCG(1, 2))
+	m := mat{rows: rows, cols: cols}
+	for range rows * cols / 2 {
+		m.f4 = append(m.f4, byte(r.Uint32()))
+	}
+	for range rows * cols / f4Group {
+		m.scales = binary.LittleEndian.AppendUint16(m.scales, uint16(0x1000+r.IntN(0x800)))
+		m.offsets = binary.LittleEndian.AppendUint16(m.offsets, uint16(0xc400+r.IntN(0x800)))
+	}
+	return m
+}
+
+func TestF4Row(t *testing.T) {
+	m := f4Matrix(3, 2*f4Group)
+	got := make([]float32, m.cols)
+	for i := range m.rows {
+		m.f4Row(i, got)
+		for j, v := range got {
+			at := i*m.cols + j
+			scale, offset := fromF16(binary.LittleEndian.Uint16(m.scales[at/f4Group*2:])), fromF16(binary.LittleEndian.Uint16(m.offsets[at/f4Group*2:]))
+			code := m.f4[at/2] >> (at % 2 * 4) & 15
+			if want := bf16(toBF16((float32(code) + offset) * scale)); v != want {
+				t.Fatalf("row %d, column %d: %v, want %v", i, j, v, want)
+			}
+		}
+	}
+}
+
+func BenchmarkMulF4(b *testing.B) {
+	m := f4Matrix(6656, 19968)
+	x, y := newVec(m.cols), make([]float32, m.rows)
+	for i := range x.f {
+		x.f[i] = float32(i%7) - 3
+	}
+	b.SetBytes(int64(len(m.f4)))
+	for b.Loop() {
+		m.mul(x, y)
 	}
 }

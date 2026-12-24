@@ -167,8 +167,13 @@ func writeRows(w io.Writer, m *mat, q4 bool) error {
 
 // toBF16 rounds to the nearest, a tie to the even one.
 func toBF16(x float32) []byte {
+	return binary.LittleEndian.AppendUint16(nil, uint16(math.Float32bits(roundBF16(x))>>16))
+}
+
+// roundBF16 gives the f32 that has the value of x as a bf16.
+func roundBF16(x float32) float32 {
 	b := math.Float32bits(x)
-	return binary.LittleEndian.AppendUint16(nil, uint16((b+0x7fff+b>>16&1)>>16))
+	return math.Float32frombits((b + 0x7fff + b>>16&1) &^ 0xffff)
 }
 
 func packQ4(row []byte, x []float32) {

@@ -403,3 +403,48 @@ eloop:
 edone:
 	VZEROUPPER
 	RET
+
+// func look16(dst *float32, codes *byte, table *[16]float32, n int)  (n bytes, a multiple of 16, make 2n floats)
+// A byte's low half comes first. VPERMPS looks up by a code's low 3 bits in both halves of the table, and its 4th bit picks one.
+#define LOOK(at) \
+	VPERMPS Y0, Y6, Y7 \
+	VPERMPS Y1, Y6, Y8 \
+	VPSLLD $28, Y6, Y6 \
+	VBLENDVPS Y6, Y8, Y7, Y7 \
+	VMOVUPS Y7, at(DI)
+
+TEXT ·look16(SB), NOSPLIT, $0-32
+	MOVQ dst+0(FP), DI
+	MOVQ codes+8(FP), SI
+	MOVQ table+16(FP), DX
+	MOVQ n+24(FP), BX
+	VMOVUPS (DX), Y0
+	VMOVUPS 32(DX), Y1
+	MOVL $0x0f0f0f0f, AX
+	VMOVD AX, X9
+	VPBROADCASTD X9, X9
+lkloop:
+	SUBQ $16, BX
+	JLT  lkdone
+	VMOVDQU (SI), X2
+	VPSRLW $4, X2, X3
+	VPAND X9, X2, X2
+	VPAND X9, X3, X3
+	VPUNPCKLBW X3, X2, X4
+	VPUNPCKHBW X3, X2, X5
+	VPMOVZXBD X4, Y6
+	LOOK(0)
+	VPSRLDQ $8, X4, X4
+	VPMOVZXBD X4, Y6
+	LOOK(32)
+	VPMOVZXBD X5, Y6
+	LOOK(64)
+	VPSRLDQ $8, X5, X5
+	VPMOVZXBD X5, Y6
+	LOOK(96)
+	ADDQ $16, SI
+	ADDQ $128, DI
+	JMP  lkloop
+lkdone:
+	VZEROUPPER
+	RET
