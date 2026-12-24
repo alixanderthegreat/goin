@@ -149,14 +149,27 @@ It speaks plain HTTP, so keep it on a network you trust, or behind something tha
 
 ## How fast
 
-Qwen4-35B-A3B on two RTX 5060 Ti with 16 GB each, 20 layers on each:
+Qwen4-35B-A3B on two RTX 5060 Ti with 16 GB each, 20 layers on each, as `goin bench` measures it (the median; build 392934e4b):
 
 | | |
 |---|---|
-| A reply | typically 100 to 170 tokens a second, by how much of it can be guessed |
-| Two replies at once | about 85 to 95 each |
-| Reading a prompt | about 4,200 tokens a second |
-| The next turn of a conversation | reads only what is new |
+| Reading 500 tokens of new text | first token after 0.23 s |
+| 2,000 | 0.60 s |
+| 16,000 | 3.3 s, or 4,700 tokens a second |
+| 64,000 | 13.1 s, or 4,800 a second |
+| The next turn after those 64,000 | 0.08 s: it reads only what is new |
+| A reply in prose | 101 tokens a second |
+| A code edit, or JSON | 204 and 194: more of it can be guessed |
+| A reply while 16,000 tokens are read for someone else | 66 a second, and those take 6.1 s |
+
+To time your own server, or another one that speaks OpenAI's API, while nothing else uses it:
+
+```sh
+goin bench -json results.jsonl http://127.0.0.1:11435                        # about two minutes
+goin bench -against results.jsonl http://127.0.0.1:11435                     # after a change: what got faster or slower
+```
+
+It calls a case faster or slower only when no run of the one is among the other's, and the medians are more than 3% apart.
 
 ## What it doesn't do
 
