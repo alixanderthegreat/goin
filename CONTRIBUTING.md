@@ -68,7 +68,8 @@ To reword your last commit: `git commit --amend`. For older ones: `git rebase -i
 
 ## What happens next
 
-GitHub runs nothing on your pull request yet: the checks run when we bring it in, so do run them yourself first.
+GitHub runs `go vet`, the tests and `gofmt` on your pull request, without a card. On your first one, it waits until we let it
+start.
 
 The `main` on GitHub is a copy. We review your pull request on GitHub, then bring your commits, with your name on them, into
 our own server, where the checks run again and it is merged. The copy follows by itself, so nobody presses GitHub's
