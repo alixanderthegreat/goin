@@ -18,7 +18,7 @@ It reads the original checkpoints from Hugging Face, not GGUF files. If you want
 ## What you need
 
 - **Linux on x86-64**, with NVIDIA's driver. That is all goin has been run on. It was made with driver 620.
-- **An RTX 30 series card or newer** (Ampere). Pictures and Whisper need its tensor cores.
+- **An RTX 30 series card or newer** (Ampere). Pictures, video and Whisper need its tensor cores.
 - **For chat, about 27 GB on the cards**, or 22 GB with `-pixels 0 -talks 1 -size 32768`. It has been run on two 16 GB cards.
   One 24 GB card may do with those smaller settings, but nobody has tried.
 - **For chat, 140 GB of disk**: 114 GB for the checkpoint and 24 GB for the packed copy.
