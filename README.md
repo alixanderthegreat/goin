@@ -32,8 +32,8 @@ Whisper, the embedder and the reranker are small: all three together take 3.4 GB
 go install github.com/alixanderthegreat/goin@latest
 ```
 
-This puts `goin` in `~/go/bin`. To see that it works, before you download anything large and without a card, run the tiny model
-that the tests use:
+This puts `goin` in `~/go/bin`. If your shell can't find it there, run `export PATH="$PATH:$HOME/go/bin"`. To see that it
+works, before you download anything large and without a card, run the tiny model that the tests use:
 
 ```sh
 git clone https://github.com/alixanderthegreat/goin
@@ -68,7 +68,8 @@ curl http://127.0.0.1:11435/v1/audio/transcriptions -F model=whisper-small -F fi
 hf download Qwen/Qwen4-35B-A3B --local-dir Qwen4-35B-A3B
 ```
 
-**2. Pack it**, once. This turns the weights into the 4-bit form that goes on the cards, so that goin needn't do it at every start:
+**2. Pack it**, once. This turns the weights into the 4-bit form that goes on the cards, so that goin needn't do it at every start.
+It takes a few minutes, and no card:
 
 ```sh
 goin pack Qwen4-35B-A3B Qwen4-35B-A3B.goin
@@ -82,8 +83,8 @@ Keep the original, beside the packed one: a large table of it is still read from
 goin serve -gpus 20,20 -model qwen4 Qwen4-35B-A3B.goin
 ```
 
-It is ready when it says `goin serving on 127.0.0.1:11435`. That line ends with the commit it was built from, and
-`/v1/models` gives it as `build`, with each model's folder (`path`) and `cards`.
+It is ready when it says `goin serving on 127.0.0.1:11435`. That line ends with the version or commit it was
+built from, and `/v1/models` gives it as `build`, with each model's folder (`path`) and `cards`.
 
 **4. Ask it something:**
 
@@ -150,7 +151,7 @@ Qwen4-35B-A3B on two RTX 5060 Ti with 16 GB each, 20 layers on each:
 |---|---|
 | `no NVIDIA driver: libcuda.so.1 …` | the driver isn't installed, or a container can't see it |
 | `… is open to other machines: set GOIN_API_KEY` | see [Serve other machines](#serve-other-machines) |
-| `tiktoken.model: no such file` or `unsupported: …` | the folder isn't one of the models above, is a quantized copy, or didn't download whole |
+| `…: no such file or directory` or `unsupported: …` | the folder isn't one of the models above, is a quantized copy, or didn't download whole |
 
 ## Test
 
