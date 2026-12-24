@@ -6,8 +6,8 @@ PCIe 3.0 x8), 20 layers on each.
 
 ## The life of a request
 
-1. **`serve.go`** checks the request, and **`chat.go`** and **`token.go`** turn the conversation into tokens, as Qwen's own chat
-   template would. Every request brings its whole conversation.
+1. **`serve.go`** (started by `start.go`) checks the request, and **`chat.go`** and **`token.go`** turn the conversation into
+   tokens, as Qwen's own chat template would. Every request brings its whole conversation.
 2. **`talks.go`** picks one of the conversations it holds (two by default): the one that leaves least to read and loses least.
    When all are in use, the request waits.
 3. **`reuse.go`** compares the tokens with those already on the cards, goes back to where they part, and reads only the rest.
