@@ -39,6 +39,7 @@ Muse Glimmer has an engine of its own, `muse.go`, so far only for the CPU and `g
 a code of 4 bits each, and a scale and an offset for every 256. `tools/muse_fixtures.py` made its test models.
 `muse_text.go` is its tokenizer and chat format, both ways, compared with what the tokenizer.json and chat_template.jinja that Meta
 ships give for the same texts and chats (`tools/muse_text_fixtures.py`). The server does not use it yet.
+`TestMuseReal` has the real model answer chats, and `tools/muse_check.py` compares every logit with the reference, a layer at a time.
 
 **The GPU engine** (`gpus.go`, `gpu.go`, `batch.go`, `upload.go`) is there to be fast. Its tests make random models and compare with the CPU
 engine. So a wrong kernel is caught without the 35B, on any card.
