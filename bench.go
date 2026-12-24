@@ -504,6 +504,7 @@ stop create speak read allow add spend grow open walk win offer remember conside
 // replies are from hard to guess to easy.
 var replies = []struct{ name, prompt string }{
 	{"prose", "Write a short story about a clockmaker who finds a door in an old tower."},
+	{"explanation", "Explain how vaccines train the immune system, for a curious teenager."},
 	{"code edit", "Rename the variable `total` to `sum` and give back the whole file, with nothing else changed:\n\n" + benchCode},
 	{"JSON", "Give a JSON list of the 12 months, each with the fields name, number, days and season (in the north). Only the JSON."},
 }

@@ -6,7 +6,7 @@ import (
 	"maps"
 )
 
-// kernels come from our fork of goinfer, but for vision.cu and speech.cu, which are goin's own, and encoder.cu, which is in part. The .ptx files are what the driver compiles, the .cu files their source.
+// kernels come from our fork of goinfer, but for vision.cu, speech.cu and check.cu, which are goin's own, and encoder.cu, which is in part. The .ptx files are what the driver compiles, the .cu files their source.
 // NOTICE says who wrote which. See LICENSE-goinfer.
 //
 //go:embed kernels/*.ptx
@@ -27,13 +27,14 @@ func (d *Device) Kernels(half bool) (map[string]Func, error) {
 		"fused_qkv":          {"qk_norm"},
 		"glue":               {"quant_vec", "glu_quant"},
 		"moe":                {"moe_route", "shared_gate_combine"},
-		"moe_rows":           {"gemv_w4a8_moe_slots", "glu_quant_rows", "gemv_w4a8_moe_wacc_slots", "gemv_w4a8_moe_pairs"},
+		"moe_rows":           {"gemv_w4a8_moe_slots", "glu_quant_rows", "gemv_w4a8_moe_wacc_slots", "gemv_w4a8_moe_pairs", "gemv_f32_f32_rows"},
 		"router_f32":         {"gemv_f32_f32"},
 		"gemv_w4f32":         {"gemv_w4f32", "gemv_w4f32_moe", "gemv_w4f32_moe_wacc", "glu_f32", "gemv_w4f32_rows"},
 		"gemv_quant":         {"gemv_w4a8_fwd"},
 		"qwen4_rows": {"q4_hc_pre_rows", "q4_group_norm_rows", "q4_hc_mix_rows", "q4_gnorm_sig_rows", "q4_ple_gate_rows",
 			"q4_ple_conv_rows", "q4_gemm_f32_rows", "q4_sgemm_f32", "q4_sgemm_f32_wide", "q4_gather_rows", "q4_route_rows", "q4_moe_fold_rows"},
 		"prefill_batched": {"quant_vec_batched", "qk_norm_batched"},
+		"check":           {"check_inject"},
 		"gemv_w4a8_rn":    {"gemv_w4a8_rn"},
 		"gemv_w4a8_tile":  {"gemv_w4a8_tile"},
 	}

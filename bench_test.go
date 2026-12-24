@@ -83,7 +83,7 @@ func TestBench(t *testing.T) {
 		}
 	}
 	// 64,000 tokens don't fit, so the longest is nine tenths of what does.
-	want := "read 500:3 read 2000:3 read 2700:2 next turn after it:2 reply, prose:3 reply, code edit:3 reply, JSON:3 reply beside a prompt:2 the prompt beside it:2"
+	want := "read 500:3 read 2000:3 read 2700:2 next turn after it:2 reply, prose:3 reply, explanation:3 reply, code edit:3 reply, JSON:3 reply beside a prompt:2 the prompt beside it:2"
 	if got := strings.Join(names, " "); got != want {
 		t.Errorf("the cases are\n%s, want\n%s", got, want)
 	}
