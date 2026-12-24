@@ -12,6 +12,7 @@ import (
 
 const usage = `usage: goin run [-gpus LAYERS,...] DIR N ID...
        goin serve [-gpus LAYERS,...] [-whisper DIR] [flags] [DIR]
+       goin bench [flags] URL
        goin pack SRC DST`
 
 func main() {
@@ -24,6 +25,8 @@ func main() {
 		err = run(args[1], args[2], args[3:], "")
 	case len(args) >= 1 && args[0] == "serve":
 		err = serve(args[1:])
+	case len(args) >= 1 && args[0] == "bench":
+		err = benchmark(args[1:])
 	case len(args) == 3 && args[0] == "pack":
 		err = pack(args[1], args[2])
 	default:
