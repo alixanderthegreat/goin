@@ -222,7 +222,102 @@ def make_pictures(out):
           f"max |vector| {vectors.abs().max():.3g}, {len(set(logits.argmax(-1).tolist()))} different picks")
 
 
+
+FRAMES, SIZE, IMAGE = 3, (2, 3), (4, 1)  # a video of three frames, and an image after it
+
+
+def paint_frame(rows, cols, t):
+    """The t-th frame of the video that the Go test paints too."""
+    y = torch.arange(rows)[:, None, None]
+    return ((paint(rows, cols).int() + t * (y + 60)) % 256).to(torch.uint8)
+
+
+def video_patches(frames):
+    """Qwen3VLVideoProcessor.patchify, for frames [n, rows, cols, 3] of an even number."""
+    n, h, w = frames.shape[0], frames.shape[1] // 16, frames.shape[2] // 16
+    x = frames.permute(0, 3, 1, 2).reshape(n // 2, 2, 3, h // 2, 2, 16, w // 2, 2, 16)
+    return x.permute(0, 3, 6, 4, 7, 2, 1, 5, 8).reshape(n // 2 * h * w, 3 * 2 * 16 * 16)
+
+
+def reference(path, name):
+    """A function out of a file of transformers that needs torchvision to be imported."""
+    source = open(os.path.join(transformers.__path__[0], path)).read()
+    keep = [x for x in ast.walk(ast.parse(source)) if isinstance(x, ast.FunctionDef) and x.name == name]
+    for x in keep:  # their types may be of what isn't here
+        x.returns, x.decorator_list = None, []
+        for a in x.args.args:
+            a.annotation = None
+    names = {"math": math}
+    exec(compile(ast.Module(keep[:1], []), name, "exec"), names)
+    return names[name]
+
+
+def make_video(out):
+    """The model of make_pictures sees a video, and then an image."""
+    from transformers import Qwen4MoeForConditionalGeneration
+    model = Qwen4MoeForConditionalGeneration.from_pretrained(os.path.join(out, "pictures"), dtype=torch.float32,
+                                                             attn_implementation="eager").eval()
+    text = model.config.text_config
+    for layer in model.model.language_model.layers:
+        layer.mlp.gate.register_forward_pre_hook(
+            lambda m, a: gap(a[0].reshape(-1, a[0].shape[-1]) @ m.weight.T, text.num_experts_per_tok))
+    frames = [paint_frame(32 * SIZE[0], 32 * SIZE[1], t) for t in range(FRAMES)]
+    scale = lambda x: (x.float() - 127.5) / 127.5
+    clip = video_patches(torch.stack(frames + frames[-1:]))
+    image = patches(paint(32 * IMAGE[0], 32 * IMAGE[1]))
+    clip_grid = torch.tensor([[(FRAMES + 1) // 2, 2 * SIZE[0], 2 * SIZE[1]]])
+    image_grid = torch.tensor([[1, 2 * IMAGE[0], 2 * IMAGE[1]]])
+    for seed in range(200):
+        closest[0] = float("inf")
+        g = torch.Generator().manual_seed(2000 + seed)
+        ids = torch.randint(0, 90, (60,), generator=g).tolist()
+        ids[9], ids[33] = 95, 95
+        one = [92] + [91] * (SIZE[0] * SIZE[1]) + [93]
+        for at, put in ((40, [92] + [90] * (IMAGE[0] * IMAGE[1]) + [93]), (23, one + [93]), (17, one), (14, [92])):
+            ids[at:at] = put
+
+        def run(ids):
+            t = torch.tensor([ids])
+            return model(input_ids=t, pixel_values=scale(image), image_grid_thw=image_grid, pixel_values_videos=scale(clip),
+                         video_grid_thw=clip_grid, mm_token_type_ids=(t == 90).int() + 2 * (t == 91).int(),
+                         use_cache=False).logits[0]
+
+        with torch.no_grad():
+            see = lambda x, grid: model.model.visual(scale(x), grid_thw=grid).pooler_output
+            vectors = torch.cat([see(clip, clip_grid), see(image, image_grid)])
+            logits, nxt, now = run(ids), [], list(ids)
+            last = logits[-1]
+            for _ in range(12):
+                nxt.append(int(last.argmax()))
+                now.append(nxt[-1])
+                if nxt[-1] in (90, 91):  # one more of these than there are vectors
+                    break
+                last = run(now)[-1]
+        if closest[0] > MARGIN and not {90, 91} & set(nxt):
+            break
+        print(f"video: seed {seed} skipped, closest choice {closest[0]:.2g}")
+    else:
+        sys.exit("video: no usable seed")
+    fit = reference("models/qwen3_vl/video_processing_qwen3_vl.py", "smart_resize")
+    times = reference("models/qwen3_vl/processing_qwen3_vl.py", "_calculate_timestamps")
+    midpoint = type("", (), {"video_processor": type("", (), {"timestamp_anchor": "midpoint"})})
+    sizes = [(n, h, w) for n in (2, 3, 8, 61, 768) for h in (1, 20, 48, 300, 720, 1080) for w in (17, 100, 640, 1920, 3840)
+             if max(h, w) <= 200 * min(h, w)]
+    short = lambda rows: [[float(f"{v:.8g}") for v in row] for row in rows.tolist()]
+    d = os.path.join(out, "video")
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, "golden.json"), "w") as f:
+        json.dump({"made_by": f"tools/fixtures.py, transformers {transformers.__version__}, seed {seed}",
+                   "ids": ids, "next": nxt, "logits": short(logits), "vectors": short(vectors), "patches": clip.tolist(),
+                   "fit": [[*x, *fit(*x, temporal_factor=2, factor=32, min_pixels=4096, max_pixels=25165824)] for x in sizes],
+                   "times": [{"frames": n, "fps": fps, "text": [f"<{t:.1f} seconds>" for t in times(midpoint, list(range(n)), fps)]}
+                             for n, fps in ((2, 2), (3, 2), (7, 0.3), (10, 24), (9, 29.97), (40, 10))]}, f)
+    print(f"video: seed {seed}, closest choice {closest[0]:.2g}, max |logit| {logits.abs().max():.3g}, "
+          f"max |vector| {vectors.abs().max():.3g}, {len(set(logits.argmax(-1).tolist()))} different picks")
+
+
 watch()
 for name, spec in MODELS.items():
     make(name, spec, sys.argv[1])
 make_pictures(sys.argv[1])
+make_video(sys.argv[1])

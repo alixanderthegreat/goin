@@ -7,7 +7,7 @@ It runs a few models, not any model:
 
 | For | Model | Endpoint |
 |---|---|---|
-| chat, tools and pictures | [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) | `/v1/chat/completions` |
+| chat, tools, pictures and video | [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) | `/v1/chat/completions` |
 | speech to text | [Whisper](https://huggingface.co/openai/whisper-small), the multilingual ones | `/v1/audio/transcriptions` |
 | embeddings | [EmbeddingGemma 2](https://huggingface.co/google/embeddinggemma-2) | `/v1/embeddings` |
 | reranking | [Qwen3-Reranker-0.6B](https://huggingface.co/Qwen/Qwen3-Reranker-0.6B) | `/v1/systemone` |
@@ -98,6 +98,26 @@ curl http://127.0.0.1:11435/v1/chat/completions -d '{
 If the cards run out of memory, give it less to hold: `-pixels 0` does without pictures and saves 1.2 GB on the first card;
 `-talks 1` holds one conversation, not two; and `-size 32768` makes the longest one shorter. `goin serve -h` lists every flag.
 
+### Send a video
+
+goin takes a video as its frames, in order, with how many there are to a second (2, if you leave `fps` out). It opens no video
+files, so cut the clip first, for example `ffmpeg -i clip.mp4 -vf fps=2,scale=640:-2 %04d.jpg`. This sends it:
+
+```python
+import base64, glob, json, urllib.request
+
+frames = ["data:image/jpeg;base64," + base64.b64encode(open(f, "rb").read()).decode() for f in sorted(glob.glob("*.jpg"))]
+body = {"model": "qwen4", "messages": [{"role": "user", "content": [
+    {"type": "video", "video": frames, "fps": 2},
+    {"type": "text", "text": "What happens, and when?"},
+]}]}
+request = urllib.request.Request("http://127.0.0.1:11435/v1/chat/completions", json.dumps(body).encode())
+print(json.load(urllib.request.urlopen(request))["choices"][0]["message"]["content"])
+```
+
+2 to 768 frames of one size, in a request of at most 64 MB. Frames are shrunk so that a clip is about 12,000 tokens at most. 86
+frames of 640x360 are 9,900, and the first word comes after about 4 seconds.
+
 ## With Gordi
 
 [Gordi](https://github.com/alixanderthegreat/gordi) is a coding assistant for the terminal. With goin running as above, put this in
@@ -143,6 +163,7 @@ Qwen4-35B-A3B on two RTX 5060 Ti with 16 GB each, 20 layers on each:
 - **Chat:** no `response_format`, forced tool, log probabilities or penalties; it answers those with an error, not by ignoring
   them. To hold an answer to a form, send a `grammar` in llama.cpp's GBNF.
 - **Pictures:** PNG, JPEG and GIF, in a `data:` URL. It fetches nothing from the web.
+- **Video:** no files and no sound, only [frames](#send-a-video).
 - **Speech:** 16 kHz WAV only; no streaming, translation or subtitles.
 - **Embeddings:** text only, up to 513 tokens each.
 

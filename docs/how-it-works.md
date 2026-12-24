@@ -17,7 +17,7 @@ PCIe 3.0 x8), 20 layers on each.
 6. `serve.go` streams the text, and writes one line to the log: counts and times, never what was said.
 
 Whisper (`speech.go`, `transcribe.go`, `whisper.go`, `sound.go`), the embedder and the reranker (`encoder.go`, `embed.go`,
-`rerank.go`) and the picture tower (`vision.go`, `picture.go`) are beside this path, each with its own kernels.
+`rerank.go`) and the picture tower (`vision.go`, `picture.go`, `video.go`) are beside this path, each with its own kernels.
 
 ## The model
 

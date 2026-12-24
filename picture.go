@@ -20,7 +20,8 @@ import (
 const (
 	patchSide   = 16 // pixels
 	tokenSide   = 2  // patches: a token is a square of them
-	tokenPixels = tokenSide * patchSide * tokenSide * patchSide
+	tokenLine   = tokenSide * patchSide
+	tokenPixels = tokenLine * tokenLine
 	patchValues = 3 * patchSide * patchSide
 
 	leastPixels = 1 << 16 // what a smaller picture is enlarged to
@@ -29,27 +30,36 @@ const (
 	mostSent = 100 << 20
 )
 
-// picture is an image made to fit the model. In a prompt it is rows*cols tokens.
+// picture is an image made to fit the model. In a prompt it is rows*cols tokens. Two frames of a video are one too.
 type picture struct {
 	id         int // its first token's
 	rows, cols int
 	rgb        []uint8
+	second     []uint8   // a video's later frame of the two, or nil
 	vectors    []float32 // what its tokens are to the model, once the tower has seen it
 }
 
-// Every picture has token ids of its own, made from what is in it: firstPicture, bits of a hash, and the token's place.
-// So two prompts are the same if their ids are, whatever pictures they have.
+// Every picture has token ids of its own, made from what is in it: firstPicture or firstFrames, bits of a hash, and the
+// token's place. So two prompts are the same if their ids are, whatever pictures they have.
 const (
 	firstPicture  = 1 << 62
+	firstFrames   = firstPicture + 1<<61
 	pictureTokens = mostPixels / tokenPixels
 )
 
-func newPicture(rgb []uint8, rows, cols int) *picture {
-	h := sha256.New()
+func newPicture(rgb []uint8, rows, cols int) *picture { return newFrames(rgb, nil, rows, cols) }
+
+// newFrames makes a picture of two frames of a video, or of an image if there is no second.
+func newFrames(rgb, second []uint8, rows, cols int) *picture {
+	h, first := sha256.New(), firstPicture
+	if second != nil {
+		first = firstFrames
+	}
 	fmt.Fprintln(h, rows, cols)
 	h.Write(rgb)
-	bits := int(binary.LittleEndian.Uint64(h.Sum(nil)) % firstPicture)
-	return &picture{id: firstPicture + bits/pictureTokens*pictureTokens, rows: rows, cols: cols, rgb: rgb}
+	h.Write(second)
+	bits := int(binary.LittleEndian.Uint64(h.Sum(nil)) % (1 << 61))
+	return &picture{id: first + bits/pictureTokens*pictureTokens, rows: rows, cols: cols, rgb: rgb, second: second}
 }
 
 // pictures are those of a prompt, by their first token's id.
@@ -96,48 +106,55 @@ func (m *model) vector(a pictures, id int, x []float32) {
 
 // readPicture makes a picture of a data URL, with at most so many pixels.
 func readPicture(url string, most int) (*picture, error) {
+	rgb, w, h, err := readImage(url)
+	if err != nil {
+		return nil, err
+	}
+	rows, cols := fit(h, w, most)
+	return newPicture(resize(rgb, w, h, cols*tokenLine, rows*tokenLine), rows, cols), nil
+}
+
+// readImage gives the pixels of a data URL.
+func readImage(url string) (rgb []uint8, w, h int, err error) {
 	head, body, ok := strings.Cut(url, ",")
 	if !ok || !strings.HasPrefix(head, "data:") || !strings.HasSuffix(head, ";base64") {
-		return nil, errors.New("only a data: URL in base64 is supported")
+		return nil, 0, 0, errors.New("only a data: URL in base64 is supported")
 	}
 	data, err := base64.StdEncoding.DecodeString(body)
 	if err != nil {
-		return nil, err
+		return nil, 0, 0, err
 	}
 	size, _, err := image.DecodeConfig(bytes.NewReader(data))
 	if errors.Is(err, image.ErrFormat) {
-		return nil, errors.New("it is neither a PNG, a JPEG nor a GIF")
+		return nil, 0, 0, errors.New("it is neither a PNG, a JPEG nor a GIF")
 	} else if err != nil {
-		return nil, err
+		return nil, 0, 0, err
 	}
-	w, h := size.Width, size.Height
+	w, h = size.Width, size.Height
 	if w < 1 || h < 1 || w > mostSent/h {
-		return nil, fmt.Errorf("%dx%d pixels are too many", w, h)
+		return nil, 0, 0, fmt.Errorf("%dx%d pixels are too many", w, h)
 	}
 	if max(w, h) > 200*min(w, h) {
-		return nil, fmt.Errorf("%dx%d is too narrow", w, h)
+		return nil, 0, 0, fmt.Errorf("%dx%d is too narrow", w, h)
 	}
 	from, _, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
-		return nil, err
+		return nil, 0, 0, err
 	}
 	all := image.NewRGBA(image.Rect(0, 0, w, h))
 	draw.Draw(all, all.Rect, image.NewUniform(color.White), image.Point{}, draw.Src) // for what is transparent
 	draw.Draw(all, all.Rect, from, from.Bounds().Min, draw.Over)
-	rgb := make([]uint8, 3*w*h)
+	rgb = make([]uint8, 3*w*h)
 	for i := range w * h {
 		copy(rgb[3*i:], all.Pix[4*i:][:3])
 	}
-	rows, cols := fit(h, w, most)
-	const side = tokenSide * patchSide
-	return newPicture(resize(rgb, w, h, cols*side, rows*side), rows, cols), nil
+	return rgb, w, h, nil
 }
 
 // fit gives the rows and columns of tokens for a picture, by the reference's smart_resize.
 func fit(h, w, most int) (rows, cols int) {
-	const side = tokenSide * patchSide
 	to := func(f func(float64) float64, by float64) (rows, cols int) {
-		return int(f(float64(h) * by / side)), int(f(float64(w) * by / side))
+		return int(f(float64(h) * by / tokenLine)), int(f(float64(w) * by / tokenLine))
 	}
 	area := float64(h) * float64(w)
 	rows, cols = to(math.RoundToEven, 1)
@@ -230,15 +247,15 @@ func (p *picture) patch(i int) (row, col int) {
 	return token/p.cols*tokenSide + in/tokenSide, token%p.cols*tokenSide + in%tokenSide
 }
 
-// values gives the patches' pixels, from -1 to 1: a patch's reds, then its greens and blues.
-func (p *picture) values() []float32 {
+// values gives the patches' pixels in a frame, from -1 to 1: a patch's reds, then its greens and blues.
+func (p *picture) values(rgb []uint8) []float32 {
 	x := make([]float32, p.patches()*patchValues)
 	line := p.cols * tokenSide * patchSide
 	par(p.patches(), func(i int) {
 		row, col := p.patch(i)
 		to := x[i*patchValues:][:patchValues]
 		for y := range patchSide {
-			from := p.rgb[3*((row*patchSide+y)*line+col*patchSide):][:3*patchSide]
+			from := rgb[3*((row*patchSide+y)*line+col*patchSide):][:3*patchSide]
 			for j, v := range from {
 				to[(j%3*patchSide+y)*patchSide+j/3] = (float32(v) - 127.5) / 127.5
 			}

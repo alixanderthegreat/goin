@@ -53,6 +53,7 @@ func (v *visionConfig) check(c *config) error {
 		{v.Rope.Theta > 0 && (v.Rope.Type == "" || v.Rope.Type == "axial"), "rope_parameters"},
 		{c.Rope.Interleaved && 2*(c.Rope.Section[0]+c.Rope.Section[1]+c.Rope.Section[2]) == c.rotaryDim, "mrope_section"},
 		{c.pad >= 0 && c.pad < c.Vocab, "image_token_id"},
+		{c.framePad >= 0 && c.framePad < c.Vocab, "video_token_id"},
 	} {
 		if !rule.ok {
 			return errors.New("unsupported: vision_config: " + rule.what)
@@ -108,6 +109,7 @@ type tower struct {
 
 	mu                   sync.Mutex // for one picture at a time
 	patch, first, last   towerMat
+	frames               [2]towerMat // what patch is the sum of: for a video, whose two frames differ
 	blocks               []towerBlock
 	norm                 towerNorm
 	pixels, cos, sin     cuda.Buf
@@ -149,14 +151,18 @@ func (g *gpu) newTower(v *vision, pixels int) (*tower, error) {
 	get := func(p affine) towerMat { return weights(read(&p.w), g.plain(&p.b), p.w.rows, p.w.cols) }
 	norm := func(p affine) towerNorm { return towerNorm{g.plain(&p.w), g.plain(&p.b)} }
 
-	// A picture is a film of two equal frames, so the weights for both can be added up.
-	frames, one := read(&v.patch), make([]float32, n*patchValues)
+	// An image is a film of two equal frames, so the weights for both can be added up.
+	all, sum := read(&v.patch), make([]float32, n*patchValues)
 	const plane = patchSide * patchSide
-	for i := range one {
-		channel, in := i/plane, i%plane
-		one[i] = frames[2*channel*plane+in] + frames[(2*channel+1)*plane+in]
+	for frame, bias := range [2]cuda.Buf{g.plain(&v.bias), g.floats(make([]float32, n))} {
+		one := make([]float32, len(sum))
+		for i := range one {
+			one[i] = all[(2*(i/plane)+frame)*plane+i%plane]
+			sum[i] += one[i]
+		}
+		t.frames[frame] = weights(one, bias, n, patchValues)
 	}
-	t.patch = weights(one, g.plain(&v.bias), n, patchValues)
+	t.patch = weights(sum, t.frames[0].b, n, patchValues)
 	for _, b := range v.blocks {
 		y := towerBlock{norm1: norm(b.norm1), norm2: norm(b.norm2), proj: get(b.proj), up: get(b.up), down: get(b.down)}
 		all := get(b.qkv)
@@ -234,15 +240,22 @@ func (t *tower) see(p *picture, on func(func() error) error) error {
 		return fmt.Errorf("a picture of %d patches, with room for %d", rows, t.most)
 	}
 	places, cos, sin := t.v.place(p)
-	values := p.values()
+	values := [][]float32{p.values(p.rgb)}
+	layers := []*towerMat{&t.patch}
+	if p.second != nil {
+		values = append(values, p.values(p.second))
+		layers = []*towerMat{&t.frames[0], &t.frames[1]}
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	err := on(func() error {
 		s.Upload(t.x, places)
-		s.Upload(t.pixels, values)
 		s.Upload(t.cos, cos)
 		s.Upload(t.sin, sin)
-		t.g.gemm(&t.patch, t.pixels, t.x, rows, true)
+		for i, w := range layers {
+			s.Upload(t.pixels, values[i])
+			t.g.gemm(w, t.pixels, t.x, rows, true)
+		}
 		return s.Sync()
 	})
 	for i := 0; i < len(t.blocks) && err == nil; i++ {

@@ -4,6 +4,7 @@ The model code here is a Go implementation of Qwen4 as published in Hugging Face
 v5.26.0 (src/transformers/models/qwen4_moe), Copyright 2026 The Qwen Team and The HuggingFace Inc.
 team, Apache License 2.0; see LICENSE-transformers. It is a rewrite in another language, for the
 CPU and with int4 weights. testdata/ was made with that code by tools/fixtures.py.
+video.go follows its qwen3_vl (src/transformers/models/qwen3_vl).
 
 The GPU kernels in cuda/kernels are goinfer's (github.com/townsendmerino/goinfer), Copyright (c) 2026
 Francis Townsend-Merino, MIT License; see LICENSE-goinfer. They are unchanged but for qwen4_rows.cu, where one thread
