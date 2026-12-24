@@ -152,7 +152,8 @@ func (m *model) step(id int, want bool) ([]float32, error) {
 		copy(m.x[s*c.Hidden:], m.x[:c.Hidden])
 	}
 	if m.ple != nil {
-		m.ple.lookup(c.word(id))
+		m.ple.lookup([]int{id}, m.ple.found.f)
+		m.ple.found.quantize()
 	}
 	for i := range m.layers {
 		y := &m.layers[i]
@@ -483,42 +484,85 @@ func newPLE(l *loader, at string) *ple {
 }
 
 // adviseRandom stops the kernel reading ahead: the rows wanted are nowhere near each other.
-func (s *shard) adviseRandom() {
-	b := s.bf
-	if b == nil {
-		b = unsafe.Slice((*byte)(unsafe.Pointer(&s.f[0])), 4*len(s.f))
+func (s *shard) adviseRandom() { advise(s.bytes(0, s.rows), syscall.MADV_RANDOM) }
+
+// bytes is n rows as they are in the file.
+func (s *shard) bytes(first, n int) []byte {
+	if s.bf == nil {
+		return unsafe.Slice((*byte)(unsafe.Pointer(&s.f[first*s.cols])), 4*n*s.cols)
 	}
+	return s.bf[2*first*s.cols:][:2*n*s.cols]
+}
+
+// advise tells the system about the pages that a mapped b is in. It is only a hint, so a failure costs nothing.
+func advise(b []byte, what int) {
 	page := os.Getpagesize()
-	skip := -int(uintptr(unsafe.Pointer(&b[0]))) & (page - 1)
-	if n := (len(b) - skip) &^ (page - 1); n > 0 {
-		syscall.Madvise(b[skip:skip+n], syscall.MADV_RANDOM) // only a hint, so a failure costs nothing
+	before := int(uintptr(unsafe.Pointer(&b[0]))) & (page - 1)
+	syscall.Syscall(syscall.SYS_MADVISE, uintptr(unsafe.Pointer(&b[0]))-uintptr(before), uintptr(before+len(b)), uintptr(what))
+}
+
+// place finds the row for a head of the table and the last of words, which has at least the NGram-1 before it too.
+func (p *ple) place(words []int, h int) (*shard, int) {
+	last := len(words) - 1
+	mix, ended := int64(words[last])*p.mul[0], false
+	for age := 1; age < h/p.c.NGramHeads+2; age++ {
+		t := words[last-age]
+		if ended = ended || t == p.c.eos[0]; ended { // nothing is seen across an end token
+			t = p.c.eos[0]
+		}
+		mix ^= int64(t) * p.mul[age]
+	}
+	row := int((mix%p.size[h]+p.size[h])%p.size[h] + p.off[h])
+	i := 0
+	for ; row >= p.table[i].rows; i++ {
+		row -= p.table[i].rows
+	}
+	return &p.table[i], row
+}
+
+// after gives the tokens that ids need before them, and ids.
+func (p *ple) after(recent, ids []int) []int {
+	words := make([]int, 0, len(recent)-1+len(ids))
+	for i := len(recent) - 2; i >= 0; i-- {
+		words = append(words, recent[i])
+	}
+	for _, id := range ids {
+		words = append(words, p.c.word(id))
+	}
+	return words
+}
+
+// lookup reads the n-gram features of ids, which come next, a row a token. It does so in parallel because each is likely a
+// disk read.
+func (p *ple) lookup(ids []int, found []float32) {
+	n, heads, width := p.c.NGram, len(p.size), p.c.PLEDim/len(p.size)
+	words := p.after(p.recent, ids)
+	read := func(i, h int) {
+		s, row := p.place(words[:n+i], h)
+		s.row(row, found[i*p.c.PLEDim+h*width:][:width])
+	}
+	if len(ids) < heads {
+		par(len(ids)*heads, func(k int) { read(k/heads, k%heads) })
+	} else {
+		par(len(ids), func(i int) {
+			for h := range heads {
+				read(i, h)
+			}
+		})
+	}
+	for i := range p.recent {
+		p.recent[i] = words[len(words)-1-i]
 	}
 }
 
-// lookup reads the token's n-gram features, in parallel because each is likely a disk read.
-func (p *ple) lookup(id int) {
-	copy(p.recent[1:], p.recent)
-	p.recent[0] = id
-	each, width := p.c.NGramHeads, p.c.PLEDim/len(p.size)
-	par(len(p.size), func(h int) {
-		mix, ended := int64(id)*p.mul[0], false
-		for age := 1; age < h/each+2; age++ {
-			t := p.recent[age]
-			if ended = ended || t == p.c.eos[0]; ended { // nothing is seen across an end token
-				t = p.c.eos[0]
-			}
-			mix ^= int64(t) * p.mul[age]
+// expect has the system begin to read from the disk what lookup will want for the tokens of words from the one at first on.
+func (p *ple) expect(words []int, first int, enough func() bool) {
+	for i := first; i < len(words) && !enough(); i++ {
+		for h := range p.size {
+			s, row := p.place(words[:i+1], h)
+			advise(s.bytes(row, 1), syscall.MADV_WILLNEED)
 		}
-		row := int((mix%p.size[h]+p.size[h])%p.size[h] + p.off[h])
-		for i := range p.table {
-			if row < p.table[i].rows {
-				p.table[i].row(row, p.found.f[h*width:][:width])
-				break
-			}
-			row -= p.table[i].rows
-		}
-	})
-	p.found.quantize()
+	}
 }
 
 func (p *ple) add(m *model) {
