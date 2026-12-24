@@ -42,6 +42,7 @@ type message struct {
 	Reasoning2 json.RawMessage `json:"reasoning"` // another name for it
 	Calls      []toolCall      `json:"tool_calls"`
 	CallID     string          `json:"tool_call_id"`
+	Name       string          `json:"name"` // a tool's, in what it answered
 }
 
 type toolCall struct {
@@ -354,39 +355,15 @@ func reasoningText(raw json.RawMessage) (string, error) {
 	return v.String(), nil
 }
 
-// callText writes a call as the model does. The arguments are a JSON object, or a list of them, and as OpenAI's
-// API has it, in a string.
+// callText writes a call as the model does.
 func callText(call *toolCall) (string, error) {
 	var b strings.Builder
 	b.WriteString("<function=" + call.Function.Name + ">\n")
-	args := value{kind: 'n'}
-	var err error
-	if raw := call.Function.Arguments; raw != nil {
-		if args, err = parseValue(raw); err != nil {
-			return "", err
-		}
-	}
-	if args.kind == '"' {
-		s := strings.TrimFunc(args.text, pySpace)
-		if args = (value{kind: 'n'}); s != "" {
-			if args, err = parseValue([]byte(s)); err != nil {
-				return "", fmt.Errorf("the arguments aren't JSON: %w", err)
-			}
-			if args.kind == 'n' {
-				return "", errors.New("the arguments aren't an object")
-			}
-		}
-	}
-	all := []value{args}
-	if args.kind == '[' {
-		all = args.items
-	} else if args.kind == 'n' {
-		all = nil
+	all, err := callArguments(call)
+	if err != nil {
+		return "", err
 	}
 	for _, x := range all {
-		if x.kind != '{' {
-			return "", errors.New("the arguments aren't an object")
-		}
 		for _, k := range x.keys {
 			s := x.fields[k].text
 			if x.fields[k].kind != '"' {
@@ -397,6 +374,39 @@ func callText(call *toolCall) (string, error) {
 	}
 	b.WriteString("</function>\n")
 	return b.String(), nil
+}
+
+// callArguments reads a call's arguments: a JSON object, or a list of them, and as OpenAI's API has it, in a string.
+func callArguments(call *toolCall) (all []value, err error) {
+	args := value{kind: 'n'}
+	if raw := call.Function.Arguments; raw != nil {
+		if args, err = parseValue(raw); err != nil {
+			return nil, err
+		}
+	}
+	if args.kind == '"' {
+		s := strings.TrimFunc(args.text, pySpace)
+		if args = (value{kind: 'n'}); s != "" {
+			if args, err = parseValue([]byte(s)); err != nil {
+				return nil, fmt.Errorf("the arguments aren't JSON: %w", err)
+			}
+			if args.kind == 'n' {
+				return nil, errors.New("the arguments aren't an object")
+			}
+		}
+	}
+	all = []value{args}
+	if args.kind == '[' {
+		all = args.items
+	} else if args.kind == 'n' {
+		all = nil
+	}
+	for _, x := range all {
+		if x.kind != '{' {
+			return nil, errors.New("the arguments aren't an object")
+		}
+	}
+	return all, nil
 }
 
 // orderResults puts every run of tool results in the order of the calls they answer, if it is known for all.
@@ -459,18 +469,9 @@ func (r *reply) add(id int) (d delta) {
 			r.body.WriteString(r.t.piece(id))
 			return d
 		}
-		s := r.held + r.t.piece(id)
-		n := len(s)
-		for i := 1; i <= min(utf8.UTFMax-1, len(s)); i++ {
-			if c := s[len(s)-i]; utf8.RuneStart(c) {
-				if !utf8.FullRuneInString(s[len(s)-i:]) {
-					n = len(s) - i
-				}
-				break
-			}
-		}
-		r.held = s[n:]
-		return r.say(s[:n])
+		var s string
+		s, r.held = wholeRunes(r.held + r.t.piece(id))
+		return r.say(s)
 	}
 	switch {
 	case name == imEnd || name == endOfText:
@@ -498,6 +499,19 @@ func (r *reply) add(id int) (d delta) {
 		r.held = ""
 	}
 	return d
+}
+
+// wholeRunes cuts off the first bytes of a character that s ends in.
+func wholeRunes(s string) (whole, held string) {
+	for i := 1; i <= min(utf8.UTFMax-1, len(s)); i++ {
+		if utf8.RuneStart(s[len(s)-i]) {
+			if !utf8.FullRuneInString(s[len(s)-i:]) {
+				return s[:len(s)-i], s[len(s)-i:]
+			}
+			break
+		}
+	}
+	return s, ""
 }
 
 // end gives what is left when the reply stops, whether the model ended it or not.
@@ -534,24 +548,36 @@ func parseCall(body string, tools []json.RawMessage) *toolCall {
 	if m == nil || strings.TrimSpace(m[1]) == "" {
 		return nil
 	}
+	var names, texts []string
+	for _, p := range paramPattern.FindAllStringSubmatch(m[2], -1) {
+		names, texts = append(names, p[1]), append(texts, p[2])
+	}
+	return newCall(m[1], names, texts, tools)
+}
+
+// newCall makes a call of a function with parameters as the model wrote them, read as the tools' schemas have them.
+func newCall(function string, names, texts []string, tools []json.RawMessage) *toolCall {
 	call := &toolCall{Type: "function"}
-	call.Function.Name = strings.TrimSpace(m[1])
+	call.Function.Name = strings.TrimSpace(function)
 	var schemas value
 	for _, raw := range tools {
 		tool, _ := parseValue(raw)
-		if f, ok := tool.fields["function"]; ok {
-			tool = f
+		all, prefix := []value{tool}, ""
+		if tool.fields["type"].text == "namespace" {
+			all, prefix = tool.fields["tools"].items, tool.fields["name"].text+"."
 		}
-		if tool.fields["name"].text == call.Function.Name {
-			schemas = tool.fields["parameters"].fields["properties"]
+		for _, x := range all {
+			if f := x.function(); prefix+f.fields["name"].text == call.Function.Name {
+				schemas = f.fields["parameters"].fields["properties"]
+			}
 		}
 	}
 	args := value{kind: '{', fields: map[string]value{}}
-	for _, p := range paramPattern.FindAllStringSubmatch(m[2], -1) {
-		if _, ok := args.fields[p[1]]; !ok {
-			args.keys = append(args.keys, p[1])
+	for i, name := range names {
+		if _, ok := args.fields[name]; !ok {
+			args.keys = append(args.keys, name)
 		}
-		args.fields[p[1]] = argument(p[2], schemaType(schemas.fields[p[1]]))
+		args.fields[name] = argument(texts[i], schemaType(schemas.fields[name]))
 	}
 	text, _ := json.Marshal(args.String()) // a string, as OpenAI's API has it
 	call.Function.Arguments = text

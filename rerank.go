@@ -2,13 +2,11 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -57,29 +55,7 @@ func loadQwen3Tokenizer(path string) (*tokenizer, error) {
 	if err != nil {
 		return nil, err
 	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	var file struct {
-		Added []struct {
-			ID      int
-			Content string
-		} `json:"added_tokens"`
-	}
-	if err := json.Unmarshal(data, &file); err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
-	}
-	t.special, t.names = map[string]int{}, map[int]string{}
-	for _, x := range file.Added {
-		t.special[x.Content], t.names[x.ID] = x.ID, x.Content
-	}
-	for _, name := range []string{imStart, imEnd, thinkOpen, thinkClose} {
-		if _, ok := t.special[name]; !ok {
-			return nil, fmt.Errorf("%s: no control token %s", path, name)
-		}
-	}
-	return t, nil
+	return t, t.controls(path, imStart, imEnd, thinkOpen, thinkClose)
 }
 
 const (
