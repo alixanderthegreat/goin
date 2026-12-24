@@ -1,0 +1,137 @@
+# How goin works
+
+For whoever changes goin next: what the parts are, why they are as they are, and how to tell that a change is right. How to run
+it is in the [README](../README.md). The speeds here were measured on 2026-12-23 with Qwen4-35B-A3B on two RTX 5060 Ti (16 GB,
+PCIe 3.0 x8), 20 layers on each.
+
+## The life of a request
+
+1. **`serve.go`** checks the request, and **`chat.go`** and **`token.go`** turn the conversation into tokens, as Qwen's own chat
+   template would. Every request brings its whole conversation.
+2. **`talks.go`** picks one of the conversations it holds (two by default): the one that leaves least to read and loses least.
+   When all are in use, the request waits.
+3. **`reuse.go`** compares the tokens with those already on the cards, goes back to where they part, and reads only the rest.
+4. **`gpu.go`** and **`batch.go`** read those in batches of up to 1,024 tokens, through all layers, one card after the other.
+5. **`sample.go`** picks a token from the logits, among those that **`grammar.go`** allows if the request has a grammar.
+   **`draft.go`** and **`mtp.go`** guess what follows, and one pass checks all the guesses.
+6. `serve.go` streams the text, and writes one line to the log: counts and times, never what was said.
+
+Whisper (`speech.go`, `transcribe.go`, `whisper.go`, `sound.go`), the embedder and the reranker (`encoder.go`, `embed.go`,
+`rerank.go`) and the picture tower (`vision.go`, `picture.go`) are beside this path, each with its own kernels.
+
+## The model
+
+Qwen4-35B-A3B has 40 layers. Each has a mixer of tokens and then a mixture of experts:
+
+- **30 linear layers** keep a state of fixed size. It can't be cut short: to go back, you need a copy from before.
+- **10 sparse attention layers** keep keys and values for every token. An index scores blocks of tokens, and only the best blocks
+  are looked at, so a long conversation costs little more than a short one. These can be cut anywhere, since they are by position.
+- **An n-gram table** of 41 GB is looked up once a token, by the last few tokens: 16 rows of 256 bytes. It stays on the disk.
+- **One more layer** (`mtp`) was trained to guess the tokens after the next.
+
+## Two engines
+
+**The CPU engine** (`model.go`, `attention.go`, `kernels.go`) is there to be right. `testdata/` has small random models with the
+logits that Hugging Face's own code gives for them, and this engine is held to those.
+
+**The GPU engine** (`gpu.go`, `batch.go`) is there to be fast. Its tests make random models and compare with the CPU engine. So a
+wrong kernel is caught without the 35B, on any card.
+
+`cuda/` calls the driver without cgo and loads kernels that were compiled beforehand (`.ptx`, with the source beside each as `.cu`).
+Most are goinfer's, unchanged. After a change to a `.cu`, its `.ptx` has to be compiled again: nothing does that for you.
+
+**What is in which precision:** weights int4, with a 16-bit scale for every 32; inputs of a product int8; keys and values 16-bit
+floats. `exact` in the code means unquantized inputs and a 32-bit cache. Only tests use it.
+
+## Same bits, or as good
+
+This decides how a change is tested:
+
+- **One token at a time, checks of guesses, and batches with `fast` unset** give the same bits. That is why guessing can't change
+  a reply, and tests compare bit for bit.
+- **Batches with `fast` set**, which is how the server reads prompts, use the tensor cores and add in another order. The result is
+  as good, not the same. Where the batches begin and end changes the last bits too, so at temperature 0 the same prompt can get
+  another reply when it is read in other pieces.
+
+A change to the fast path is therefore measured by quality: the logits at many places in a long text, against those of the exact
+path. The last such change had the same first choice at 39 of 40 places, as before it, and a mean divergence of 0.013 (0.022 before).
+
+## Why it is fast
+
+### Reading only what is new
+
+At the end of the system prompt, and at the end of each request, goin saves a **mark**: a copy of all that can't be cut, 66 MB in
+the host's memory. A conversation keeps up to 16. The next turn goes on from where the last ended; a changed one goes back to
+the last mark before the change. Asking exactly the same again reads nothing.
+
+### Reading new text
+
+- **Both cards work at once.** While the second is at one batch, the first is at the next.
+- **The table is read ahead.** 16 scattered reads a token, one after the other, kept the first card waiting 85 to 150 ms a batch. Now
+  the system is told four batches early which pages will be wanted, and a batch is looked up together: 1.4 ms.
+- **Attention runs on the tensor cores**: 12 ms a batch, where it was 111.
+
+Together these took fresh text from about 2,300 to 4,200 tokens a second. What is left is spread thin: no kernel takes more than
+26 of some 195 ms a batch.
+
+### Guessing
+
+A pass over several tokens costs little more than one over a single token: 18 ms for 4, where one takes 10. So goin guesses what
+comes next and checks it in one pass:
+
+1. If the last tokens occurred before and at least five can be copied from there, it copies, up to nine.
+2. Otherwise the model's own guesser gives up to five.
+3. If that has none, a shorter copy will do.
+
+Wrong guesses are taken back, state and all. Over four kinds of request the time a token went from 10.85 to 7.30 ms; code and
+edits gain most, stories least.
+
+### Sharing the cards
+
+A reply needs a card for a moment, many times a second. A prompt wants it for long stretches. `line.go` is the lock between them:
+first come, first served, but each says how much it has left to do. **Between two layers, a batch gives way to whoever has less.** A
+reply counts as nothing, a short prompt as less than a long one, and a long one never makes a shorter one wait.
+
+For that, each conversation has its own copy of what a batch carries from layer to layer. The rest of the work space is shared:
+anything that has to outlive a layer must go in the conversation's own part (`batch.own`), or two conversations will spoil each
+other. While someone else is replying or reading less, batches are of 256 tokens, not 1,024: with more, the reply lost more than
+the prompt gained.
+
+| Beside a long prompt | Before | Now |
+|---|---|---|
+| A reply | 17 tokens a second | 58 to 60 |
+| Longest wait for a token | 637 ms | 56 ms |
+| First token of an 824-token request | about 2 s | 0.6 s |
+
+Alone, that reply runs at 106 and that first token takes 0.5 s. The prompt reads about a sixth slower while it shares. The table is
+from before reading got faster.
+
+## Room
+
+All conversations take pages of 64 tokens from one pool (`-pool`), so one can be long while another is short. A conversation that no
+request is using gives up its end when another needs the pages. If all wait for pages, one that has more than its share gives way,
+and its reply ends with `length`.
+
+## The packed model
+
+`goin pack` writes the weights as the cards want them, so a start takes half a minute. It doesn't copy the n-gram table:
+`ngram.txt` has the way to it in the original checkpoint, relative to the packed folder. **Move both together.**
+
+## When you change something
+
+```sh
+go vet ./... && go test ./...
+GOIN_TEST_GPU=0 go test ./...   # with a card; it is GOIN_TEST_GPU, and without it the card's tests are skipped
+```
+
+- **Something shared between conversations:** `TestBeside` puts part of a reply between every two layers of a prompt and compares
+  both bit for bit. Make it fail once, by sharing a buffer that must not be, to see that it looks where you changed.
+- **Something about speed:** measure on text the server hasn't seen, and that isn't one file repeated. Repetition kept the table's
+  pages in memory, and hid the largest cost of reading for a day.
+- **A kernel for the fast path:** measure quality, as above.
+
+## Where the limits are
+
+- A third request waits until one of two conversations is free. `-talks` holds more, if the cards have room.
+- Between the cards everything goes through the host, about 5 ms each way for a full batch.
+- It runs the models in the README and no others. Sizes that the kernels can't take are refused at the start (`fits` in `gpu.go`).
