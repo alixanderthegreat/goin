@@ -7,7 +7,7 @@ import "runtime/debug"
 var commit string
 
 // build names the commit of this program: the one it was given, else what Go noted from the checkout, with "+changes" if that had
-// any, else "unknown".
+// any, else the version that go install fetched, which ends with the commit, else "unknown".
 func build() string {
 	if commit != "" {
 		return commit
@@ -16,12 +16,15 @@ func build() string {
 	if !ok {
 		return "unknown"
 	}
-	return noted(info.Settings)
+	return noted(info)
 }
 
-func noted(settings []debug.BuildSetting) string {
+func noted(info *debug.BuildInfo) string {
 	at, changed := "unknown", ""
-	for _, s := range settings {
+	if v := info.Main.Version; v != "" && v != "(devel)" {
+		at = v
+	}
+	for _, s := range info.Settings {
 		switch {
 		case s.Key == "vcs.revision":
 			at = s.Value

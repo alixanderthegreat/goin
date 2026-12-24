@@ -14,13 +14,23 @@ func TestBuild(t *testing.T) {
 	if got := build(); got != "abc" {
 		t.Errorf("given a commit: %q", got)
 	}
-	for want, settings := range map[string][]debug.BuildSetting{
-		"unknown":     nil,
-		"def":         {{Key: "vcs.revision", Value: "def"}, {Key: "vcs.modified", Value: "false"}},
-		"def+changes": {{Key: "vcs.revision", Value: "def"}, {Key: "vcs.modified", Value: "true"}},
+	const version = "v0.0.0-20261224010511-eaee79ad4b7f"
+	checkout := func(changed string) []debug.BuildSetting {
+		return []debug.BuildSetting{{Key: "vcs.revision", Value: "def"}, {Key: "vcs.modified", Value: changed}}
+	}
+	for _, c := range []struct {
+		want, version string
+		settings      []debug.BuildSetting
+	}{
+		{"unknown", "", nil},
+		{"unknown", "(devel)", nil},
+		{version, version, nil}, // go install ...@latest
+		{"def", version, checkout("false")},
+		{"def+changes", version + "+dirty", checkout("true")},
 	} {
-		if got := noted(settings); got != want {
-			t.Errorf("noted %v: %q", settings, got)
+		info := &debug.BuildInfo{Main: debug.Module{Version: c.version}, Settings: c.settings}
+		if got := noted(info); got != c.want {
+			t.Errorf("version %q, noted %v: %q, not %q", c.version, c.settings, got, c.want)
 		}
 	}
 }
