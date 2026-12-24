@@ -131,9 +131,9 @@ Qwen4-35B-A3B on two RTX 5060 Ti with 16 GB each, 20 layers on each:
 
 | | |
 |---|---|
-| A reply | about 94 tokens a second |
+| A reply | typically 100 to 170 tokens a second, by how much of it can be guessed |
 | Two replies at once | about 94 each |
-| Reading a prompt | about 2,600 tokens a second |
+| Reading a prompt | about 4,200 tokens a second |
 | The next turn of a conversation | reads only what is new |
 
 ## What it doesn't do
