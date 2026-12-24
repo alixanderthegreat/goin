@@ -19,8 +19,8 @@ It reads the original checkpoints from Hugging Face, not GGUF files. If you want
 
 - **Linux on x86-64**, with NVIDIA's driver. That is all goin has been run on. It was made with driver 620.
 - **An RTX 30 series card or newer** (Ampere). Pictures and Whisper need its tensor cores.
-- **For chat, about 21 GB on the cards.** It has been run on two 16 GB cards. One 24 GB card may do with a small `-size` and
-  `-pixels 0`, but nobody has tried.
+- **For chat, about 27 GB on the cards**, or 22 GB with `-pixels 0 -talks 1 -size 32768`. It has been run on two 16 GB cards.
+  One 24 GB card may do with those smaller settings, but nobody has tried.
 - **For chat, 140 GB of disk**: 114 GB for the checkpoint and 24 GB for the packed copy.
 - **Go 1.27**, to build it. An older Go, from 1.21 on, fetches that by itself.
 
@@ -112,7 +112,8 @@ If the cards run out of memory, give it less to hold: `-pixels 0` does without p
 }
 ```
 
-`context_window` is goin's `-size`: change them together. `gordi doctor` tells you whether it can reach the model.
+Then `chmod 600 ~/.config/gordi/config.json`, or Gordi warns that others can read the key in it. `context_window` is goin's
+`-size`: change them together. `gordi doctor` tells you whether it can reach the model.
 
 ## Serve other machines
 
@@ -133,7 +134,7 @@ Qwen4-35B-A3B on two RTX 5060 Ti with 16 GB each, 20 layers on each:
 | | |
 |---|---|
 | A reply | typically 100 to 170 tokens a second, by how much of it can be guessed |
-| Two replies at once | about 94 each |
+| Two replies at once | about 85 to 95 each |
 | Reading a prompt | about 4,200 tokens a second |
 | The next turn of a conversation | reads only what is new |
 
