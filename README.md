@@ -161,6 +161,10 @@ GOIN_TEST_GPU=0 go test ./...   # on card 0 too
 
 [How goin works](docs/how-it-works.md) is for whoever changes it: the parts, why they are as they are, and how to test a change.
 
+## Contributing
+
+[CONTRIBUTING.md](CONTRIBUTING.md) says how to send a change.
+
 ## License
 
 Apache-2.0. The kernels are mostly [goinfer](https://github.com/townsendmerino/goinfer)'s, by Francis Townsend-Merino, under the MIT
