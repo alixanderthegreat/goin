@@ -37,6 +37,8 @@ logits that Hugging Face's own code gives for them, and this engine is held to t
 
 Muse Glimmer has an engine of its own, `muse.go`, so far only for the CPU and `goin run`. It reads Meta's int4 weights as they are:
 a code of 4 bits each, and a scale and an offset for every 256. `tools/muse_fixtures.py` made its test models.
+`muse_text.go` is its tokenizer and chat format, both ways, compared with what the tokenizer.json and chat_template.jinja that Meta
+ships give for the same texts and chats (`tools/muse_text_fixtures.py`). The server does not use it yet.
 
 **The GPU engine** (`gpus.go`, `gpu.go`, `batch.go`, `upload.go`) is there to be fast. Its tests make random models and compare with the CPU
 engine. So a wrong kernel is caught without the 35B, on any card.

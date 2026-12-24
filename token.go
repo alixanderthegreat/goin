@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -22,6 +23,7 @@ type tokenizer struct {
 	ranks   map[string]int
 	special map[string]int // the control tokens
 	names   map[int]string
+	ends    []int            // those that end a reply
 	cut     func(string) int // gives the length of a text's first piece
 }
 
@@ -77,7 +79,35 @@ func loadTokenizer(dir string) (*tokenizer, error) {
 			return nil, fmt.Errorf("%s: no control token %s", path, name)
 		}
 	}
+	t.ends = []int{t.special[imEnd], t.special[endOfText]}
 	return t, nil
+}
+
+// controls reads the control tokens of a tokenizer.json, which must have those that are wanted.
+func (t *tokenizer) controls(path string, wanted ...string) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	var file struct {
+		Added []struct {
+			ID      int
+			Content string
+		} `json:"added_tokens"`
+	}
+	if err := json.Unmarshal(data, &file); err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	t.special, t.names = map[string]int{}, map[int]string{}
+	for _, x := range file.Added {
+		t.special[x.Content], t.names[x.ID] = x.ID, x.Content
+	}
+	for _, name := range wanted {
+		if _, ok := t.special[name]; !ok {
+			return fmt.Errorf("%s: no control token %s", path, name)
+		}
+	}
+	return nil
 }
 
 // whole tells whether any text can be made of the pieces.
@@ -126,7 +156,7 @@ func (t *tokenizer) piece(id int) string {
 }
 
 // ending tells whether a token is one that ends a reply.
-func (t *tokenizer) ending(id int) bool { return id == t.special[imEnd] || id == t.special[endOfText] }
+func (t *tokenizer) ending(id int) bool { return slices.Contains(t.ends, id) }
 
 func inWord(r rune) bool { return unicode.IsLetter(r) || unicode.IsMark(r) }
 
@@ -151,12 +181,8 @@ func nextBy(s string, inWord func(rune) bool) int {
 		}
 		return from
 	}
-	if s[0] == '\'' {
-		for _, end := range []string{"s", "t", "re", "ve", "m", "ll", "d", "ſ"} { // the last is an s to a pattern that ignores case
-			if len(s) > len(end) && strings.EqualFold(s[1:1+len(end)], end) {
-				return 1 + len(end)
-			}
-		}
+	if n := shortened(s); n > 0 {
+		return n
 	}
 	first, size := utf8.DecodeRuneInString(s)
 	if inWord(first) {
@@ -178,7 +204,31 @@ func nextBy(s string, inWord func(rune) bool) int {
 	if end := while(from, mark); end > from {
 		return while(end, func(r rune) bool { return r == '\r' || r == '\n' })
 	}
-	end := while(0, unicode.IsSpace)
+	return spaces(s)
+}
+
+// shortened gives the length of the end of a shortened word that s starts with, such as 'll.
+func shortened(s string) int {
+	if s != "" && s[0] == '\'' {
+		for _, end := range []string{"s", "t", "re", "ve", "m", "ll", "d", "ſ"} { // the last is an s to a pattern that ignores case
+			if len(s) > len(end) && strings.EqualFold(s[1:1+len(end)], end) {
+				return 1 + len(end)
+			}
+		}
+	}
+	return 0
+}
+
+// spaces gives the length of the first piece of s if it starts with white space: \s*[\r\n]+ | \s+(?!\S) | \s+
+func spaces(s string) int {
+	end := 0
+	for end < len(s) {
+		r, n := utf8.DecodeRuneInString(s[end:])
+		if !unicode.IsSpace(r) {
+			break
+		}
+		end += n
+	}
 	if i := strings.LastIndexAny(s[:end], "\r\n"); i >= 0 {
 		return i + 1
 	}
