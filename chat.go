@@ -73,8 +73,7 @@ func (c *chat) effort() (string, error) {
 }
 
 // prompt gives the tokens of a chat up to where the model's reply starts, by the rules of the checkpoint's
-// encoding_qwen4.py. Every part of a message is tokenized on its own and as text, so what a message says can't
-// become a control token. system is the length of the part before the first message that isn't the system's.
+// encoding_qwen4.py. system is the length of the part before the first message that isn't the system's.
 func (t *tokenizer) prompt(c *chat) (ids []int, system int, err error) {
 	effort, err := c.effort()
 	if err != nil {
@@ -83,119 +82,153 @@ func (t *tokenizer) prompt(c *chat) (ids []int, system int, err error) {
 	if len(c.Messages) == 0 {
 		return nil, 0, errors.New("no messages")
 	}
-	markup := func(s string) { ids = t.markup(ids, s) }
-	text := func(s string) { ids = t.text(ids, s) }
 	c.pictures = pictures{}
-	see := func(p *picture) {
-		c.pictures[p.id] = p
-		markup(seeOpen)
-		for i := range p.rows * p.cols {
-			ids = append(ids, p.id+i)
-		}
-		markup(seeClose)
-	}
-	say := func(parts []part) {
-		for _, x := range parts {
-			switch {
-			case x.picture != nil:
-				see(x.picture)
-			case x.video != nil:
-				// The checkpoint's processing_qwen4.py leaves marks around it all too. transformers 5.26 and vLLM take them off, and
-				// the model tells better without them what happens when.
-				for i, p := range x.video.pairs {
-					markup(fmt.Sprintf("<%.1f seconds>", x.video.times[i]))
-					see(p)
-				}
-			default:
-				text(x.text)
-			}
-		}
-	}
-	markup(imStart + "system\n")
-	text("Reasoning effort is set to " + effort + ".")
+	p := &prompter{t: t, pictures: c.pictures}
+	p.markup(imStart + "system\n")
+	p.text("Reasoning effort is set to " + effort + ".")
 	if len(c.Tools) > 0 {
-		markup("\n\n")
-		markup("# Tools\n\nYou may call one or more functions to assist with the user query.\n\n" +
-			"You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n")
-		for i, raw := range c.Tools {
-			v, err := parseValue(raw)
-			if err != nil || v.kind != '{' {
-				return nil, 0, fmt.Errorf("tool %d isn't a JSON object", i)
-			}
-			if f, ok := v.fields["function"]; !ok || v.fields["type"].text != "function" {
-				if !ok {
-					f = v
-				}
-				v = value{kind: '{', keys: []string{"type", "function"}, fields: map[string]value{"type": {kind: '"', text: "function"}, "function": f}}
-			}
-			text(v.String())
-			markup("\n")
+		if err := p.tools(c.Tools); err != nil {
+			return nil, 0, err
 		}
-		markup("</tools>\n\nIf you choose to call a function, use exactly this format:\n")
-		markup(callOpen + "\n")
-		text("<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n")
-		markup(callClose)
 	}
-	markup(imEnd + "\n")
+	p.markup(imEnd + "\n")
 	leading := true
 	for i, m := range orderResults(c.Messages) {
 		if m.Role == "developer" {
 			m.Role = "system"
 		}
 		if leading = leading && m.Role == "system"; !leading && system == 0 {
-			system = len(ids)
+			system = len(p.ids)
 		}
-		content, err := parts(m.Content, c.pixels)
-		if err != nil {
-			return nil, 0, fmt.Errorf("message %d: %w", i, err)
-		}
-		switch m.Role {
-		case "system", "user":
-			markup(imStart + m.Role + "\n")
-			say(content)
-			markup(imEnd + "\n")
-		case "tool":
-			markup(imStart + "tool\n")
-			say(content)
-			markup("\n" + imEnd + "\n")
-		case "assistant":
-			raw := m.Reasoning
-			if raw == nil {
-				raw = m.Reasoning2
-			}
-			reasoning, err := reasoningText(raw)
-			if err != nil {
-				return nil, 0, fmt.Errorf("message %d's reasoning: %w", i, err)
-			}
-			markup(imStart + "assistant\n")
-			markup(thinkOpen)
-			text(strings.TrimFunc(reasoning, pySpace))
-			markup(thinkClose)
-			say(trimParts(content))
-			for _, call := range m.Calls {
-				body, err := callText(&call)
-				if err != nil {
-					return nil, 0, fmt.Errorf("message %d's call of %s: %w", i, call.Function.Name, err)
-				}
-				markup(callOpen + "\n")
-				text(body)
-				markup(callClose)
-			}
-			markup(imEnd)
-			markup("\n")
-		default:
-			return nil, 0, fmt.Errorf("message %d has the role %q", i, m.Role)
+		if err := p.message(i, &m, c.pixels); err != nil {
+			return nil, 0, err
 		}
 	}
 	if leading {
-		system = len(ids)
+		system = len(p.ids)
 	}
-	markup(imStart + "assistant\n")
-	markup(thinkOpen)
+	p.markup(imStart + "assistant\n")
+	p.markup(thinkOpen)
 	if effort == "off" {
-		markup(thinkClose)
+		p.markup(thinkClose)
 	}
-	return ids, system, nil
+	return p.ids, system, nil
+}
+
+// prompter writes a chat as tokens. Every part of a message is tokenized on its own and as text, so what a message
+// says can't become a control token.
+type prompter struct {
+	t        *tokenizer
+	ids      []int
+	pictures pictures
+}
+
+func (p *prompter) markup(s string) { p.ids = p.t.markup(p.ids, s) }
+func (p *prompter) text(s string)   { p.ids = p.t.text(p.ids, s) }
+
+func (p *prompter) see(x *picture) {
+	p.pictures[x.id] = x
+	p.markup(seeOpen)
+	for i := range x.rows * x.cols {
+		p.ids = append(p.ids, x.id+i)
+	}
+	p.markup(seeClose)
+}
+
+func (p *prompter) say(parts []part) {
+	for _, x := range parts {
+		switch {
+		case x.picture != nil:
+			p.see(x.picture)
+		case x.video != nil:
+			// The checkpoint's processing_qwen4.py leaves marks around it all too. transformers 5.26 and vLLM take them off, and
+			// the model tells better without them what happens when.
+			for i, pair := range x.video.pairs {
+				p.markup(fmt.Sprintf("<%.1f seconds>", x.video.times[i]))
+				p.see(pair)
+			}
+		default:
+			p.text(x.text)
+		}
+	}
+}
+
+// tools tells the model what it may call, and how.
+func (p *prompter) tools(all []json.RawMessage) error {
+	p.markup("\n\n")
+	p.markup("# Tools\n\nYou may call one or more functions to assist with the user query.\n\n" +
+		"You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n")
+	for i, raw := range all {
+		v, err := parseValue(raw)
+		if err != nil || v.kind != '{' {
+			return fmt.Errorf("tool %d isn't a JSON object", i)
+		}
+		if f, ok := v.fields["function"]; !ok || v.fields["type"].text != "function" {
+			if !ok {
+				f = v
+			}
+			v = value{kind: '{', keys: []string{"type", "function"}, fields: map[string]value{"type": {kind: '"', text: "function"}, "function": f}}
+		}
+		p.text(v.String())
+		p.markup("\n")
+	}
+	p.markup("</tools>\n\nIf you choose to call a function, use exactly this format:\n")
+	p.markup(callOpen + "\n")
+	p.text("<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n")
+	p.markup(callClose)
+	return nil
+}
+
+// message writes the chat's message i. Its pictures may have up to so many pixels.
+func (p *prompter) message(i int, m *message, pixels int) error {
+	content, err := parts(m.Content, pixels)
+	if err != nil {
+		return fmt.Errorf("message %d: %w", i, err)
+	}
+	switch m.Role {
+	case "system", "user":
+		p.markup(imStart + m.Role + "\n")
+		p.say(content)
+		p.markup(imEnd + "\n")
+	case "tool":
+		p.markup(imStart + "tool\n")
+		p.say(content)
+		p.markup("\n" + imEnd + "\n")
+	case "assistant":
+		return p.reply(i, m, content)
+	default:
+		return fmt.Errorf("message %d has the role %q", i, m.Role)
+	}
+	return nil
+}
+
+// reply writes an earlier reply of the model's: its reasoning, what it said and its calls.
+func (p *prompter) reply(i int, m *message, content []part) error {
+	raw := m.Reasoning
+	if raw == nil {
+		raw = m.Reasoning2
+	}
+	reasoning, err := reasoningText(raw)
+	if err != nil {
+		return fmt.Errorf("message %d's reasoning: %w", i, err)
+	}
+	p.markup(imStart + "assistant\n")
+	p.markup(thinkOpen)
+	p.text(strings.TrimFunc(reasoning, pySpace))
+	p.markup(thinkClose)
+	p.say(trimParts(content))
+	for _, call := range m.Calls {
+		body, err := callText(&call)
+		if err != nil {
+			return fmt.Errorf("message %d's call of %s: %w", i, call.Function.Name, err)
+		}
+		p.markup(callOpen + "\n")
+		p.text(body)
+		p.markup(callClose)
+	}
+	p.markup(imEnd)
+	p.markup("\n")
+	return nil
 }
 
 // pySpace is what Python's strip takes off.
