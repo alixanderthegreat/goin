@@ -12,7 +12,7 @@ import (
 )
 
 // TestMuseReal has the real model answer the chats of GOIN_TEST_MUSE_CHATS, a JSON list, each with a "max" of tokens to make.
-// GOIN_TEST_MUSE names the checkpoint. What went in and came out, and all logits, go to GOIN_TEST_MUSE_OUT, for
+// GOIN_TEST_MUSE names the checkpoint, and GOIN_TEST_MUSE_SPLIT the layers for each card, as in 26,26, if not for the CPU. What went in and came out, and all logits, go to GOIN_TEST_MUSE_OUT, for
 // tools/muse_check.py to compare with the reference.
 func TestMuseReal(t *testing.T) {
 	dir, out := os.Getenv("GOIN_TEST_MUSE"), os.Getenv("GOIN_TEST_MUSE_OUT")
@@ -27,12 +27,25 @@ func TestMuseReal(t *testing.T) {
 		t.Fatal(err)
 	}
 	k := mustMuseTokenizer(t, dir)
+	var cards *museCards
+	if split := os.Getenv("GOIN_TEST_MUSE_SPLIT"); split != "" {
+		on, layers, err := parseSplit(split)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cards = mustMuseCards(t, mustLoadMuse(t, dir), on, layers, 4096, false)
+	}
 	for i := range chats {
 		c := &chats[i]
 		at := time.Now()
 		m, err := loadMuse(dir)
 		if err != nil {
 			t.Fatal(err)
+		}
+		next := m.step
+		if cards != nil {
+			cards.pos = 0
+			next = cards.step
 		}
 		ids, _, err := k.musePrompt(&c.chat, "2026-12-24")
 		if err != nil {
@@ -45,7 +58,7 @@ func TestMuseReal(t *testing.T) {
 		w := bufio.NewWriter(f)
 		var logits []float32
 		step := func(id int) {
-			if logits, err = m.step(id, true); err == nil {
+			if logits, err = next(id, true); err == nil {
 				err = binary.Write(w, binary.LittleEndian, logits)
 			}
 			if err != nil {

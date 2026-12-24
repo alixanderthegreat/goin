@@ -2,7 +2,6 @@
 package main
 
 import (
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -59,14 +58,11 @@ func run(dir, count string, words []string, split string) error {
 		return err
 	}
 	var m *model
+	var u *muse
 	var step func(int, bool) ([]float32, error)
 	var eos []int
 	if kind == museType {
-		if split != "" {
-			return errors.New("Muse Glimmer only runs on the CPU so far")
-		}
-		u, err := loadMuse(dir)
-		if err != nil {
+		if u, err = loadMuse(dir); err != nil {
 			return err
 		}
 		step, eos = u.step, u.c.eos
@@ -82,17 +78,26 @@ func run(dir, count string, words []string, split string) error {
 			return err
 		}
 		size := max(1, len(ids)+n)
-		g, err := newGPUs(m, cards, layers, size, size, false)
-		if err != nil {
-			return err
+		if u != nil {
+			a, err := newMuseCards(u, cards, layers, size, false)
+			if err != nil {
+				return err
+			}
+			defer a.close()
+			step = a.step
+		} else {
+			g, err := newGPUs(m, cards, layers, size, size, false)
+			if err != nil {
+				return err
+			}
+			defer g.close()
+			q, err := g.open()
+			if err != nil {
+				return err
+			}
+			q.placeAll()
+			step = q.step
 		}
-		defer g.close()
-		q, err := g.open()
-		if err != nil {
-			return err
-		}
-		q.placeAll()
-		step = q.step
 	}
 	loaded := time.Now()
 	var logits []float32
