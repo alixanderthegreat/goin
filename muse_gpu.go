@@ -13,7 +13,8 @@ import (
 type museCards struct {
 	parts  []*museCard
 	pos    int
-	row    []float32
+	rows   int // the most tokens in a batch
+	x      []float32
 	logits []float32
 }
 
@@ -59,10 +60,17 @@ type museCardLayer struct {
 	keys, values                          cuda.Buf
 }
 
-const museSplits = 16 // the most pieces that a head's sum over the values is cut into
+const (
+	museScores = 1 << 26 // the most scores of a batch: over long texts batches are shorter
+	museFew    = 8       // from so many tokens on, products go to the tensor cores
+)
 
-// newMuseCards copies m to the cards, layers[i] of its layers to cards[i], with room for size tokens.
-func newMuseCards(m *muse, cards, layers []int, size int, exact bool) (*museCards, error) {
+// museSums is the most pages, over all tokens of a batch, whose values are summed side by side. A test changes it.
+var museSums = 1 << 12
+
+// newMuseCards copies m to the cards, layers[i] of its layers to cards[i], with room for size tokens, which it reads
+// rows at a time.
+func newMuseCards(m *muse, cards, layers []int, size, rows int, exact bool) (*museCards, error) {
 	c, sum := m.c, 0
 	for _, n := range layers {
 		if n < 1 {
@@ -85,9 +93,9 @@ func newMuseCards(m *muse, cards, layers []int, size int, exact bool) (*museCard
 			return nil, errors.New("the cards can't take this model: " + rule.what)
 		}
 	}
-	all, from := &museCards{row: make([]float32, c.Hidden), logits: make([]float32, c.Vocab)}, 0
+	all, from := &museCards{rows: rows, x: make([]float32, rows*c.Hidden), logits: make([]float32, c.Vocab)}, 0
 	for i, card := range cards {
-		g, err := newMuseCard(m, card, from, from+layers[i], pagesOf(size)*pageTokens, exact)
+		g, err := newMuseCard(m, card, from, from+layers[i], pagesOf(size)*pageTokens, rows, exact)
 		if err != nil {
 			return nil, errors.Join(fmt.Errorf("card %d: %w", card, err), all.close())
 		}
@@ -103,7 +111,7 @@ func (a *museCards) close() (err error) {
 	return err
 }
 
-func newMuseCard(m *muse, index, from, to, size int, exact bool) (*museCard, error) {
+func newMuseCard(m *muse, index, from, to, size, rows int, exact bool) (*museCard, error) {
 	d, err := cuda.Open(index)
 	if err != nil {
 		return nil, err
@@ -117,7 +125,7 @@ func newMuseCard(m *muse, index, from, to, size int, exact bool) (*museCard, err
 		if g.s, err = d.NewStream(); err != nil {
 			return err
 		}
-		g.upload(from, to, size)
+		g.upload(from, to, size, rows)
 		return g.err
 	})
 	if err != nil {
@@ -126,7 +134,7 @@ func newMuseCard(m *muse, index, from, to, size int, exact bool) (*museCard, err
 	return g, nil
 }
 
-func (g *museCard) upload(from, to, size int) {
+func (g *museCard) upload(from, to, size, rows int) {
 	c := g.m.c
 	heads, shared := c.Heads*c.HeadDim, c.KVHeads*c.HeadDim
 	room := size * shared
@@ -153,9 +161,9 @@ func (g *museCard) upload(from, to, size int) {
 	if g.err == nil {
 		g.err = cuda.Upload(g.table, table)
 	}
-	g.x, g.out, g.heads, g.pairs = g.alloc(c.Hidden), g.alloc(c.Hidden), g.alloc(2*(heads+shared)), g.alloc(2*c.Inner)
-	g.in, g.attn, g.inner = g.vec(c.Hidden), g.vec(heads), g.vec(c.Inner)
-	g.scores, g.sums = g.alloc(c.Heads*size), g.alloc(museSplits*heads)
+	g.x, g.out, g.heads, g.pairs = g.alloc(rows*c.Hidden), g.alloc(rows*c.Hidden), g.alloc(rows*2*(heads+shared)), g.alloc(rows*2*c.Inner)
+	g.in, g.attn, g.inner = g.vec(rows, c.Hidden), g.vec(rows, heads), g.vec(rows, c.Inner)
+	g.scores, g.sums = g.alloc(max(c.Heads*size, min(rows*c.Heads*size, museScores))), g.alloc(max(museSums, rows)*heads)
 }
 
 func (g *museCard) alloc(values int) cuda.Buf {
@@ -175,8 +183,8 @@ func (g *museCard) floats(x []float32) cuda.Buf {
 	return b
 }
 
-func (g *museCard) vec(n int) museVec {
-	return museVec{n: n, f: g.alloc(n), q: g.alloc(n / 4), s: g.alloc(1), sums: g.alloc(n / f4Group)}
+func (g *museCard) vec(rows, n int) museVec {
+	return museVec{n: n, f: g.alloc(rows * n), q: g.alloc(rows * n / 4), s: g.alloc(rows), sums: g.alloc(rows * n / f4Group)}
 }
 
 // matrix uploads matrices of the same width, one after the other.
@@ -204,90 +212,125 @@ func (g *museCard) matrix(parts ...mat) museMat {
 	return w
 }
 
-// quantize makes the int8 of a vector, unless the products take it as it is.
-func (g *museCard) quantize(v museVec) {
+// quantize makes the int8 of n vectors, unless the products take them as they are.
+func (g *museCard) quantize(v museVec, n int) {
 	if !g.exact {
-		g.s.Launch(g.k["muse_quant"], cuda.Grid{X: 1, Block: 256}, v.f, v.n, v.q, v.s, v.sums)
+		g.s.Launch(g.k["muse_quant"], cuda.Grid{X: n, Block: 256}, v.f, v.n, v.q, v.s, v.sums)
 	}
 }
 
-// mul sets y to w times a quantized x.
-func (g *museCard) mul(w museMat, x museVec, y cuda.Buf) {
-	grid := cuda.Grid{X: (w.rows + 7) / 8, Block: 256}
-	if g.exact {
+// mul sets y to w times each of n quantized vectors.
+func (g *museCard) mul(w museMat, x museVec, y cuda.Buf, n int) {
+	grid := cuda.Grid{X: (w.rows + 7) / 8, Y: n, Block: 256}
+	switch {
+	case g.exact:
 		g.s.Launch(g.k["muse_mul_exact"], grid, w.codes, w.scales, x.f, y, w.rows, w.cols)
-		return
+	case n < museFew:
+		g.s.Launch(g.k["muse_mul"], grid, w.codes, w.scales, x.q, x.s, x.sums, y, w.rows, w.cols)
+	default:
+		g.s.Launch(g.k["muse_mul_rows"], cuda.Grid{X: (w.rows + 63) / 64, Y: (n + 63) / 64, Block: 128},
+			w.codes, w.scales, x.q, x.s, x.sums, y, w.rows, w.cols, n)
 	}
-	g.s.Launch(g.k["muse_mul"], grid, w.codes, w.scales, x.q, x.s, x.sums, y, w.rows, w.cols)
 }
 
-// normed sets y to x scaled to a root mean square of 1 and then by w, or adds that to it.
-func (g *museCard) normed(x, w, y cuda.Buf, eps float64, add bool) {
-	g.s.Launch(g.k["muse_norm"], cuda.Grid{X: 1, Block: 256}, x, w, y, g.m.c.Hidden, float32(eps), btoi(add))
+// normed sets each of n rows of y to that of x scaled to a root mean square of 1 and then by w, or adds that to it.
+func (g *museCard) normed(x, w, y cuda.Buf, eps float64, add bool, n int) {
+	g.s.Launch(g.k["muse_norm"], cuda.Grid{X: n, Block: 256}, x, w, y, g.m.c.Hidden, float32(eps), btoi(add))
 }
 
-// layer runs one layer for the token at pos.
-func (g *museCard) layer(l *museCardLayer, pos int) {
+// layer runs one layer for the n tokens from pos on.
+func (g *museCard) layer(l *museCardLayer, pos, n int) {
 	c := g.m.c
-	g.normed(g.x, l.before, g.in.f, c.Eps, false)
-	g.quantize(g.in)
-	g.mul(l.in, g.in, g.heads)
-	g.attend(l, pos)
-	g.quantize(g.attn)
-	g.mul(l.out, g.attn, g.out)
-	g.normed(g.out, l.after, g.x, c.PostEps, true)
+	g.normed(g.x, l.before, g.in.f, c.Eps, false, n)
+	g.quantize(g.in, n)
+	g.mul(l.in, g.in, g.heads, n)
+	g.attend(l, pos, n)
+	g.quantize(g.attn, n)
+	g.mul(l.out, g.attn, g.out, n)
+	g.normed(g.out, l.after, g.x, c.PostEps, true, n)
 
-	g.normed(g.x, l.beforeInner, g.in.f, c.Eps, false)
-	g.quantize(g.in)
-	g.mul(l.pair, g.in, g.pairs)
-	g.s.Launch(g.k["muse_glu"], cuda.Over(c.Inner, 256), g.pairs, g.inner.f, c.Inner, 1)
-	g.quantize(g.inner)
-	g.mul(l.down, g.inner, g.out)
-	g.normed(g.out, l.afterDown, g.x, c.PostEps, true)
+	g.normed(g.x, l.beforeInner, g.in.f, c.Eps, false, n)
+	g.quantize(g.in, n)
+	g.mul(l.pair, g.in, g.pairs, n)
+	g.s.Launch(g.k["muse_glu"], cuda.Over(n*c.Inner, 256), g.pairs, g.inner.f, c.Inner, n)
+	g.quantize(g.inner, n)
+	g.mul(l.down, g.inner, g.out, n)
+	g.normed(g.out, l.afterDown, g.x, c.PostEps, true, n)
 }
 
-// attend sets attn to what the token's queries find, times their gates.
-func (g *museCard) attend(l *museCardLayer, pos int) {
+// attend sets attn to what the tokens' queries find, times their gates.
+func (g *museCard) attend(l *museCardLayer, pos, n int) {
 	c, s, d, half := g.m.c, g.s, g.m.c.HeadDim, btoi(!g.exact)
-	s.Launch(g.k["muse_heads"], cuda.Grid{X: c.Heads + c.KVHeads, Block: d}, g.heads, l.keys, l.values, g.table, g.freq, c.Heads, c.KVHeads, d,
-		pos, float32(c.Eps), float32(c.QueryScale), btoi(l.turns), half)
+	s.Launch(g.k["muse_heads"], cuda.Grid{X: c.Heads + c.KVHeads, Y: n, Block: d}, g.heads, l.keys, l.values, g.table, g.freq,
+		c.Heads, c.KVHeads, d, pos, float32(c.Eps), float32(c.QueryScale), btoi(l.turns), half)
 	first := 0
 	if l.window > 0 {
-		first = max(0, pos-l.window+1) / pageTokens
+		first = max(0, pos-l.window+1) / pageTokens &^ 3 // as muse_softmax wants it
 	}
-	pages := pos/pageTokens + 1 - first
-	each := (pages + museSplits - 1) / museSplits
-	splits := (pages + each - 1) / each
-	s.Launch(g.k["muse_scores"], cuda.Grid{X: pages, Y: 1, Z: c.KVHeads, Block: 256}, g.heads, l.keys, g.table, g.scores,
+	pages := (pos+n-1)/pageTokens + 1 - first
+	splits, each := pages, 1
+	if n*pages > museSums {
+		splits, each = 1, pages // a token has a block to itself
+	}
+	s.Launch(g.k["muse_scores"], cuda.Grid{X: pages, Y: n, Z: c.KVHeads, Block: 256}, g.heads, l.keys, g.table, g.scores,
 		c.Heads, c.KVHeads, d, pos, first, l.window, float32(1/math.Sqrt(float64(d))), half)
-	s.Launch(g.k["muse_softmax"], cuda.Grid{X: c.Heads, Block: 256}, g.scores, pages*pageTokens)
-	s.Launch(g.k["muse_gather"], cuda.Grid{X: splits, Y: 1, Z: c.KVHeads, Block: 256}, g.scores, l.values, g.table, g.sums,
+	s.Launch(g.k["muse_softmax"], cuda.Grid{X: n * c.Heads, Block: 256}, g.scores, pages*pageTokens)
+	s.Launch(g.k["muse_gather"], cuda.Grid{X: splits, Y: n, Z: c.KVHeads, Block: 256}, g.scores, l.values, g.table, g.sums,
 		c.Heads, c.KVHeads, d, pos, first, l.window, each, pages, half)
-	s.Launch(g.k["muse_gate"], cuda.Over(c.Heads*d, 256), g.sums, g.heads, g.attn.f, splits, c.Heads, c.KVHeads, d, 1)
+	s.Launch(g.k["muse_gate"], cuda.Over(n*c.Heads*d, 256), g.sums, g.heads, g.attn.f, splits, c.Heads, c.KVHeads, d, n)
 }
 
 // step feeds one token. It gives the next token's logits if asked to, in a slice the next step reuses.
-func (a *museCards) step(id int, want bool) ([]float32, error) {
-	m := a.parts[0].m
-	c := m.c
-	if id < 0 || id >= c.Vocab {
-		return nil, fmt.Errorf("token %d is outside the vocabulary of %d", id, c.Vocab)
+func (a *museCards) step(id int, want bool) ([]float32, error) { return a.feed([]int{id}, want) }
+
+// feed is step for many tokens. The logits are those after the last.
+func (a *museCards) feed(ids []int, want bool) ([]float32, error) {
+	if len(ids) == 0 {
+		return nil, errors.New("no tokens")
 	}
-	if room := a.parts[0].size; a.pos >= room {
+	c := a.parts[0].m.c
+	if room := a.parts[0].size; len(ids) > room-a.pos {
 		return nil, fmt.Errorf("no room for more than %d tokens", room)
 	}
-	m.embed.row(id, a.row)
-	rmsNorm(a.row, a.row, m.ones[:c.Hidden], c.Eps)
+	for _, id := range ids {
+		if id < 0 || id >= c.Vocab {
+			return nil, fmt.Errorf("token %d is outside the vocabulary of %d", id, c.Vocab)
+		}
+	}
+	for len(ids) > 0 {
+		n := min(a.rows, len(ids))
+		n = max(1, min(n, museScores/(c.Heads*pagesOf(a.pos+n)*pageTokens)))
+		if err := a.run(ids[:n], want && n == len(ids)); err != nil {
+			return nil, err
+		}
+		ids = ids[n:]
+	}
+	if !want {
+		return nil, nil
+	}
+	return a.logits, nil
+}
+
+// run takes one batch through all layers.
+func (a *museCards) run(ids []int, want bool) error {
+	m, n := a.parts[0].m, len(ids)
+	c := m.c
+	x := a.x[:n*c.Hidden]
+	par(n, func(i int) {
+		row := x[i*c.Hidden:][:c.Hidden]
+		m.embed.row(ids[i], row)
+		rmsNorm(row, row, m.ones[:c.Hidden], c.Eps)
+	})
 	for _, g := range a.parts {
 		err := g.d.Do(func() error {
-			g.s.Upload(g.x, a.row)
+			g.s.Upload(g.x, x)
 			for i := range g.layers {
-				g.layer(&g.layers[i], a.pos)
+				g.layer(&g.layers[i], a.pos, n)
 			}
 			if g.last && want {
-				g.normed(g.x, g.norm, g.in.f, c.Eps, false)
-				g.quantize(g.in)
-				g.mul(g.head, g.in, g.logits)
+				g.normed(g.x+cuda.Buf(4*(n-1)*c.Hidden), g.norm, g.in.f, c.Eps, false, 1)
+				g.quantize(g.in, 1)
+				g.mul(g.head, g.in, g.logits, 1)
 				g.s.Launch(g.k["muse_cap"], cuda.Over(c.Vocab, 256), g.logits, c.Vocab, float32(c.OutScale), float32(c.SoftCap))
 			}
 			if err := g.s.Sync(); err != nil {
@@ -295,19 +338,16 @@ func (a *museCards) step(id int, want bool) ([]float32, error) {
 			}
 			switch {
 			case !g.last:
-				return cuda.Download(a.row, g.x)
+				return cuda.Download(x, g.x)
 			case want:
 				return cuda.Download(a.logits, g.logits)
 			}
 			return nil
 		})
 		if err != nil {
-			return nil, err
+			return err
 		}
 	}
-	a.pos++
-	if !want {
-		return nil, nil
-	}
-	return a.logits, nil
+	a.pos += n
+	return nil
 }

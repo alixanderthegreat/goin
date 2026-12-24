@@ -61,7 +61,7 @@ func (d *Device) TensorCores() (map[string]Func, error) {
 // Muse loads Muse Glimmer's kernels.
 func (d *Device) Muse() (map[string]Func, error) {
 	return d.some(map[string][]string{
-		"muse": {"muse_norm", "muse_quant", "muse_mul", "muse_mul_exact", "muse_glu", "muse_heads", "muse_scores", "muse_softmax", "muse_gather", "muse_gate", "muse_cap"},
+		"muse": {"muse_norm", "muse_quant", "muse_mul", "muse_mul_rows", "muse_mul_exact", "muse_glu", "muse_heads", "muse_scores", "muse_softmax", "muse_gather", "muse_gate", "muse_cap"},
 	})
 }
 

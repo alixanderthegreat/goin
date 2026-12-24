@@ -33,7 +33,7 @@ func TestMuseReal(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		cards = mustMuseCards(t, mustLoadMuse(t, dir), on, layers, 4096, false)
+		cards = mustMuseCards(t, mustLoadMuse(t, dir), on, layers, 4096, 256, false)
 	}
 	for i := range chats {
 		c := &chats[i]
@@ -68,8 +68,14 @@ func TestMuseReal(t *testing.T) {
 		fmt.Printf("chat %d: loaded in %v, %d tokens to read\n", i, time.Since(at).Round(time.Millisecond), len(ids))
 		at = time.Now()
 		prompt := len(ids)
-		for _, id := range ids {
-			step(id)
+		if cards != nil && os.Getenv("GOIN_TEST_MUSE_FAST") != "" { // no logits of the prompt then
+			if logits, err = cards.feed(ids, true); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			for _, id := range ids {
+				step(id)
+			}
 		}
 		fmt.Printf("read in %v\n", time.Since(at).Round(time.Millisecond))
 		at = time.Now()

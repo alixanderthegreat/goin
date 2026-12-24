@@ -10,9 +10,9 @@ import (
 	"github.com/alixanderthegreat/goin/cuda"
 )
 
-func mustMuseCards(t *testing.T, m *muse, cards, layers []int, size int, exact bool) *museCards {
+func mustMuseCards(t *testing.T, m *muse, cards, layers []int, size, rows int, exact bool) *museCards {
 	t.Helper()
-	a, err := newMuseCards(m, cards, layers, size, exact)
+	a, err := newMuseCards(m, cards, layers, size, rows, exact)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -28,7 +28,7 @@ func mustMuseCards(t *testing.T, m *muse, cards, layers []int, size int, exact b
 func TestMuseCardGolden(t *testing.T) {
 	index := card(t)
 	g := readGolden(t, "muse-int4")
-	a := mustMuseCards(t, mustLoadMuse(t, filepath.Join("testdata", "muse-int4")), []int{index}, []int{2}, len(g.IDs), true)
+	a := mustMuseCards(t, mustLoadMuse(t, filepath.Join("testdata", "muse-int4")), []int{index}, []int{2}, len(g.IDs), 1, true)
 	var worst float64
 	for i, id := range g.IDs {
 		for j, v := range must(a.step(id, true))(t) {
@@ -68,7 +68,7 @@ func TestMuseCard(t *testing.T) {
 					x.layers[0].window = window
 				}
 				cards := slices.Repeat([]int{index}, len(layers))
-				a := mustMuseCards(t, m, cards, layers, 330, exact)
+				a := mustMuseCards(t, m, cards, layers, 330, 1, exact)
 				r := rand.New(rand.NewPCG(uint64(window), 1))
 				var worst, dot, x2, y2 float64
 				same := 0
@@ -97,45 +97,86 @@ func TestMuseCard(t *testing.T) {
 // TestMuseMul checks the product with int8 inputs against the same sums in plain Go.
 func TestMuseMul(t *testing.T) {
 	index := card(t)
-	a := mustMuseCards(t, mustLoadMuse(t, filepath.Join("testdata", "muse-int4")), []int{index}, []int{2}, 1, false)
+	a := mustMuseCards(t, mustLoadMuse(t, filepath.Join("testdata", "muse-int4")), []int{index}, []int{2}, 1, 70, false)
 	g := a.parts[0]
-	w := f4Matrix(37, 9*f4Group)
+	w := f4Matrix(137, 9*f4Group)
 	r := rand.New(rand.NewPCG(7, 8))
-	x := make([]float32, w.cols)
-	var most float32
-	for i := range x {
-		x[i] = float32(r.NormFloat64())
-		most = max(most, x[i], -x[i])
+	for _, rows := range []int{1, 7, 8, 64, 70} {
+		x, got := make([]float32, rows*w.cols), make([]float32, rows*w.rows)
+		for i := range x {
+			x[i] = float32(r.NormFloat64()) * float32(1+i/w.cols)
+		}
+		err := g.d.Do(func() error {
+			on, v, y := g.matrix(w), g.vec(rows, w.cols), g.alloc(len(got))
+			g.s.Upload(v.f, x)
+			g.quantize(v, rows)
+			g.mul(on, v, y, rows)
+			if g.err != nil {
+				return g.err
+			}
+			if err := g.s.Sync(); err != nil {
+				return err
+			}
+			return cuda.Download(got, y)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for row := range rows {
+			x := x[row*w.cols:][:w.cols]
+			scale := float64(fromF16(toF16(max(slices.Max(x), -slices.Min(x)) / 127)))
+			for i := range w.rows {
+				var want, size float64
+				for j, v := range x {
+					at := (i*w.cols + j) / f4Group
+					code := float64(w.f4[(i*w.cols+j)/2] >> (j % 2 * 4) & 15)
+					q := math.Max(-127, math.Min(127, math.RoundToEven(float64(v)/scale)))
+					part := (code + float64(f16At(w.offsets, at))) * float64(f16At(w.scales, at)) * q * scale
+					want, size = want+part, size+math.Abs(part)
+				}
+				if v := got[row*w.rows+i]; !(math.Abs(float64(v)-want) <= 1e-6*size) {
+					t.Fatalf("%d rows, row %d, output %d: %v, want %v", rows, row, i, v, want)
+				}
+			}
+		}
 	}
-	got := make([]float32, w.rows)
-	err := g.d.Do(func() error {
-		on, v, y := g.matrix(w), g.vec(w.cols), g.alloc(w.rows)
-		g.s.Upload(v.f, x)
-		g.quantize(v)
-		g.mul(on, v, y)
-		if g.err != nil {
-			return g.err
-		}
-		if err := g.s.Sync(); err != nil {
-			return err
-		}
-		return cuda.Download(got, y)
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	scale := float64(fromF16(toF16(most / 127)))
-	for i := range got {
-		var want, size float64
-		for j, v := range x {
-			at := i*w.cols/f4Group + j/f4Group
-			code := float64(w.f4[(i*w.cols+j)/2] >> (j % 2 * 4) & 15)
-			q := math.Max(-127, math.Min(127, math.RoundToEven(float64(v)/scale)))
-			part := (code + float64(f16At(w.offsets, at))) * float64(f16At(w.scales, at)) * q * scale
-			want, size = want+part, size+math.Abs(part)
-		}
-		if d := math.Abs(float64(got[i]) - want); !(d <= 1e-6*size) {
-			t.Errorf("row %d: %v, want %v", i, got[i], want)
+}
+
+// TestMuseBatches reads the same tokens one at a time and in batches of many sizes, and expects the same logits to the bit.
+func TestMuseBatches(t *testing.T) {
+	index := card(t)
+	dir := filepath.Join("testdata", "muse-int4")
+	defer func(n int) { museSums = n }(museSums)
+	for _, window := range []int{5, 70, 200} {
+		for _, exact := range []bool{true, false} {
+			m := mustLoadMuse(t, dir)
+			m.layers[0].window = window
+			one := mustMuseCards(t, m, []int{index}, []int{2}, 700, 1, exact)
+			many := mustMuseCards(t, m, []int{index, index}, []int{1, 1}, 700, 130, exact)
+			r := rand.New(rand.NewPCG(uint64(window), 2))
+			ids := make([]int, 700)
+			for i := range ids {
+				ids[i] = r.IntN(m.c.Vocab)
+			}
+			var worst float64
+			for i, at := 0, 0; at < len(ids); i++ {
+				n := min([]int{1, 2, 7, 8, 63, 64, 65, 130, 200}[i%9], len(ids)-at)
+				want := slices.Clone(must(one.feed(ids[at:at+n], true))(t))
+				museSums = 1 << 12
+				if window != 70 { // the other way to sum, for all batches but those of a few pages
+					museSums = 20
+				}
+				got := must(many.feed(ids[at:at+n], true))(t)
+				museSums = 1 << 12
+				for j, v := range got {
+					worst = max(worst, math.Abs(float64(v)-float64(want[j])))
+				}
+				at += n
+			}
+			t.Logf("window %d, exact %v: largest difference %.3g", window, exact, worst)
+			if worst != 0 {
+				t.Errorf("window %d, exact %v: a batch changes the logits", window, exact)
+			}
 		}
 	}
 }
