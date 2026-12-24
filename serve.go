@@ -6,20 +6,12 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"log"
-	"math"
 	mrand "math/rand/v2"
-	"net"
 	"net/http"
-	"os"
-	"os/signal"
-	"path/filepath"
-	"regexp"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -39,6 +31,7 @@ type server struct {
 	pixels   int        // the most in a picture, or 0 if it takes none
 	failed   chan error // the engine's first error: what it holds after that can't be trusted
 	log      *log.Logger
+	closers  []func() error // give the cards back, in the order the models were loaded
 }
 
 func newServer(name, key string, t *tokenizer, k *talks, out io.Writer) *server {
@@ -60,18 +53,25 @@ func (s *server) listed(name string) map[string]any {
 	return m
 }
 
-// small gives the names of the models beside the chat's.
-func (s *server) small() (names []string) {
-	if s.speech != nil {
-		names = append(names, s.speech.name)
+// smallModel is a model beside the chat's. It answers one kind of request, one at a time.
+type smallModel struct {
+	name, path string
+	answer     http.HandlerFunc
+	turn       chan struct{}
+}
+
+// small gives the models beside the chat's.
+func (s *server) small() (all []smallModel) {
+	if x := s.speech; x != nil {
+		all = append(all, smallModel{x.name, "/v1/audio/transcriptions", s.transcribe, x.turn})
 	}
-	if s.embed != nil {
-		names = append(names, s.embed.name)
+	if x := s.embed; x != nil {
+		all = append(all, smallModel{x.name, "/v1/embeddings", s.embeddings, x.turn})
 	}
-	if s.reranker != nil {
-		names = append(names, s.reranker.name)
+	if x := s.reranker; x != nil {
+		all = append(all, smallModel{x.name, "/v1/systemone", s.rerank, x.turn})
 	}
-	return names
+	return all
 }
 
 func (s *server) handler() http.Handler {
@@ -86,22 +86,16 @@ func (s *server) handler() http.Handler {
 			chat["context_length"] = s.talks.size
 			list = append(list, chat)
 		}
-		for _, name := range s.small() {
-			list = append(list, s.listed(name))
+		for _, x := range s.small() {
+			list = append(list, s.listed(x.name))
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": list, "build": build()})
 	})
 	if s.talks != nil {
 		mux.HandleFunc("POST /v1/chat/completions", s.complete)
 	}
-	if s.speech != nil {
-		mux.HandleFunc("POST /v1/audio/transcriptions", s.transcribe)
-	}
-	if s.embed != nil {
-		mux.HandleFunc("POST /v1/embeddings", s.embeddings)
-	}
-	if s.reranker != nil {
-		mux.HandleFunc("POST /v1/systemone", s.rerank)
+	for _, x := range s.small() {
+		mux.HandleFunc("POST "+x.path, x.answer)
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if s.key != "" && subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+s.key)) != 1 {
@@ -577,227 +571,4 @@ func (o *stream) send(x any) {
 	e.Encode(x) // and a line's end
 	io.WriteString(o.w, "\n")
 	http.NewResponseController(o.w).Flush()
-}
-
-const serveUsage = `usage: goin serve -gpus LAYERS,... [flags] DIR
-       goin serve [-whisper DIR] [-embed DIR] [-rerank DIR] [flags]
-
-It answers GET /health, GET /v1/models and POST /v1/chat/completions; with -whisper POST /v1/audio/transcriptions, which
-takes 16 kHz WAV files; with -embed POST /v1/embeddings; and with -rerank POST /v1/systemone, for questions of type rerank. With GOIN_API_KEY set, a caller must send that key as a bearer token; without it, only this machine
-may be served.
-
-`
-
-var plainName = regexp.MustCompile(`^[A-Za-z0-9._/-]+$`)
-
-// nameOr gives a model's name: the folder's if there is none.
-func nameOr(name, dir string) (string, error) {
-	if name == "" {
-		full, err := filepath.Abs(dir)
-		if err != nil {
-			return "", err
-		}
-		name = filepath.Base(full)
-	}
-	if !plainName.MatchString(name) {
-		return "", fmt.Errorf("model name %q: only letters, digits and ._/-", name)
-	}
-	return name, nil
-}
-
-func serve(args []string) error {
-	f := flag.NewFlagSet("serve", flag.ExitOnError)
-	addr := f.String("addr", "127.0.0.1:11435", "`address` to listen on")
-	split := f.String("gpus", "", "how many `layers` go on each card, such as 20,20")
-	count := f.Int("talks", 2, "how many conversations to hold, and requests to answer at once")
-	pool := f.Int("pool", 0, "`tokens` of room for all conversations together (default half as much again as -size, or the same for one)")
-	size := f.Int("size", 131072, "`tokens` a conversation may have")
-	batch := f.Int("batch", 1024, "`tokens` of a prompt to read at once")
-	draft := f.Int("draft", mostDrafts, "how many `tokens` of a reply to guess at most, and check at once, by copying and with the model's own guesser: the reply is the same without, but slower. 0 is for none")
-	pixels := f.Int("pixels", 1<<21, "the most `pixels` in a picture or a video's frame: a larger one is shrunk. A token is 1024 of them. 0 is for no pictures, and leaves 1.2 GB of the first card free")
-	name := f.String("model", "", "the model's `name` (default the folder's)")
-	ear := f.String("whisper", "", "the `folder` of a Whisper checkpoint, to transcribe speech with")
-	earName := f.String("whisper-model", "", "its `name` (default the folder's)")
-	earCard := f.Int("whisper-gpu", 0, "the `card` it goes on")
-	embed := f.String("embed", "", "the `folder` of an EmbeddingGemma 2 checkpoint, to turn texts into vectors with")
-	embedName := f.String("embed-model", "", "its `name` (default the folder's)")
-	embedCard := f.Int("embed-gpu", 0, "the `card` it goes on")
-	rank := f.String("rerank", "", "the `folder` of a Qwen3-Reranker checkpoint, to tell with how well passages meet a query")
-	rankName := f.String("rerank-model", "", "its `name` (default the folder's)")
-	rankCard := f.Int("rerank-gpu", 0, "the `card` it goes on")
-	f.Usage = func() {
-		fmt.Fprint(f.Output(), serveUsage)
-		f.PrintDefaults()
-	}
-	f.Parse(args)
-	chats := f.NArg() == 1 && *split != ""
-	if !chats && (f.NArg() > 0 || *split != "" || *ear+*embed+*rank == "") {
-		f.Usage()
-		os.Exit(2)
-	}
-	dir, key := f.Arg(0), os.Getenv("GOIN_API_KEY")
-	os.Unsetenv("GOIN_API_KEY")
-	if *size < 1 || *size > math.MaxInt32 || *batch < 2 {
-		return errors.New("-size or -batch is out of range")
-	}
-	if *pool == 0 {
-		if *pool = *size; *count > 1 {
-			*pool += *size / 2
-		}
-	}
-	if *draft < 0 || *draft > mostDrafts {
-		return errors.New("-draft is out of range")
-	}
-	if *pixels != 0 && (*pixels < 1<<18 || *pixels > mostPixels) {
-		return errors.New("-pixels is out of range")
-	}
-	if *count < 1 || *count > 16 || *pool < *size || *pool > *count**size {
-		return errors.New("-talks or -pool is out of range")
-	}
-	var err error
-	if chats {
-		if *name, err = nameOr(*name, dir); err != nil {
-			return err
-		}
-	}
-	for _, x := range []struct{ name, dir *string }{{earName, ear}, {embedName, embed}, {rankName, rank}} {
-		if *x.dir != "" {
-			if *x.name, err = nameOr(*x.name, *x.dir); err != nil {
-				return err
-			}
-		}
-	}
-	l, err := net.Listen("tcp", *addr)
-	if err != nil {
-		return err
-	}
-	defer l.Close()
-	if a := l.Addr().(*net.TCPAddr); key == "" && !a.IP.IsLoopback() {
-		return fmt.Errorf("%v is open to other machines: set GOIN_API_KEY", a)
-	}
-
-	began := time.Now()
-	s := newServer(*name, key, nil, nil, os.Stderr)
-	var names []string
-	if chats {
-		names = append(names, *name)
-		g, err := s.loadChat(dir, *split, *size, *pool, *batch, *count, *pixels, *draft)
-		if g != nil {
-			defer g.close()
-		}
-		if err != nil {
-			return err
-		}
-		cards, _, err := parseSplit(*split)
-		if err != nil {
-			return err
-		}
-		s.origins[*name] = origin{dir, cards}
-	}
-	if *ear != "" {
-		t, w, err := loadTranscriber(*ear, *earCard)
-		if err != nil {
-			return err
-		}
-		defer w.close()
-		s.speech = newSpeech(*earName, t)
-		s.origins[*earName] = origin{*ear, []int{*earCard}}
-	}
-	if *embed != "" {
-		x, e, err := loadEmbedder(*embed, *embedName, *embedCard)
-		if err != nil {
-			return err
-		}
-		defer e.close()
-		s.embed = x
-		s.origins[*embedName] = origin{*embed, []int{*embedCard}}
-	}
-	if *rank != "" {
-		x, e, err := loadReranker(*rank, *rankName, *rankCard)
-		if err != nil {
-			return err
-		}
-		defer e.close()
-		s.reranker = x
-		s.origins[*rankName] = origin{*rank, []int{*rankCard}}
-	}
-	names = append(names, s.small()...)
-	s.log.Printf("goin serving on %v: %s, loaded in %.1f s, build %s", l.Addr(), strings.Join(names, ", "), time.Since(began).Seconds(), build())
-
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer cancel()
-	h := &http.Server{Handler: s.handler(), ReadHeaderTimeout: 10 * time.Second}
-	ended := make(chan error, 1)
-	go func() { ended <- h.Serve(l) }()
-	select {
-	case err = <-ended:
-	case err = <-s.failed: // whoever started this can start it again, with the cards afresh
-		err = fmt.Errorf("the engine failed: %w", err)
-	case <-ctx.Done():
-	}
-	stop, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-	defer cancel()
-	if h.Shutdown(stop) != nil {
-		h.Close() // ends the requests that are left
-		if s.talks != nil {
-			for range *count {
-				s.talks.turns <- struct{}{}
-			}
-		}
-		if s.speech != nil {
-			s.speech.turn <- struct{}{}
-		}
-		if s.embed != nil {
-			s.embed.turn <- struct{}{}
-		}
-		if s.reranker != nil {
-			s.reranker.turn <- struct{}{}
-		}
-	}
-	return err
-}
-
-// loadChat puts the chat model on the cards. They are the caller's to close, even after an error.
-func (s *server) loadChat(dir, split string, size, pool, batch, count, pixels, draft int) (*gpus, error) {
-	cards, layers, err := parseSplit(split)
-	if err != nil {
-		return nil, err
-	}
-	if s.t, err = loadTokenizer(dir); err != nil {
-		return nil, err
-	}
-	m, err := load(dir)
-	if err != nil {
-		return nil, err
-	}
-	if draft == 0 {
-		m.mtp = nil
-	}
-	g, err := newGPUs(m, cards, layers, size, pool, false)
-	if err != nil {
-		return nil, err
-	}
-	if err := g.batches(min(batch, size), true); err != nil {
-		return g, err
-	}
-	if m.vision != nil && pixels > 0 {
-		if err := g.see(pixels); err != nil {
-			return g, fmt.Errorf("%w (-pixels 0 does without pictures)", err)
-		}
-		s.pixels = pixels
-	}
-	g.drafts(draft + 1)
-	engines := make([]engine, count)
-	for i := range engines {
-		if engines[i], err = g.open(); err != nil {
-			return g, err
-		}
-	}
-	if s.talks, err = newTalks(engines, size, pool); err != nil {
-		return g, err
-	}
-	for _, k := range s.talks.all {
-		k.drafts = min(draft, g.checks-1)
-	}
-	return g, nil
 }

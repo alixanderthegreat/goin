@@ -1,0 +1,337 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"math"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"syscall"
+	"time"
+)
+
+// start.go: goin serve, from its flags to its end. What it answers is in serve.go.
+
+const serveUsage = `usage: goin serve -gpus LAYERS,... [flags] DIR
+       goin serve [-whisper DIR] [-embed DIR] [-rerank DIR] [flags]
+
+It answers GET /health, GET /v1/models and POST /v1/chat/completions; with -whisper POST /v1/audio/transcriptions, which
+takes 16 kHz WAV files; with -embed POST /v1/embeddings; and with -rerank POST /v1/systemone, for questions of type rerank. With GOIN_API_KEY set, a caller must send that key as a bearer token; without it, only this machine
+may be served.
+
+`
+
+// options is what serve is asked for.
+type options struct {
+	addr  string
+	chat  chatOptions
+	small []smallOptions // one for each of smallKinds
+}
+
+// chatOptions is the chat model's part. There is none without a dir.
+type chatOptions struct {
+	dir, name, split                        string
+	talks, size, pool, batch, draft, pixels int
+}
+
+// smallOptions is a small model's part. There is none without a dir.
+type smallOptions struct {
+	dir, name string
+	card      int
+}
+
+// smallKinds are the kinds of model that can be beside the chat's: the flag for its folder, which starts the names of its
+// other flags, what that says, and how to load one.
+var smallKinds = []struct {
+	flag, usage string
+	load        func(s *server, o smallOptions) error
+}{
+	{"whisper", "the `folder` of a Whisper checkpoint, to transcribe speech with", (*server).loadSpeech},
+	{"embed", "the `folder` of an EmbeddingGemma 2 checkpoint, to turn texts into vectors with", (*server).loadEmbed},
+	{"rerank", "the `folder` of a Qwen3-Reranker checkpoint, to tell with how well passages meet a query", (*server).loadRerank},
+}
+
+func (s *server) loadSpeech(o smallOptions) error {
+	t, w, err := loadTranscriber(o.dir, o.card)
+	if err != nil {
+		return err
+	}
+	s.speech, s.closers = newSpeech(o.name, t), append(s.closers, w.close)
+	return nil
+}
+
+func (s *server) loadEmbed(o smallOptions) error {
+	x, e, err := loadEmbedder(o.dir, o.name, o.card)
+	if err != nil {
+		return err
+	}
+	s.embed, s.closers = x, append(s.closers, e.close)
+	return nil
+}
+
+func (s *server) loadRerank(o smallOptions) error {
+	x, e, err := loadReranker(o.dir, o.name, o.card)
+	if err != nil {
+		return err
+	}
+	s.reranker, s.closers = x, append(s.closers, e.close)
+	return nil
+}
+
+// errUsage is for flags that ask for nothing goin can do. The usage has been printed.
+var errUsage = errors.New("wrong usage")
+
+// serve runs the server until it is told to stop, or fails.
+func serve(args []string) error {
+	o, err := readOptions(args, os.Stderr)
+	switch {
+	case errors.Is(err, flag.ErrHelp):
+		return nil
+	case errors.Is(err, errUsage):
+		os.Exit(2)
+	case err != nil:
+		return err
+	}
+	key := os.Getenv("GOIN_API_KEY")
+	os.Unsetenv("GOIN_API_KEY")
+	l, err := listen(o.addr, key)
+	if err != nil {
+		return err
+	}
+	defer l.Close()
+
+	began := time.Now()
+	s := newServer(o.chat.name, key, nil, nil, os.Stderr)
+	defer s.close()
+	if err := s.load(o); err != nil {
+		return err
+	}
+	var names []string
+	if s.talks != nil {
+		names = append(names, s.name)
+	}
+	for _, x := range s.small() {
+		names = append(names, x.name)
+	}
+	s.log.Printf("goin serving on %v: %s, loaded in %.1f s, build %s", l.Addr(), strings.Join(names, ", "), time.Since(began).Seconds(), build())
+	return s.answer(l)
+}
+
+// readOptions reads the flags and checks them. It prints to out what is wrong with the flags themselves.
+func readOptions(args []string, out io.Writer) (o options, err error) {
+	f := flag.NewFlagSet("serve", flag.ContinueOnError)
+	f.SetOutput(out)
+	c := &o.chat
+	f.StringVar(&o.addr, "addr", "127.0.0.1:11435", "`address` to listen on")
+	f.StringVar(&c.split, "gpus", "", "how many `layers` go on each card, such as 20,20")
+	f.IntVar(&c.talks, "talks", 2, "how many conversations to hold, and requests to answer at once")
+	f.IntVar(&c.pool, "pool", 0, "`tokens` of room for all conversations together (default half as much again as -size, or the same for one)")
+	f.IntVar(&c.size, "size", 131072, "`tokens` a conversation may have")
+	f.IntVar(&c.batch, "batch", 1024, "`tokens` of a prompt to read at once")
+	f.IntVar(&c.draft, "draft", mostDrafts, "how many `tokens` of a reply to guess at most, and check at once, by copying and with the model's own guesser: the reply is the same without, but slower. 0 is for none")
+	f.IntVar(&c.pixels, "pixels", 1<<21, "the most `pixels` in a picture or a video's frame: a larger one is shrunk. A token is 1024 of them. 0 is for no pictures, and leaves 1.2 GB of the first card free")
+	f.StringVar(&c.name, "model", "", "the model's `name` (default the folder's)")
+	o.small = make([]smallOptions, len(smallKinds))
+	for i, kind := range smallKinds {
+		x := &o.small[i]
+		f.StringVar(&x.dir, kind.flag, "", kind.usage)
+		f.StringVar(&x.name, kind.flag+"-model", "", "its `name` (default the folder's)")
+		f.IntVar(&x.card, kind.flag+"-gpu", 0, "the `card` it goes on")
+	}
+	f.Usage = func() {
+		fmt.Fprint(f.Output(), serveUsage)
+		f.PrintDefaults()
+	}
+	if err := f.Parse(args); errors.Is(err, flag.ErrHelp) {
+		return o, err
+	} else if err != nil {
+		return o, errUsage
+	}
+	some := false
+	for _, x := range o.small {
+		some = some || x.dir != ""
+	}
+	chats := f.NArg() == 1 && c.split != ""
+	if !chats && (f.NArg() > 0 || c.split != "" || !some) {
+		f.Usage()
+		return o, errUsage
+	}
+	c.dir = f.Arg(0)
+	if err := c.check(); err != nil {
+		return o, err
+	}
+	if chats {
+		if c.name, err = nameOr(c.name, c.dir); err != nil {
+			return o, err
+		}
+	}
+	for i := range o.small {
+		if x := &o.small[i]; x.dir != "" {
+			if x.name, err = nameOr(x.name, x.dir); err != nil {
+				return o, err
+			}
+		}
+	}
+	return o, nil
+}
+
+// check refuses numbers that are out of range, and sets the pool if it wasn't.
+func (c *chatOptions) check() error {
+	if c.size < 1 || c.size > math.MaxInt32 || c.batch < 2 {
+		return errors.New("-size or -batch is out of range")
+	}
+	if c.pool == 0 {
+		if c.pool = c.size; c.talks > 1 {
+			c.pool += c.size / 2
+		}
+	}
+	if c.draft < 0 || c.draft > mostDrafts {
+		return errors.New("-draft is out of range")
+	}
+	if c.pixels != 0 && (c.pixels < 1<<18 || c.pixels > mostPixels) {
+		return errors.New("-pixels is out of range")
+	}
+	if c.talks < 1 || c.talks > 16 || c.pool < c.size || c.pool > c.talks*c.size {
+		return errors.New("-talks or -pool is out of range")
+	}
+	return nil
+}
+
+var plainName = regexp.MustCompile(`^[A-Za-z0-9._/-]+$`)
+
+// nameOr gives a model's name: the folder's if there is none.
+func nameOr(name, dir string) (string, error) {
+	if name == "" {
+		full, err := filepath.Abs(dir)
+		if err != nil {
+			return "", err
+		}
+		name = filepath.Base(full)
+	}
+	if !plainName.MatchString(name) {
+		return "", fmt.Errorf("model name %q: only letters, digits and ._/-", name)
+	}
+	return name, nil
+}
+
+// listen opens the address. Other machines may reach it only if there is a key.
+func listen(addr, key string) (net.Listener, error) {
+	l, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	if a := l.Addr().(*net.TCPAddr); key == "" && !a.IP.IsLoopback() {
+		l.Close()
+		return nil, fmt.Errorf("%v is open to other machines: set GOIN_API_KEY", a)
+	}
+	return l, nil
+}
+
+// load puts the models on the cards. They are there until close, even after an error.
+func (s *server) load(o options) error {
+	if o.chat.dir != "" {
+		if err := s.loadChat(o.chat); err != nil {
+			return err
+		}
+	}
+	for i, x := range o.small {
+		if x.dir == "" {
+			continue
+		}
+		if err := smallKinds[i].load(s, x); err != nil {
+			return err
+		}
+		s.origins[x.name] = origin{x.dir, []int{x.card}}
+	}
+	return nil
+}
+
+func (s *server) loadChat(o chatOptions) error {
+	cards, layers, err := parseSplit(o.split)
+	if err != nil {
+		return err
+	}
+	if s.t, err = loadTokenizer(o.dir); err != nil {
+		return err
+	}
+	m, err := load(o.dir)
+	if err != nil {
+		return err
+	}
+	if o.draft == 0 {
+		m.mtp = nil
+	}
+	g, err := newGPUs(m, cards, layers, o.size, o.pool, false)
+	if err != nil {
+		return err
+	}
+	s.closers = append(s.closers, g.close)
+	if err := g.batches(min(o.batch, o.size), true); err != nil {
+		return err
+	}
+	if m.vision != nil && o.pixels > 0 {
+		if err := g.see(o.pixels); err != nil {
+			return fmt.Errorf("%w (-pixels 0 does without pictures)", err)
+		}
+		s.pixels = o.pixels
+	}
+	g.drafts(o.draft + 1)
+	engines := make([]engine, o.talks)
+	for i := range engines {
+		if engines[i], err = g.open(); err != nil {
+			return err
+		}
+	}
+	if s.talks, err = newTalks(engines, o.size, o.pool); err != nil {
+		return err
+	}
+	for _, k := range s.talks.all {
+		k.drafts = min(o.draft, g.checks-1)
+	}
+	s.origins[s.name] = origin{o.dir, cards}
+	return nil
+}
+
+// close gives the cards back, the last model first.
+func (s *server) close() {
+	for i := len(s.closers) - 1; i >= 0; i-- {
+		s.closers[i]()
+	}
+}
+
+// answer takes requests until a signal, or an engine's failure. Then no request is under way.
+func (s *server) answer(l net.Listener) (err error) {
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	h := &http.Server{Handler: s.handler(), ReadHeaderTimeout: 10 * time.Second}
+	ended := make(chan error, 1)
+	go func() { ended <- h.Serve(l) }()
+	select {
+	case err = <-ended:
+	case err = <-s.failed: // whoever started this can start it again, with the cards afresh
+		err = fmt.Errorf("the engine failed: %w", err)
+	case <-ctx.Done():
+	}
+	stop, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	if h.Shutdown(stop) != nil {
+		h.Close() // ends the requests that are left
+		if s.talks != nil {
+			for range s.talks.all {
+				s.talks.turns <- struct{}{}
+			}
+		}
+		for _, x := range s.small() {
+			x.turn <- struct{}{}
+		}
+	}
+	return err
+}
