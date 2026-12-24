@@ -11,7 +11,8 @@ PCIe 3.0 x8), 20 layers on each.
 2. **`talks.go`** picks one of the conversations it holds (two by default): the one that leaves least to read and loses least.
    When all are in use, the request waits.
 3. **`reuse.go`** compares the tokens with those already on the cards, goes back to where they part, and reads only the rest.
-4. **`gpu.go`** and **`batch.go`** read those in batches of up to 1,024 tokens, through all layers, one card after the other.
+4. **`gpus.go`**, **`gpu.go`** and **`batch.go`** read those in batches of up to 1,024 tokens, through all layers,
+   one card after the other.
 5. **`sample.go`** picks a token from the logits, among those that **`grammar.go`** allows if the request has a grammar.
    **`draft.go`** and **`mtp.go`** guess what follows, and one pass checks all the guesses.
 6. `serve.go` streams the text, and writes one line to the log: counts and times, never what was said.
@@ -34,8 +35,8 @@ Qwen4-35B-A3B has 40 layers. Each has a mixer of tokens and then a mixture of ex
 **The CPU engine** (`model.go`, `attention.go`, `kernels.go`) is there to be right. `testdata/` has small random models with the
 logits that Hugging Face's own code gives for them, and this engine is held to those.
 
-**The GPU engine** (`gpu.go`, `batch.go`) is there to be fast. Its tests make random models and compare with the CPU engine. So a
-wrong kernel is caught without the 35B, on any card.
+**The GPU engine** (`gpus.go`, `gpu.go`, `batch.go`, `upload.go`) is there to be fast. Its tests make random models and compare with the CPU
+engine. So a wrong kernel is caught without the 35B, on any card.
 
 `cuda/` calls the driver without cgo and loads kernels that were compiled beforehand (`.ptx`, with the source beside each as `.cu`).
 Most come from our fork of goinfer, all but one unchanged ([NOTICE](../NOTICE) says who wrote which). After a change to a `.cu`, its `.ptx` has to be compiled again: nothing does that for you.
@@ -134,4 +135,4 @@ GOIN_TEST_GPU=0 go test ./...   # with a card; it is GOIN_TEST_GPU, and without 
 
 - A third request waits until one of two conversations is free. `-talks` holds more, if the cards have room.
 - Between the cards everything goes through the host, about 5 ms each way for a full batch.
-- It runs the models in the README and no others. Sizes that the kernels can't take are refused at the start (`fits` in `gpu.go`).
+- It runs the models in the README and no others. Sizes that the kernels can't take are refused at the start (`fits` in `upload.go`).

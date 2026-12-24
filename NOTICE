@@ -21,8 +21,8 @@ They are unchanged but for qwen4_rows.cu, where one thread takes each double div
 goin, and so was encoder.cu but for its attention, which is the fork's tower_attn_seg.cu, changed: mostly alixanderthegreat's,
 in part Francis Townsend-Merino's.
 
-gpu.go follows the fork's Qwen4 engine for CUDA, and the check for silence in sound.go follows goinfer's. Both are mostly
-alixanderthegreat's, and build on goinfer. whisper.go follows goinfer's Whisper engine, by both.
+gpu.go, gpus.go and upload.go follow the fork's Qwen4 engine for CUDA, and the check for silence in sound.go follows
+goinfer's. Both are mostly alixanderthegreat's, and build on goinfer. whisper.go follows goinfer's Whisper engine, by both.
 
 chat.go and token.go follow encoding_qwen4.py and tokenization_qwen4.py of the Qwen4-35B-A3B checkpoint, by the Qwen Team,
 Apache License 2.0. testdata/text was made with them by tools/text_fixtures.py, and holds the first 3000 tokens of the
