@@ -77,12 +77,36 @@ func (v *vec) quantize() {
 	}
 }
 
-// mat is a rows*cols matrix in one of three forms, normally a view of the mapped file.
+// mat is a rows*cols matrix in one of four forms, normally a view of the mapped file.
 type mat struct {
 	rows, cols int
 	q4         []byte
 	bf         []byte
 	f          []float32
+
+	f4, scales, offsets []byte
+}
+
+// f4Group is how many weights share a scale and an offset in a matrix of Meta's: a weight is (code + offset) * scale, as a bf16.
+// A byte holds two codes, the first in its low half.
+const f4Group = 256
+
+// f4Row writes row i of an f4 matrix to dst.
+func (m *mat) f4Row(i int, dst []float32) {
+	groups := m.cols / f4Group
+	codes := m.f4[i*m.cols/2:][:m.cols/2]
+	for g := range groups {
+		at := 2 * (i*groups + g)
+		scale, offset := fromF16(binary.LittleEndian.Uint16(m.scales[at:])), fromF16(binary.LittleEndian.Uint16(m.offsets[at:]))
+		var value [16]float32
+		for q := range value {
+			value[q] = bf16(toBF16((float32(q) + offset) * scale))
+		}
+		out := dst[g*f4Group:][:f4Group]
+		for j, c := range codes[g*f4Group/2:][:f4Group/2] {
+			out[2*j], out[2*j+1] = value[c&15], value[c>>4]
+		}
+	}
 }
 
 // part is the n rows of m from first on.
@@ -91,6 +115,9 @@ func (m *mat) part(first, n int) mat {
 	switch {
 	case m.q4 != nil:
 		p.q4 = m.q4[first*q4RowBytes(m.cols):][:n*q4RowBytes(m.cols)]
+	case m.f4 != nil:
+		k := m.cols / f4Group * 2
+		p.f4, p.scales, p.offsets = m.f4[first*m.cols/2:][:n*m.cols/2], m.scales[first*k:][:n*k], m.offsets[first*k:][:n*k]
 	case m.bf != nil:
 		p.bf = m.bf[first*m.cols*2:][:n*m.cols*2]
 	default:
@@ -110,6 +137,8 @@ func (m *mat) row(i int, dst []float32) {
 			c := codes[g*16+k%16] >> (k / 16 * 4) & 15
 			dst[j] = float32(int(c)-8) * math.Float32frombits(binary.LittleEndian.Uint32(r.q4[4*g:]))
 		}
+	case r.f4 != nil:
+		r.f4Row(0, dst)
 	case r.bf != nil:
 		for j := range dst[:m.cols] {
 			dst[j] = bf16(r.bf[2*j:])
@@ -248,6 +277,14 @@ func (m *mat) mulRows(first int, x *vec, y []float32) {
 				s += bf16(row[2*j:]) * x.f[j]
 			}
 			y[i] = s
+		}
+		return
+	}
+	if m.f4 != nil {
+		row := make([]float32, m.cols)
+		for i := range y {
+			m.f4Row(first+i, row)
+			y[i] = dot(row, x.f)
 		}
 		return
 	}

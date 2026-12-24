@@ -35,6 +35,9 @@ Qwen4-35B-A3B has 40 layers. Each has a mixer of tokens and then a mixture of ex
 **The CPU engine** (`model.go`, `attention.go`, `kernels.go`) is there to be right. `testdata/` has small random models with the
 logits that Hugging Face's own code gives for them, and this engine is held to those.
 
+Muse Glimmer has an engine of its own, `muse.go`, so far only for the CPU and `goin run`. It reads Meta's int4 weights as they are:
+a code of 4 bits each, and a scale and an offset for every 256. `tools/muse_fixtures.py` made its test models.
+
 **The GPU engine** (`gpus.go`, `gpu.go`, `batch.go`, `upload.go`) is there to be fast. Its tests make random models and compare with the CPU
 engine. So a wrong kernel is caught without the 35B, on any card.
 

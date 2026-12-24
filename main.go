@@ -2,8 +2,10 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -52,11 +54,28 @@ func run(dir, count string, words []string, split string) error {
 		}
 	}
 	start := time.Now()
-	m, err := load(dir)
+	_, kind, _, err := textConfig(filepath.Join(dir, "config.json"))
 	if err != nil {
 		return err
 	}
-	step := m.step
+	var m *model
+	var step func(int, bool) ([]float32, error)
+	var eos []int
+	if kind == museType {
+		if split != "" {
+			return errors.New("Muse Glimmer only runs on the CPU so far")
+		}
+		u, err := loadMuse(dir)
+		if err != nil {
+			return err
+		}
+		step, eos = u.step, u.c.eos
+	} else {
+		if m, err = load(dir); err != nil {
+			return err
+		}
+		step, eos = m.step, m.c.eos
+	}
 	if split != "" {
 		cards, layers, err := parseSplit(split)
 		if err != nil {
@@ -91,7 +110,7 @@ func run(dir, count string, words []string, split string) error {
 		}
 		fmt.Print(id)
 		made++
-		if made == n || slices.Contains(m.c.eos, id) {
+		if made == n || slices.Contains(eos, id) {
 			break
 		}
 		if logits, err = step(id, true); err != nil {
