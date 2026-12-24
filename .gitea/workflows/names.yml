@@ -1,0 +1,33 @@
+# Refuses a pull request whose branch, title, text or commits don't fit scripts/names.sh. It runs
+# again when the title or text is edited. Merge commits aren't checked: they keep the subject Gitea
+# gives them. No third-party actions, like ci.yml.
+name: names
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+jobs:
+  names:
+    runs-on: golang
+    steps:
+      - name: fetch the commits
+        run: |
+          git init -q /tmp/pr && cd /tmp/pr
+          git -c "http.extraHeader=Authorization: token $TOKEN" fetch -q \
+            "http://gitea:3000/$GITHUB_REPOSITORY.git" "$BASE" "$HEAD"
+          git checkout -q "$HEAD"
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+      # The names come in by the environment, never pasted into the script: anyone can write a title.
+      - name: every name fits
+        run: |
+          cd /tmp/pr
+          git log --no-merges --format=%s "$BASE..$HEAD" > /tmp/subjects
+          sh scripts/names.sh < /tmp/subjects
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+          TITLE: ${{ github.event.pull_request.title }}
+          BODY: ${{ github.event.pull_request.body }}
