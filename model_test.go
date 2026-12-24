@@ -487,3 +487,34 @@ func TestKthLargest(t *testing.T) {
 		}
 	}
 }
+
+// TestLookup compares the n-gram features of tokens looked up together with those of one at a time, with end tokens and a
+// picture's among them.
+func TestLookup(t *testing.T) {
+	dir := makeModel(t, 3)
+	one, many := mustLoad(t, dir), mustLoad(t, dir)
+	c, width := one.c, one.c.PLEDim
+	ids := testIDs(c, 200, 5)
+	for i := 7; i < len(ids); i += 11 {
+		ids[i] = c.eos[0]
+	}
+	ids[50] = firstPicture
+	var want []float32
+	for _, id := range ids {
+		one.ple.lookup([]int{id}, one.ple.found.f)
+		want = append(want, one.ple.found.f...)
+	}
+	many.ple.expect(many.ple.after(many.ple.recent, ids), c.NGram-1, func() bool { return false }) // changes nothing
+	got := make([]float32, len(want))
+	for at, n := 0, 1; at < len(ids); n *= 3 {
+		n = min(n, len(ids)-at)
+		many.ple.lookup(ids[at:at+n], got[at*width:])
+		at += n
+	}
+	if !slices.Equal(got, want) || !slices.Equal(one.ple.recent, many.ple.recent) {
+		t.Error("tokens looked up together have other features")
+	}
+	if slices.Equal(want[:width], want[width:2*width]) {
+		t.Error("every token has the same features")
+	}
+}

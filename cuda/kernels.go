@@ -18,8 +18,8 @@ func (d *Device) Kernels(half bool) (map[string]Func, error) {
 	files := map[string][]string{
 		"qwen4": {"q4_rep", "q4_group_norm", "q4_hc_down_act", "q4_hc_mix", "q4_hc_inject", "q4_gnorm_sig", "q4_ple_gate", "q4_ple_conv",
 			"q4_dequant_w4"},
-		"qsa": {"qsa_idx_query", "qsa_idx_compress", "qsa_idx_tail", "qsa_idx_scores", "qsa_idx_scores_row", "qsa_topk", "qsa_union",
-			"attn_qsa_rows", "attn_qsa_combine"},
+		"qsa": {"qsa_idx_query", "qsa_idx_compress", "qsa_idx_tail", "qsa_idx_scores", "qsa_idx_scores_wide", "qsa_idx_scores_row", "qsa_topk", "qsa_union",
+			"attn_qsa_rows", "attn_qsa_rows_mma", "attn_qsa_combine"},
 		"deltanet": {"delta_conv", "delta_gates", "delta_norm", "delta_rule_smem", "delta_rule_smem4", "delta_gnorm",
 			"delta_qsplit", "delta_attn_gate", "delta_conv_rows", "delta_gates_rows", "delta_norm_rows", "delta_rule_rows",
 			"delta_rule_rows_128", "delta_gnorm_rows"},

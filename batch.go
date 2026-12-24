@@ -43,6 +43,7 @@ type batch struct {
 
 const (
 	tensorTile   = 64       // weight rows a block of the tensor-core kernels
+	tensorTiles  = 4        // tiles of rows a block of the tensor-core attention
 	maxPartials  = 16 << 20 // floats
 	maxPreStream = 4
 )
@@ -345,7 +346,11 @@ func (b *batch) attention(t *gpuAttention, turns [3]cuda.Buf, starts cuda.Buf) {
 		c.rotaryDim/2, pos, c.Eps, 1, 1.0, b.iq, turns[0], turns[1], turns[2], 3*c.Rope.Section[1], 3*c.Rope.Section[2], 1)
 	const threads = 256
 	if full > 0 {
-		s.Launch(b.k["qsa_idx_scores"], cuda.Grid{X: (full + 63) / 64, Y: (m + 31) / 32, Block: threads}, b.iq, t.blocks, c.IndexHeads, n, c.Block,
+		name, grid := "qsa_idx_scores", cuda.Grid{X: (full + 63) / 64, Y: (m + 31) / 32, Block: threads}
+		if m > 32 { // the same bits
+			name, grid = "qsa_idx_scores_wide", cuda.Grid{X: (full + 127) / 128, Y: (m + 63) / 64, Block: threads}
+		}
+		s.Launch(b.k[name], grid, b.iq, t.blocks, c.IndexHeads, n, c.Block,
 			pos, m, float32(1/math.Sqrt(float64(n))), full, b.scores)
 	}
 	words := (full + 32) / 32
@@ -354,6 +359,12 @@ func (b *batch) attention(t *gpuAttention, turns [3]cuda.Buf, starts cuda.Buf) {
 	tile := 1
 	if b.fast {
 		tile = max(1, 16/(c.Heads/c.KVHeads))
+	}
+	// The tensor cores take 8 queries of a tile at a time, and widths that are powers of two.
+	each := c.Heads / c.KVHeads
+	tensor := b.fast && 8%each == 0 && d >= 32 && d&(d-1) == 0
+	if tensor {
+		tile = 8 / each
 	}
 	tiles, room := (m+tile-1)/tile, min(tile*(keep+1), full+1)
 	s.Launch(b.k["qsa_union"], cuda.Grid{X: tiles, Block: threads}, b.chosen, words, m, tile, room, b.entries, b.masks, b.counts)
@@ -367,7 +378,15 @@ func (b *batch) attention(t *gpuAttention, turns [3]cuda.Buf, starts cuda.Buf) {
 			s.Launch(b.k["attn_qsa_combine"], cuda.Grid{X: c.Heads, Y: rows, Block: d}, b.parts, splits, c.Heads, d, b.attnOut.f+at)
 		}
 	}
-	if b.fast {
+	if tensor {
+		blocks := (tiles + tensorTiles - 1) / tensorTiles
+		splits := max(1, min(b.splits(blocks, room), maxPartials/(m*(heads+2*c.Heads))))
+		s.Launch(b.k["attn_qsa_rows_mma"], cuda.Grid{X: c.KVHeads, Y: blocks, Z: splits, Block: 32 * tensorTiles}, b.q, t.keys, t.values, b.table,
+			b.entries, b.masks, b.counts, room, c.Heads, c.KVHeads, d, pos, m, tile, c.Block, float32(1/math.Sqrt(float64(d))), b.attnOut.f, b.parts)
+		if splits > 1 {
+			s.Launch(b.k["attn_qsa_combine"], cuda.Grid{X: c.Heads, Y: m, Block: d}, b.parts, splits, c.Heads, d, b.attnOut.f)
+		}
+	} else if b.fast {
 		attend(0, m, max(1, min(b.splits(tiles, room), maxPartials/(m*(heads+2*c.Heads)))))
 	} else { // as many pieces for each row as a step takes there
 		of := func(row int) int { return b.splits(1, min(keep, (pos+row+1)/c.Block)+1) }
@@ -499,10 +518,7 @@ func (b *batch) grouped(l *gpuLayer) {
 func (b *batch) addPLE(ids []int) {
 	c, s, p, m := b.c, b.gpu.s, b.ple, b.rows
 	streams, table := c.Streams*c.Hidden, b.gpu.m.ple
-	for i, id := range ids {
-		table.lookup(c.word(id))
-		copy(b.found[i*c.PLEDim:][:c.PLEDim], table.found.f)
-	}
+	table.lookup(ids, b.found)
 	s.Upload(b.pleFound, b.found[:m*c.PLEDim])
 	b.mulPlain(p.key, streams, c.PLEDim, b.pleFound, b.pleKey)
 	b.norms(b.pleKey, p.normKey, b.pleKey)

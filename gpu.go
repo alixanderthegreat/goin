@@ -462,6 +462,24 @@ func (q *seq) passes(ctx context.Context, ids []int, want bool) (taken int, err 
 	var once sync.Once
 	var all sync.WaitGroup
 	var in, back chan pass // from the card before, and its buffers back to it
+	// The n-gram table is mostly on the disk, and a card would wait for it. So the system hears early what comes next.
+	const early = 4 // batches
+	table := q.parts[0].m.ple
+	var words []int
+	told := 0
+	expect := func(n int) {}
+	if table != nil {
+		words = table.after(q.recent, ids)
+		expect = func(n int) {
+			if first, to := told, min(n, len(ids)); first < to {
+				told = to
+				before := len(words) - len(ids)
+				all.Go(func() {
+					table.expect(words[:before+to], before+first, func() bool { return ctx.Err() != nil })
+				})
+			}
+		}
+	}
 	for i := range q.parts {
 		var out, free chan pass
 		if i+1 < len(q.parts) {
@@ -493,6 +511,7 @@ func (q *seq) passes(ctx context.Context, ids []int, want bool) (taken int, err 
 					q.left.Store(int64(len(ids) - taken))
 					x.ids = ids[taken:min(taken+q.most(), len(ids))]
 					x.want = want && taken+len(x.ids) == len(ids)
+					expect(taken + early*q.rows)
 				}
 				if free != nil {
 					select {
@@ -933,7 +952,7 @@ func (g *gpu) step(id int, want bool, streams []float32) error {
 	for i := range g.layers {
 		l := &g.layers[i]
 		if g.ple != nil && c.PLELayers[0] == g.from+i+1 {
-			g.m.ple.lookup(c.word(id))
+			g.m.ple.lookup([]int{id}, g.m.ple.found.f)
 			g.addPLE()
 		}
 		g.block(l, turns, starts)
