@@ -21,7 +21,7 @@ It reads the original checkpoints from Hugging Face, not GGUF files. If you want
 - **An RTX 30 series card or newer** (Ampere). Pictures, video and Whisper need its tensor cores.
 - **For chat, about 27 GB on the cards**, or 22 GB with `-pixels 0 -talks 1 -size 32768`. It has been run on two 16 GB cards.
   One 24 GB card may do with those smaller settings, but nobody has tried.
-- **For chat, 140 GB of disk**: 114 GB for the checkpoint and 24 GB for the packed copy.
+- **For chat, 66 GB of disk** with the model already packed, or 140 GB to pack it yourself.
 - **Go 1.27**, if you build it yourself. An older Go, from 1.21 on, fetches that by itself.
 
 Whisper, the embedder and the reranker are small: all three together take 3.4 GB of a card, with Whisper large-v3-turbo.
@@ -65,22 +65,24 @@ curl http://127.0.0.1:11435/v1/audio/transcriptions -F model=whisper-small -F fi
 
 ## Chat
 
-**1. Get the model.** 114 GB:
+**1. Get the model**, already packed into the 4-bit form that goes on the cards (24 GB), and the 11 of Qwen's own files that hold a
+large table goin reads from there (42 GB):
+
+```sh
+hf download alixanderthegreat/Qwen4-35B-A3B-goin --local-dir Qwen4-35B-A3B.goin
+hf download Qwen/Qwen4-35B-A3B --include "model-0000?-of-00033.safetensors" --include "model-0001[01]-of-00033.safetensors" --local-dir Qwen4-35B-A3B
+```
+
+Keep the two folders side by side, with these names.
+
+Or pack it yourself, from the whole of Qwen's checkpoint (114 GB). It takes a few minutes, and no card:
 
 ```sh
 hf download Qwen/Qwen4-35B-A3B --local-dir Qwen4-35B-A3B
-```
-
-**2. Pack it**, once. This turns the weights into the 4-bit form that goes on the cards, so that goin needn't do it at every start.
-It takes a few minutes, and no card:
-
-```sh
 goin pack Qwen4-35B-A3B Qwen4-35B-A3B.goin
 ```
 
-Keep the original, beside the packed one: a large table of it is still read from there.
-
-**3. Serve it.** The model has 40 layers, and `-gpus` says how many go on each card:
+**2. Serve it.** The model has 40 layers, and `-gpus` says how many go on each card:
 
 ```sh
 goin serve -gpus 20,20 -model qwen4 Qwen4-35B-A3B.goin
@@ -89,7 +91,7 @@ goin serve -gpus 20,20 -model qwen4 Qwen4-35B-A3B.goin
 It is ready when it says `goin serving on 127.0.0.1:11435`. That line ends with the version or commit it was
 built from, and `/v1/models` gives it as `build`, with each model's folder (`path`) and `cards`.
 
-**4. Ask it something:**
+**3. Ask it something:**
 
 ```sh
 curl http://127.0.0.1:11435/v1/chat/completions -d '{
