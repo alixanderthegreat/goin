@@ -22,11 +22,14 @@ It reads the original checkpoints from Hugging Face, not GGUF files. If you want
 - **For chat, about 27 GB on the cards**, or 22 GB with `-pixels 0 -talks 1 -size 32768`. It has been run on two 16 GB cards.
   One 24 GB card may do with those smaller settings, but nobody has tried.
 - **For chat, 140 GB of disk**: 114 GB for the checkpoint and 24 GB for the packed copy.
-- **Go 1.27**, to build it. An older Go, from 1.21 on, fetches that by itself.
+- **Go 1.27**, if you build it yourself. An older Go, from 1.21 on, fetches that by itself.
 
 Whisper, the embedder and the reranker are small: all three together take 3.4 GB of a card, with Whisper large-v3-turbo.
 
 ## Install
+
+Either download it from the [releases](https://github.com/alixanderthegreat/goin/releases) and unpack it: one file, `goin`, which
+needs nothing but a Linux with glibc. Or build it:
 
 ```sh
 go install github.com/alixanderthegreat/goin@latest
