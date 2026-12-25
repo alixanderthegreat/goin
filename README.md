@@ -210,23 +210,24 @@ It speaks plain HTTP, so keep it on a network you trust, or behind something tha
 ## How fast
 
 On two RTX 5060 Ti with 16 GB each, half the layers on each, as `goin bench` measures it (the median; builds 99d558af3 and
-f25d65e80):
+f27525eec):
 
 | | Qwen4-35B-A3B | Muse Glimmer 1.5 30B |
 |---|---|---|
-| First token after 500 tokens of new text | 0.17 s | 0.27 s |
-| 2,000 | 0.42 s | 0.81 s |
-| 16,000 | 2.2 s | 6.3 s |
+| First word after 500 tokens of new text | 0.17 s | 0.34 s |
+| 2,000 | 0.42 s | 0.89 s |
+| 16,000 | 2.2 s | 6.4 s |
 | 64,000 | 8.4 s | 31 s |
-| The next turn after those 64,000, which reads only what is new | 0.06 s | 0.09 s |
+| The next turn after those 64,000, which reads only what is new | 0.06 s | 0.22 s |
 | Writing a story, tokens a second | 114 | 46 |
-| An explanation | 132 | 50 |
-| A code edit, where more can be guessed | 216 | 220 |
-| JSON, likewise | 207 | 144 |
+| An explanation | 132 | 48 |
+| A code edit, where more can be guessed | 216 | 217 |
+| JSON, likewise | 207 | 153 |
 | A reply while 16,000 tokens are read for someone else | 80 | 33 |
-| And how long those 16,000 take then | 4.1 s | 12.5 s |
+| And how long those 16,000 take then | 4.1 s | 12.6 s |
 
-Both read the same texts, which are about a tenth fewer tokens for Muse Glimmer. Its first word about a picture of 1400x420 comes
+Both read the same texts, which are about a tenth fewer tokens for Muse Glimmer. The first word is of its short thought: it has to say
+first whom that is for. Its first word about a picture of 1400x420 comes
 after 1 second, and about one of 2 megapixels, the most unless you raise `-pixels`, after 3.
 
 To time your own server, or another one that speaks OpenAI's API, while nothing else uses it:
