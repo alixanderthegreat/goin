@@ -91,87 +91,114 @@ func (v value) function() value {
 	return v
 }
 
-// museTools tells the model what it may call, and lists whom it may write to.
-func museTools(all []json.RawMessage) (tools, recipients string, err error) {
-	var about, functions strings.Builder
-	var names []string
-	write := func(name string, f value, deferred bool) {
-		description := ""
-		if d := f.fields["description"]; d.truthy() {
-			if description = d.text; d.kind != '"' {
-				description = d.String()
-			}
+// museCatalog is what the model reads of its tools.
+type museCatalog struct {
+	about, functions strings.Builder
+	names            []string // whom it may write to
+	loose            bool     // whether it has a function without a namespace
+}
+
+// add takes tool i, a function or a namespace of them.
+func (c *museCatalog) add(i int, raw json.RawMessage) error {
+	v, err := parseValue(raw)
+	if err != nil || v.kind != '{' {
+		return fmt.Errorf("tool %d isn't a JSON object", i)
+	}
+	space := v.fields["type"].text == "namespace"
+	if !space {
+		v = v.function()
+	}
+	name := v.fields["name"].text
+	switch {
+	case name == "":
+		return fmt.Errorf("tool %d has no name", i)
+	case space:
+		c.namespace(name, v)
+		return nil
+	}
+	if !c.loose {
+		c.about.WriteString("\n{\"name\": \"\", \"description\": \"\"}")
+		c.names = append(c.names, "[func_name] (e.g., "+name+")")
+	}
+	c.loose = true
+	c.function(name, v, v.fields["defer_loading"].truthy())
+	return nil
+}
+
+// namespace takes one with its functions. A deferred one names them only if some say that they are not deferred and others
+// don't, and then those that do.
+func (c *museCatalog) namespace(name string, v value) {
+	c.names = append(c.names, name+".*")
+	deferred, description := v.fields["defer_loading"].truthy(), v.fields["description"].text
+	if deferred {
+		if description != "" {
+			description += " "
 		}
-		functions.WriteString("\n{\"name\": " + museQuote(name) + `, "description": `)
-		if deferred {
-			functions.WriteString(museQuote(description+" [deferred: use tool_search to load full schema]") + `, "defer_loading": true}`)
+		description += "[deferred: use tool_search to discover functions]"
+	}
+	c.about.WriteString("\n{\"name\": " + museQuote(name) + `, "description": ` + museQuote(description))
+	if deferred {
+		c.about.WriteString(`, "has_deferred_functions": true`)
+	}
+	c.about.WriteString("}")
+
+	var functions, eager []value
+	for _, m := range v.fields["tools"].items {
+		f := m.function()
+		functions = append(functions, f)
+		if f.fields["defer_loading"].kind == 'f' {
+			eager = append(eager, f)
+		}
+	}
+	if deferred {
+		if len(eager) == len(functions) {
 			return
 		}
-		parameters := `{"type": "object", "properties": {}, "additionalProperties": false}`
-		if p := f.fields["parameters"]; p.truthy() {
-			parameters = p.String()
-			if _, ok := p.fields["additionalProperties"]; p.kind == '{' && !ok {
-				parameters = parameters[:len(parameters)-1] + `, "additionalProperties": false}`
-			}
-		}
-		functions.WriteString(museQuote(description) + `, "parameters": ` + museEsc(parameters) + "}")
+		functions = eager
 	}
-	loose := false
+	for _, f := range functions {
+		c.function(name+"."+f.fields["name"].text, f, f.fields["defer_loading"].truthy())
+	}
+}
+
+// function writes one's schema, or only its description if it is deferred.
+func (c *museCatalog) function(name string, f value, deferred bool) {
+	description := ""
+	if d := f.fields["description"]; d.truthy() {
+		if description = d.text; d.kind != '"' {
+			description = d.String()
+		}
+	}
+	c.functions.WriteString("\n{\"name\": " + museQuote(name) + `, "description": `)
+	if deferred {
+		c.functions.WriteString(museQuote(description+" [deferred: use tool_search to load full schema]") + `, "defer_loading": true}`)
+		return
+	}
+	parameters := `{"type": "object", "properties": {}, "additionalProperties": false}`
+	if p := f.fields["parameters"]; p.truthy() {
+		parameters = p.String()
+		if _, ok := p.fields["additionalProperties"]; p.kind == '{' && !ok {
+			parameters = parameters[:len(parameters)-1] + `, "additionalProperties": false}`
+		}
+	}
+	c.functions.WriteString(museQuote(description) + `, "parameters": ` + museEsc(parameters) + "}")
+}
+
+// museTools tells the model what it may call, and lists whom it may write to.
+func museTools(all []json.RawMessage) (tools, recipients string, err error) {
+	var c museCatalog
 	for i, raw := range all {
-		v, err := parseValue(raw)
-		if err != nil || v.kind != '{' {
-			return "", "", fmt.Errorf("tool %d isn't a JSON object", i)
-		}
-		named := v
-		if v.fields["type"].text != "namespace" {
-			named = v.function()
-		}
-		name := named.fields["name"].text
-		if name == "" {
-			return "", "", fmt.Errorf("tool %d has no name", i)
-		}
-		if v.fields["type"].text != "namespace" {
-			if !loose {
-				about.WriteString("\n{\"name\": \"\", \"description\": \"\"}")
-				names = append(names, "[func_name] (e.g., "+name+")")
-			}
-			loose = true
-			write(name, named, named.fields["defer_loading"].truthy())
-			continue
-		}
-		// A deferred namespace names its functions only if some of them say that they are not deferred, and then those.
-		names = append(names, name+".*")
-		deferred, some, none := v.fields["defer_loading"].truthy(), false, false
-		for _, m := range v.fields["tools"].items {
-			no := m.function().fields["defer_loading"].kind == 'f'
-			some, none = some || !no, none || no
-		}
-		description := v.fields["description"].text
-		if deferred {
-			if description != "" {
-				description += " "
-			}
-			description += "[deferred: use tool_search to discover functions]"
-		}
-		about.WriteString("\n{\"name\": " + museQuote(name) + `, "description": ` + museQuote(description))
-		if deferred {
-			about.WriteString(`, "has_deferred_functions": true`)
-		}
-		about.WriteString("}")
-		for _, m := range v.fields["tools"].items {
-			f := m.function()
-			if eager := some && none && f.fields["defer_loading"].kind == 'f'; !deferred || eager {
-				write(name+"."+f.fields["name"].text, f, !deferred && f.fields["defer_loading"].truthy())
-			}
+		if err := c.add(i, raw); err != nil {
+			return "", "", err
 		}
 	}
 	recipients = museRecipients
 	to := []string{`"self"`, `"commentary"`}
 	if len(all) > 0 {
-		tools = museToolsHead + about.String() + "\n// Function schemas" + functions.String() + museToolsTail
+		tools = museToolsHead + c.about.String() + "\n// Function schemas" + c.functions.String() + museToolsTail
 		recipients += museRecipientTool
-		slices.Sort(names)
-		for _, name := range slices.Compact(names) {
+		slices.Sort(c.names)
+		for _, name := range slices.Compact(c.names) {
 			to = append(to, `"`+museHead(name)+`"`)
 		}
 	}
