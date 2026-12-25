@@ -60,10 +60,6 @@ __device__ __forceinline__ float half_at(unsigned int bits) {
     return __half2float(*reinterpret_cast<const __half*>(&h));
 }
 
-__device__ __forceinline__ float cached(const void* p, long i, int half) {
-    return half ? __half2float(static_cast<const __half*>(p)[i]) : static_cast<const float*>(p)[i];
-}
-
 __device__ __forceinline__ void cache(void* p, long i, float v, int half) {
     if (half)
         static_cast<__half*>(p)[i] = __float2half_rn(v);
@@ -290,15 +286,182 @@ __global__ void muse_heads(float* in, void* keys, void* values, const int* __res
     cache(values, at, in[(2 * heads + h - heads + kv) * dim + id], half);
 }
 
-// A block takes one page of keys (blockIdx.x, from page first on), with the queries that share them (blockIdx.z) of one token
-// (blockIdx.y). scores is [rows][heads][pages * 64], and what a token must not see gets -inf.
-__global__ void muse_scores(const float* __restrict__ in, const void* __restrict__ keys, const int* __restrict__ table, float* __restrict__ scores,
-                            int heads, int kv, int dim, int pos, int first, int window, float scale, int half) {
+// What tokens find in the cache, on the f16 tensor cores of an Ampere card or a newer one. A block takes STRETCH pages of the cache
+// (blockIdx.x, from page first on, a multiple of STRETCH), 4 tokens (blockIdx.y) and one head of keys (blockIdx.z) with the queries that
+// share it, a token a warp. It goes page by page, and keeps for each query the highest score so far, and by that the sum of the weights
+// and the weighted sum of the values, which go to ends[stretch][row][head] and parts[stretch][row][head]. A page that a token must not
+// see changes nothing, so its bits don't depend on the batch.
+// Grid: (stretches, ceil(rows / 4), kv), 128 threads.
+#define STRETCH 16
+#define QUERIES 64                // of 4 tokens
+#define HALVES (MAX_DIM + 8)      // a staged row, with padding that spreads the loads over the banks
+#define LOWEST (-3.402823466e+38f) // finite, as what is taken from itself must give 0
+
+__device__ __forceinline__ void load4_turned(unsigned int (&r)[4], unsigned int at) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(at));
+}
+
+__device__ __forceinline__ void mma_half(float (&c)[4], const unsigned int (&a)[4], unsigned int b0, unsigned int b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ unsigned int two_halves(float a, float b) {
+    const __half2 h = __floats2half2_rn(a, b);
+    return *reinterpret_cast<const unsigned int*>(&h);
+}
+
+// The keys or values of one page and head, zeros where there is nothing yet: only the first count tokens of the page are there.
+__device__ __forceinline__ void stage_page(__half* to, const __half* from, int kv, int dim, int count, int id) {
+#pragma unroll
+    for (int n = id; n < PAGE * MAX_DIM / 8; n += 128) {
+        const int s = n / (MAX_DIM / 8), d = n % (MAX_DIM / 8) * 8;
+        if (d >= dim) continue;
+        uint4 v = make_uint4(0, 0, 0, 0);
+        if (s < count) v = *reinterpret_cast<const uint4*>(from + (long)s * kv * dim + d);
+        *reinterpret_cast<uint4*>(to + s * HALVES + d) = v;
+    }
+}
+
+__global__ void __launch_bounds__(128) muse_attend(const float* __restrict__ in, const __half* __restrict__ keys, const __half* __restrict__ values,
+                                                   const int* __restrict__ table, float* __restrict__ parts, float2* __restrict__ ends, int heads,
+                                                   int kv, int dim, int pos, int rows, int first, int window, float scale) {
+    __shared__ __align__(16) __half sq[QUERIES * HALVES], sc[PAGE * HALVES];
+    const int id = threadIdx.x, warp = id >> 5, lane = id & 31, r = lane >> 2, t = lane & 3, group = heads / kv;
+    const int row0 = blockIdx.y * 4, row = row0 + warp, now = pos + row, there = pos + rows;
+    const bool real = row < rows;
+#pragma unroll
+    for (int n = id; n < QUERIES * MAX_DIM / 4; n += 128) {
+        const int q = n / (MAX_DIM / 4), d = n % (MAX_DIM / 4) * 4, m = row0 + q / MAX_GROUP, h = q % MAX_GROUP;
+        if (d >= dim) continue;
+        float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (m < rows && h < group) v = *reinterpret_cast<const float4*>(in + ((long)m * 2 * (heads + kv) + blockIdx.z * group + h) * dim + d);
+        *reinterpret_cast<uint2*>(sq + q * HALVES + d) = make_uint2(two_halves(v.x, v.y), two_halves(v.z, v.w));
+    }
+    float most[2] = {LOWEST, LOWEST}, total[2] = {0.f, 0.f}, sum[MAX_DIM / 8][4]; // of rows r and r + 8
+#pragma unroll
+    for (int j = 0; j < MAX_DIM / 8; j++)
+#pragma unroll
+        for (int e = 0; e < 4; e++) sum[j][e] = 0.f;
+    const unsigned int q0 = shared_at(sq + (warp * MAX_GROUP + (lane & 15)) * HALVES + (lane >> 4) * 8);
+    const unsigned int k0 = shared_at(sc + ((lane >> 4) * 8 + (lane & 7)) * HALVES + (lane >> 3 & 1) * 8);
+    const unsigned int v0 = shared_at(sc + (lane & 15) * HALVES + (lane >> 4) * 8);
+    int from = first + blockIdx.x * STRETCH;
+    const int to = min(from + STRETCH, ((min(row0 + 4, rows) - 1 + pos) >> 6) + 1);
+    if (window) from = max(from, max(0, pos + row0 - window + 1) >> 6);
+    for (int page = from; page < to; page++) {
+        const long at = (long)table[page] * PAGE * kv * dim + blockIdx.z * dim;
+        const int start = page * PAGE;
+        __syncthreads();
+        stage_page(sc, keys + at, kv, dim, there - start, id);
+        __syncthreads();
+        float c[PAGE / 8][4];
+#pragma unroll
+        for (int j = 0; j < PAGE / 8; j++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) c[j][e] = 0.f;
+        if (real) {
+#pragma unroll
+            for (int k = 0; k < MAX_DIM; k += 16) {
+                if (k >= dim) break;
+                unsigned int a[4], b[4];
+                load4(a, q0 + k * 2);
+#pragma unroll
+                for (int j = 0; j < PAGE / 8; j += 2) {
+                    load4(b, k0 + (j * 8 * HALVES + k) * 2);
+                    mma_half(c[j], a, b[0], b[1]);
+                    mma_half(c[j + 1], a, b[2], b[3]);
+                }
+            }
+        }
+        __syncthreads();
+        stage_page(sc, values + at, kv, dim, there - start, id);
+        __syncthreads();
+        if (!real) continue;
+        float high[2] = {most[0], most[1]};
+#pragma unroll
+        for (int j = 0; j < PAGE / 8; j++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                const int key = start + j * 8 + 2 * t + (e & 1);
+                c[j][e] = key <= now && (window == 0 || key > now - window) ? c[j][e] * scale : NOTHING;
+                high[e >> 1] = fmaxf(high[e >> 1], c[j][e]);
+            }
+#pragma unroll
+        for (int i = 0; i < 2; i++) {
+            high[i] = fmaxf(high[i], __shfl_xor_sync(0xffffffffu, high[i], 1));
+            high[i] = fmaxf(high[i], __shfl_xor_sync(0xffffffffu, high[i], 2));
+            const float fade = expf(most[i] - high[i]);
+            most[i] = high[i];
+            total[i] *= fade;
+#pragma unroll
+            for (int j = 0; j < MAX_DIM / 8; j++) sum[j][2 * i] *= fade, sum[j][2 * i + 1] *= fade;
+            float add = 0.f;
+#pragma unroll
+            for (int j = 0; j < PAGE / 8; j++)
+#pragma unroll
+                for (int e = 2 * i; e < 2 * i + 2; e++) add += c[j][e] = expf(c[j][e] - high[i]);
+            add += __shfl_xor_sync(0xffffffffu, add, 1);
+            add += __shfl_xor_sync(0xffffffffu, add, 2);
+            total[i] += add;
+        }
+#pragma unroll
+        for (int k = 0; k < PAGE; k += 16) { // the scores lie in the threads just as the weights must
+            const int j = k / 8;
+            const unsigned int a[4] = {two_halves(c[j][0], c[j][1]), two_halves(c[j][2], c[j][3]), two_halves(c[j + 1][0], c[j + 1][1]),
+                                       two_halves(c[j + 1][2], c[j + 1][3])};
+#pragma unroll
+            for (int d = 0; d < MAX_DIM / 8; d += 2) {
+                if (d * 8 >= dim) break;
+                unsigned int b[4];
+                load4_turned(b, v0 + (k * HALVES + d * 8) * 2);
+                mma_half(sum[d], a, b[0], b[1]);
+                mma_half(sum[d + 1], a, b[2], b[3]);
+            }
+        }
+    }
+    if (!real) return;
+    const long out = ((long)blockIdx.x * rows + row) * heads + blockIdx.z * group + r;
+#pragma unroll
+    for (int i = 0; i < 2; i++) {
+        if (r + 8 * i >= group) continue;
+        if (t == 0) ends[out + 8 * i] = make_float2(most[i], total[i]);
+#pragma unroll
+        for (int j = 0; j < MAX_DIM / 8; j++) {
+            if (j * 8 >= dim) break;
+            *reinterpret_cast<float2*>(parts + (out + 8 * i) * dim + j * 8 + 2 * t) = make_float2(sum[j][2 * i], sum[j][2 * i + 1]);
+        }
+    }
+}
+
+// The stretches together, times the sigmoid of the gate.
+__global__ void muse_join(const float* __restrict__ parts, const float2* __restrict__ ends, const float* __restrict__ in, float* __restrict__ y,
+                          int stretches, int heads, int kv, int dim, int rows) {
+    const int n = heads * dim;
+    const long i = (long)blockIdx.x * blockDim.x + threadIdx.x, all = (long)n * rows;
+    if (i >= all) return;
+    float most = LOWEST, total = 0.f, sum = 0.f;
+    for (int s = 0; s < stretches; s++) most = fmaxf(most, ends[s * (all / dim) + i / dim].x);
+    for (int s = 0; s < stretches; s++) {
+        const float2 end = ends[s * (all / dim) + i / dim];
+        const float by = expf(end.x - most);
+        total = fmaf(end.y, by, total);
+        sum = fmaf(parts[s * all + i], by, sum);
+    }
+    y[i] = sum / total / (1.f + expf(-in[i / n * 2 * (heads + kv) * dim + n + i % n]));
+}
+
+// The next three do the same in f32, with a cache in f32, to compare with the CPU. A block takes one page of keys (blockIdx.x, from page
+// first on), with the queries that share them (blockIdx.z) of one token (blockIdx.y). scores is [rows][heads][pages * 64], and what a
+// token must not see gets -inf.
+__global__ void muse_scores(const float* __restrict__ in, const float* __restrict__ keys, const int* __restrict__ table, float* __restrict__ scores,
+                            int heads, int kv, int dim, int pos, int first, int window, float scale) {
     __shared__ float key[PAGE * MAX_DIM], query[MAX_GROUP * MAX_DIM];
     const int id = threadIdx.x, group = heads / kv, page = first + blockIdx.x, n = gridDim.x * PAGE;
     const long row = blockIdx.y, from = (long)table[page] * PAGE * kv * dim + blockIdx.z * dim;
     pos += blockIdx.y;
-    for (int i = id; i < PAGE * dim; i += 256) key[i] = cached(keys, from + (long)(i / dim) * kv * dim + i % dim, half);
+    for (int i = id; i < PAGE * dim; i += 256) key[i] = keys[from + (long)(i / dim) * kv * dim + i % dim];
     const float* q = in + row * 2 * (heads + kv) * dim + blockIdx.z * group * dim;
     for (int i = id; i < group * dim; i += 256) query[i] = q[i];
     __syncthreads();
@@ -327,43 +490,21 @@ __global__ void muse_softmax(float* scores, int n) {
     for (int i = id; i < n; i += 256) scores[i] *= sum;
 }
 
-// parts[split][row][head] is the weighted sum of the values in a split's pages (blockIdx.x), of each pages. A page
-// has a sum of its own, and these are added in order, here or in muse_gate: so it makes no difference how many pages a split has.
-__global__ void muse_gather(const float* __restrict__ weights, const void* __restrict__ values, const int* __restrict__ table, float* __restrict__ parts,
-                            int heads, int kv, int dim, int pos, int first, int window, int each, int pages, int half) {
-    const int id = threadIdx.x, group = heads / kv, n = pages * PAGE, count = (group * dim + 255) / 256, d = id % dim;
-    const long row = blockIdx.y, head = row * heads + blockIdx.z * group;
+// y[row][head] is the weighted sum of the values, times the sigmoid of the gate. A block of dim threads takes one head (blockIdx.x) of
+// one token (blockIdx.y).
+__global__ void muse_gather(const float* __restrict__ weights, const float* __restrict__ values, const int* __restrict__ table,
+                            const float* __restrict__ in, float* __restrict__ y, int heads, int kv, int dim, int pos, int first, int window, int pages) {
+    const int id = threadIdx.x, h = blockIdx.x;
+    const long row = blockIdx.y;
     pos += blockIdx.y;
-    float sum[MAX_GROUP * MAX_DIM / 256] = {0.f};
-    const int from = blockIdx.x * each, to = min(from + each, pages);
-    for (int page = from; page < to; page++) {
-        const long at = (long)table[first + page] * PAGE * kv * dim + blockIdx.z * dim + d;
-        float part[MAX_GROUP * MAX_DIM / 256] = {0.f};
-        for (int s = 0; s < PAGE; s++) {
-            const int key = (first + page) * PAGE + s;
-            if (key > pos || window != 0 && key <= pos - window) continue; // what is there may not even be a number
-            const float v = cached(values, at + (long)s * kv * dim, half);
-            for (int k = 0; k < count; k++) {
-                const int h = (id + k * 256) / dim;
-                if (h < group) part[k] = fmaf(weights[(head + h) * n + page * PAGE + s], v, part[k]);
-            }
-        }
-        for (int k = 0; k < count; k++) sum[k] += part[k];
-    }
-    parts += ((long)blockIdx.x * gridDim.y * heads + head) * dim;
-    for (int k = 0; k < count; k++)
-        if (id + k * 256 < group * dim) parts[id + k * 256] = sum[k];
-}
-
-// The splits together, times the sigmoid of the gate.
-__global__ void muse_gate(const float* __restrict__ parts, const float* __restrict__ in, float* __restrict__ y, int splits, int heads, int kv, int dim,
-                          int rows) {
-    const int n = heads * dim;
-    const long i = (long)blockIdx.x * blockDim.x + threadIdx.x, all = (long)n * rows;
-    if (i >= all) return;
+    weights += (row * heads + h) * pages * PAGE;
+    values += h / (heads / kv) * dim + id;
     float sum = 0.f;
-    for (int s = 0; s < splits; s++) sum += parts[s * all + i];
-    y[i] = sum / (1.f + expf(-in[i / n * 2 * (heads + kv) * dim + n + i % n]));
+    for (int key = max(first * PAGE, window ? pos - window + 1 : 0); key <= pos; key++) {
+        const int page = key >> 6;
+        sum = fmaf(weights[key - first * PAGE], values[((long)table[page] * PAGE + (key & 63)) * kv * dim], sum);
+    }
+    y[(row * heads + h) * dim + id] = sum / (1.f + expf(-in[(row * 2 * (heads + kv) + heads + h) * dim + id]));
 }
 
 // Logits, bent so that none passes cap.

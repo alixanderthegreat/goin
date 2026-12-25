@@ -36,7 +36,9 @@ type museCard struct {
 	table, freq          cuda.Buf
 	x, out, heads, pairs cuda.Buf
 	in, attn, inner      museVec
-	scores, sums, logits cuda.Buf
+	parts, ends          cuda.Buf // of what the tokens find, by stretches of the cache
+	scores               cuda.Buf // only with exact set
+	logits               cuda.Buf
 	last                 bool // whether it has the head
 }
 
@@ -61,12 +63,11 @@ type museCardLayer struct {
 }
 
 const (
-	museScores = 1 << 26 // the most scores of a batch: over long texts batches are shorter
-	museFew    = 8       // from so many tokens on, products go to the tensor cores
+	museScores  = 1 << 26 // the most scores of a batch, with exact set
+	museParts   = 1 << 14 // the most stretches, over all tokens of a batch
+	museStretch = 16      // pages, as in muse.cu
+	museFew     = 8       // from so many tokens on, products go to the tensor cores
 )
-
-// museSums is the most pages, over all tokens of a batch, whose values are summed side by side. A test changes it.
-var museSums = 1 << 12
 
 // newMuseCards copies m to the cards, layers[i] of its layers to cards[i], with room for size tokens, which it reads
 // rows at a time.
@@ -163,7 +164,13 @@ func (g *museCard) upload(from, to, size, rows int) {
 	}
 	g.x, g.out, g.heads, g.pairs = g.alloc(rows*c.Hidden), g.alloc(rows*c.Hidden), g.alloc(rows*2*(heads+shared)), g.alloc(rows*2*c.Inner)
 	g.in, g.attn, g.inner = g.vec(rows, c.Hidden), g.vec(rows, heads), g.vec(rows, c.Inner)
-	g.scores, g.sums = g.alloc(max(c.Heads*size, min(rows*c.Heads*size, museScores))), g.alloc(max(museSums, rows)*heads)
+	if g.exact {
+		g.scores = g.alloc(max(c.Heads*size, min(rows*c.Heads*size, museScores)))
+		return
+	}
+	stretches := (size/pageTokens + museStretch - 1) / museStretch
+	parts := max(stretches, min(rows*stretches, museParts))
+	g.parts, g.ends = g.alloc(parts*heads), g.alloc(2*parts*c.Heads)
 }
 
 func (g *museCard) alloc(values int) cuda.Buf {
@@ -263,21 +270,26 @@ func (g *museCard) attend(l *museCardLayer, pos, n int) {
 	c, s, d, half := g.m.c, g.s, g.m.c.HeadDim, btoi(!g.exact)
 	s.Launch(g.k["muse_heads"], cuda.Grid{X: c.Heads + c.KVHeads, Y: n, Block: d}, g.heads, l.keys, l.values, g.table, g.freq,
 		c.Heads, c.KVHeads, d, pos, float32(c.Eps), float32(c.QueryScale), btoi(l.turns), half)
-	first := 0
+	first, scale := 0, float32(1/math.Sqrt(float64(d)))
 	if l.window > 0 {
-		first = max(0, pos-l.window+1) / pageTokens &^ 3 // as muse_softmax wants it
+		first = max(0, pos-l.window+1) / pageTokens
 	}
-	pages := (pos+n-1)/pageTokens + 1 - first
-	splits, each := pages, 1
-	if n*pages > museSums {
-		splits, each = 1, pages // a token has a block to itself
+	pages := (pos+n-1)/pageTokens + 1
+	if !g.exact {
+		first = first / museStretch * museStretch // the same stretches in any batch
+		stretches := (pages - first + museStretch - 1) / museStretch
+		s.Launch(g.k["muse_attend"], cuda.Grid{X: stretches, Y: (n + 3) / 4, Z: c.KVHeads, Block: 128}, g.heads, l.keys, l.values, g.table,
+			g.parts, g.ends, c.Heads, c.KVHeads, d, pos, n, first, l.window, scale)
+		s.Launch(g.k["muse_join"], cuda.Over(n*c.Heads*d, 256), g.parts, g.ends, g.heads, g.attn.f, stretches, c.Heads, c.KVHeads, d, n)
+		return
 	}
+	first &^= 3 // as muse_softmax wants it
+	pages -= first
 	s.Launch(g.k["muse_scores"], cuda.Grid{X: pages, Y: n, Z: c.KVHeads, Block: 256}, g.heads, l.keys, g.table, g.scores,
-		c.Heads, c.KVHeads, d, pos, first, l.window, float32(1/math.Sqrt(float64(d))), half)
+		c.Heads, c.KVHeads, d, pos, first, l.window, scale)
 	s.Launch(g.k["muse_softmax"], cuda.Grid{X: n * c.Heads, Block: 256}, g.scores, pages*pageTokens)
-	s.Launch(g.k["muse_gather"], cuda.Grid{X: splits, Y: n, Z: c.KVHeads, Block: 256}, g.scores, l.values, g.table, g.sums,
-		c.Heads, c.KVHeads, d, pos, first, l.window, each, pages, half)
-	s.Launch(g.k["muse_gate"], cuda.Over(n*c.Heads*d, 256), g.sums, g.heads, g.attn.f, splits, c.Heads, c.KVHeads, d, n)
+	s.Launch(g.k["muse_gather"], cuda.Grid{X: c.Heads, Y: n, Block: d}, g.scores, l.values, g.table, g.heads, g.attn.f,
+		c.Heads, c.KVHeads, d, pos, first, l.window, pages)
 }
 
 // step feeds one token. It gives the next token's logits if asked to, in a slice the next step reuses.
@@ -299,7 +311,12 @@ func (a *museCards) feed(ids []int, want bool) ([]float32, error) {
 	}
 	for len(ids) > 0 {
 		n := min(a.rows, len(ids))
-		n = max(1, min(n, museScores/(c.Heads*pagesOf(a.pos+n)*pageTokens)))
+		pages := pagesOf(a.pos + n)
+		if a.parts[0].exact {
+			n = max(1, min(n, museScores/(c.Heads*pages*pageTokens)))
+		} else {
+			n = max(1, min(n, museParts/((pages+museStretch-1)/museStretch)))
+		}
 		if err := a.run(ids[:n], want && n == len(ids)); err != nil {
 			return nil, err
 		}
