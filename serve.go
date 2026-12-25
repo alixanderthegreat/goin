@@ -29,7 +29,7 @@ type server struct {
 	t        *tokenizer
 	format   format
 	talks    *talks
-	pixels   int        // the most in a picture, or 0 if it takes none
+	eyes     eyes       // nil if it takes no pictures
 	failed   chan error // the engine's first error: what it holds after that can't be trusted
 	log      *log.Logger
 	closers  []func() error // give the cards back, in the order the models were loaded
@@ -210,7 +210,7 @@ func (s *server) prepare(body io.Reader) (*order, error) {
 		}
 	}
 	var err error
-	q.pixels = s.pixels
+	q.eyes = s.eyes
 	if q.ids, q.system, err = s.format.prompt(&q.chat); err != nil {
 		return nil, badRequest("%v", err)
 	}

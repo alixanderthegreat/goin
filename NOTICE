@@ -17,13 +17,20 @@ their lines there:
 - Both: deltanet.cu, gemv_w4f32.cu, moe.cu and moe_rows.cu, mostly Francis Townsend-Merino's; gemm_f16_tc80.cu, mostly
   alixanderthegreat's.
 
-They are unchanged but for qwen4_rows.cu, where one thread takes each double division. vision.cu, speech.cu, check.cu, mix.cu,
+They are unchanged but for qwen4_rows.cu, where one thread takes each double division, and attn_fused_vit.cu, which also has heads of 96. vision.cu, speech.cu, check.cu, mix.cu,
 long.cu, muse.cu and dflash.cu were written for goin; mix.cu and long.cu do in another way what kernels of qwen4_rows.cu, qsa.cu and deltanet.cu do. So was
 encoder.cu but for its attention, which is the fork's tower_attn_seg.cu, changed: mostly alixanderthegreat's, in part Francis
 Townsend-Merino's.
 
 gpu.go, gpus.go and upload.go follow the fork's Qwen4 engine for CUDA, and the check for silence in sound.go follows
 goinfer's. Both are mostly alixanderthegreat's, and build on goinfer. whisper.go follows goinfer's Whisper engine, by both.
+
+muse.go, muse_text.go and muse_vision.go follow Muse Glimmer in the same transformers release (src/transformers/models/muse_glimmer),
+Copyright 2026 the HuggingFace Team, Apache License 2.0, and what is different in 1.5,
+and the order of equally good sizes, follow examples/models/muse-glimmer of github.com/pytorch/executorch, Copyright (c) Meta Platforms, Inc.
+and affiliates, BSD License. testdata/muse, muse-int4 and muse-pictures were made with transformers by tools/muse_fixtures.py and
+tools/muse_vision_fixtures.py. testdata/muse-text was made with the tokenizer.json and chat_template.jinja of the Muse-Glimmer-1.5-30B-INT4
+checkpoint, by Meta, Apache License 2.0, by tools/muse_text_fixtures.py, and holds the first 3000 tokens of its vocabulary.
 
 dflash.go follows dflash/model.py of github.com/z-lab/dflash, Copyright (c) 2026 Z Lab, MIT License, which also made the answers in testdata/muse-draft
 (tools/dflash_fixtures.py).

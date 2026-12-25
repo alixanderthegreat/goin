@@ -117,7 +117,7 @@ func TestResize(t *testing.T) {
 	for name, want := range readPictures(t).Resized {
 		var h, w, toH, toW int
 		fmt.Sscan(name, &h, &w, &toH, &toW)
-		got, off := resize(paint(h, w), w, h, toW, toH), 0
+		got, off := resize(paint(h, w), w, h, toW, toH, cubic), 0
 		if len(got) != len(want) {
 			t.Fatalf("%s: %d values, want %d", name, len(got), len(want))
 		}
@@ -198,8 +198,8 @@ func TestPicturePrompt(t *testing.T) {
 	one := dataURL(t, m)
 	m.Pix[0] = 9
 	two := dataURL(t, m)
-	ask := func(s string, pixels int) (*chat, []int, error) {
-		c := &chat{pixels: pixels}
+	ask := func(s string, e eyes) (*chat, []int, error) {
+		c := &chat{eyes: e}
 		s = strings.NewReplacer("ONE", `{"type":"image_url","image_url":{"url":"`+one+`"}}`, "TWO", `{"type":"image_url","image_url":"`+two+`"}`).Replace(s)
 		if err := json.Unmarshal([]byte(`{"messages":[`+s+`]}`), c); err != nil {
 			t.Fatal(err)
@@ -208,7 +208,7 @@ func TestPicturePrompt(t *testing.T) {
 		return c, ids, err
 	}
 	const said = `{"role":"user","content":[{"type":"text","text":"a"},ONE,"b",TWO,ONE]},{"role":"assistant","content":[" x ",ONE," y "]},{"role":"assistant","content":[" ",ONE," z "]},{"role":"assistant","content":[" z ",ONE," "]},{"role":"tool","content":[TWO]}`
-	c, ids, err := ask(said, 1<<21)
+	c, ids, err := ask(said, qwenEyes(1<<21))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -246,7 +246,7 @@ func TestPicturePrompt(t *testing.T) {
 	if !strings.Contains(text.String(), want) {
 		t.Errorf("the prompt is %q, want it to have %q", text.String(), want)
 	}
-	if _, _, err := ask(said, 0); err == nil {
+	if _, _, err := ask(said, nil); err == nil {
 		t.Error("a picture was taken where there can be none")
 	}
 }

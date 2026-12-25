@@ -142,7 +142,7 @@ func TestVideoPrompt(t *testing.T) {
 		for i := range x.Frames {
 			urls = append(urls, flat(t, 64, 32, uint8(5*i)))
 		}
-		c := &chat{pixels: 1 << 18}
+		c := &chat{eyes: qwenEyes(1 << 18)}
 		body := `{"messages":[{"role":"user","content":[{"type":"text","text":"a "},{"type":"video","video":` + quoted(urls) +
 			`,"fps":` + strconv.FormatFloat(x.Rate, 'g', -1, 64) + `},{"type":"text","text":" b"}]}]}`
 		if err := json.Unmarshal([]byte(body), c); err != nil {
@@ -225,7 +225,7 @@ func TestServeVideo(t *testing.T) {
 	if status, body := ask(`{"type":"video","video":` + two + `}`); status != 400 || !strings.Contains(body, "no pictures") {
 		t.Errorf("without a tower: status %d: %s", status, body)
 	}
-	s.pixels = 1 << 18
+	s.eyes = qwenEyes(1 << 18)
 	if status, body := ask(`{"type":"video","video":` + two + `,"fps":null}`); status != 200 || len(e.shown) != 1 {
 		t.Errorf("status %d, %d pictures: %s", status, len(e.shown), body)
 	}

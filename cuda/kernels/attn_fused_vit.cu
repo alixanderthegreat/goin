@@ -214,3 +214,10 @@ extern "C" __global__ void attn_vit_hd72_bm128(const float* __restrict__ q, cons
                                                int M, float* __restrict__ ctx) {
     attn_vit_impl<80, 72, 128>(q, kc, vc, nH, nKV, scale, M, ctx);
 }
+
+// Muse Glimmer's tower, whose heads need no padding. goin's.
+extern "C" __global__ void attn_vit_hd96_bm128(const float* __restrict__ q, const float* __restrict__ kc,
+                                               const float* __restrict__ vc, int nH, int nKV, float scale,
+                                               int M, float* __restrict__ ctx) {
+    attn_vit_impl<96, 96, 128>(q, kc, vc, nH, nKV, scale, M, ctx);
+}

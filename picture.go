@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
@@ -34,9 +35,36 @@ const (
 type picture struct {
 	id         int // its first token's
 	rows, cols int
+	lens       lens
 	rgb        []uint8
 	second     []uint8   // a video's later frame of the two, or nil
 	vectors    []float32 // what its tokens are to the model, once the tower has seen it
+}
+
+// lens is how a model's tower takes a picture apart.
+type lens struct {
+	patch  int  // pixels on a side of a patch
+	token  int  // patches on a side of a token
+	raster bool // the patches go row by row, and not token by token
+}
+
+func (l lens) line() int   { return l.patch * l.token }
+func (l lens) values() int { return 3 * l.patch * l.patch }
+
+var qwenLens = lens{patch: patchSide, token: tokenSide}
+
+// eyes make pictures of what a chat has, as a model wants them.
+type eyes interface {
+	picture(url string) (*picture, error)
+	video(frames []string, rate float64) (*video, error)
+}
+
+// qwenEyes is the most pixels in a picture, or in a video's frame.
+type qwenEyes int
+
+func (e qwenEyes) picture(url string) (*picture, error) { return readPicture(url, int(e)) }
+func (e qwenEyes) video(frames []string, rate float64) (*video, error) {
+	return readVideo(frames, rate, int(e))
 }
 
 // Every picture has token ids of its own, made from what is in it: firstPicture or firstFrames, bits of a hash, and the
@@ -51,6 +79,10 @@ func newPicture(rgb []uint8, rows, cols int) *picture { return newFrames(rgb, ni
 
 // newFrames makes a picture of two frames of a video, or of an image if there is no second.
 func newFrames(rgb, second []uint8, rows, cols int) *picture {
+	return qwenLens.frames(rgb, second, rows, cols)
+}
+
+func (l lens) frames(rgb, second []uint8, rows, cols int) *picture {
 	h, first := sha256.New(), firstPicture
 	if second != nil {
 		first = firstFrames
@@ -59,7 +91,7 @@ func newFrames(rgb, second []uint8, rows, cols int) *picture {
 	h.Write(rgb)
 	h.Write(second)
 	bits := int(binary.LittleEndian.Uint64(h.Sum(nil)) % (1 << 61))
-	return &picture{id: first + bits/pictureTokens*pictureTokens, rows: rows, cols: cols, rgb: rgb, second: second}
+	return &picture{id: first + bits/pictureTokens*pictureTokens, rows: rows, cols: cols, lens: l, rgb: rgb, second: second}
 }
 
 // pictures are those of a prompt, by their first token's id.
@@ -72,6 +104,23 @@ func (a pictures) of(id int) (*picture, int) {
 	}
 	at := id % pictureTokens
 	return a[id-at], at
+}
+
+// look has see make the vectors of the pictures among ids that have none yet.
+func (a pictures) look(ctx context.Context, ids []int, see func(*picture) error) error {
+	for _, id := range ids {
+		p, _ := a.of(id)
+		if p == nil || p.vectors != nil {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := see(p); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // spot is where a token is for the rotations: a time, a row and a column. Text goes on by one in all three. A picture's
@@ -111,7 +160,7 @@ func readPicture(url string, most int) (*picture, error) {
 		return nil, err
 	}
 	rows, cols := fit(h, w, most)
-	return newPicture(resize(rgb, w, h, cols*tokenLine, rows*tokenLine), rows, cols), nil
+	return newPicture(resize(rgb, w, h, cols*tokenLine, rows*tokenLine, cubic), rows, cols), nil
 }
 
 // readImage gives the pixels of a data URL.
@@ -173,20 +222,38 @@ type taps struct {
 	w    []float32
 }
 
-// tapsFor is a cubic filter, which spans more pixels the more a line shrinks.
-func tapsFor(n, to int) []taps {
+// filter weighs a pixel by how far it is from the middle of the new one. It is 0 from reach on.
+type filter struct {
+	reach float64
+	at    func(d float64) float64
+}
+
+var cubic = filter{2, func(d float64) float64 {
+	if d < 1 {
+		return (1.5*d-2.5)*d*d + 1
+	}
+	return ((-0.5*d+2.5)*d-4)*d + 2
+}}
+
+var lanczos = filter{3, func(d float64) float64 {
+	if d == 0 {
+		return 1
+	}
+	x := math.Pi * d
+	return math.Sin(x) / x * math.Sin(x/3) / (x / 3)
+}}
+
+// tapsFor spans more pixels the more a line shrinks.
+func tapsFor(n, to int, f filter) []taps {
 	all, step := make([]taps, to), float64(n)/float64(to)
 	wide := max(step, 1)
 	for i := range all {
 		at := (float64(i) + 0.5) * step
-		from, end := max(0, int(at-2*wide+0.5)), min(n, int(at+2*wide+0.5))
+		from, end := max(0, int(at-f.reach*wide+0.5)), min(n, int(at+f.reach*wide+0.5))
 		w, sum := make([]float64, end-from), 0.0
 		for j := range w {
-			switch d := math.Abs((float64(from+j) + 0.5 - at) / wide); {
-			case d < 1:
-				w[j] = (1.5*d-2.5)*d*d + 1
-			case d < 2:
-				w[j] = ((-0.5*d+2.5)*d-4)*d + 2
+			if d := math.Abs((float64(from+j) + 0.5 - at) / wide); d < f.reach {
+				w[j] = f.at(d)
 			}
 			sum += w[j]
 		}
@@ -201,9 +268,9 @@ func tapsFor(n, to int) []taps {
 func toByte(x float32) uint8 { return uint8(min(max(x, 0), 255) + 0.5) }
 
 // resize scales an RGB image, first its rows and then its columns, as Pillow and torch do.
-func resize(rgb []uint8, w, h, toW, toH int) []uint8 {
+func resize(rgb []uint8, w, h, toW, toH int, f filter) []uint8 {
 	if toW != w {
-		out, all := make([]uint8, 3*toW*h), tapsFor(w, toW)
+		out, all := make([]uint8, 3*toW*h), tapsFor(w, toW, f)
 		par(h, func(y int) {
 			row, to := rgb[3*w*y:][:3*w], out[3*toW*y:][:3*toW]
 			for x, t := range all {
@@ -220,7 +287,7 @@ func resize(rgb []uint8, w, h, toW, toH int) []uint8 {
 		rgb, w = out, toW
 	}
 	if toH != h {
-		out, all := make([]uint8, 3*w*toH), tapsFor(h, toH)
+		out, all := make([]uint8, 3*w*toH), tapsFor(h, toH, f)
 		par(toH, func(y int) {
 			sum, t := make([]float32, 3*w), all[y]
 			for j, k := range t.w {
@@ -238,26 +305,30 @@ func resize(rgb []uint8, w, h, toW, toH int) []uint8 {
 }
 
 // patches is how many the tower sees.
-func (p *picture) patches() int { return p.rows * p.cols * tokenSide * tokenSide }
+func (p *picture) patches() int { return p.rows * p.cols * p.lens.token * p.lens.token }
 
-// patch gives the row and column of the tower's i-th patch: they go token by token.
+// patch gives the row and column of the tower's i-th patch.
 func (p *picture) patch(i int) (row, col int) {
-	const each = tokenSide * tokenSide
-	token, in := i/each, i%each
-	return token/p.cols*tokenSide + in/tokenSide, token%p.cols*tokenSide + in%tokenSide
+	side := p.lens.token
+	if p.lens.raster {
+		return i / (p.cols * side), i % (p.cols * side)
+	}
+	token, in := i/(side*side), i%(side*side)
+	return token/p.cols*side + in/side, token%p.cols*side + in%side
 }
 
 // values gives the patches' pixels in a frame, from -1 to 1: a patch's reds, then its greens and blues.
 func (p *picture) values(rgb []uint8) []float32 {
-	x := make([]float32, p.patches()*patchValues)
-	line := p.cols * tokenSide * patchSide
+	side, each := p.lens.patch, p.lens.values()
+	x := make([]float32, p.patches()*each)
+	line := p.cols * p.lens.line()
 	par(p.patches(), func(i int) {
 		row, col := p.patch(i)
-		to := x[i*patchValues:][:patchValues]
-		for y := range patchSide {
-			from := rgb[3*((row*patchSide+y)*line+col*patchSide):][:3*patchSide]
+		to := x[i*each:][:each]
+		for y := range side {
+			from := rgb[3*((row*side+y)*line+col*side):][:3*side]
 			for j, v := range from {
-				to[(j%3*patchSide+y)*patchSide+j/3] = (float32(v) - 127.5) / 127.5
+				to[(j%3*side+y)*side+j/3] = (float32(v) - 127.5) / 127.5
 			}
 		}
 	})

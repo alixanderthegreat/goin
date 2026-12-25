@@ -16,6 +16,7 @@ type museCards struct {
 	checks int // and in a check
 	paces  paces
 	draft  *draftCards // nil without a drafter
+	tower  *museTower  // on the first card, or nil if it can't see
 }
 
 // museCard is one card's part. The kernels multiply Meta's int4 weights by inputs in int8, as the model was trained to have them.
@@ -111,6 +112,15 @@ func newMuseCards(m *muse, cards, layers []int, size, pool, rows int, exact bool
 		all.parts, from = append(all.parts, g), from+layers[i]
 	}
 	return all, nil
+}
+
+// see lets the sequences take pictures, of up to so many patches.
+func (a *museCards) see(v *museVision, patches int) error {
+	g := a.parts[0]
+	return g.d.Do(func() (err error) {
+		a.tower, err = newMuseTower(g.d, g.s, v, patches)
+		return err
+	})
 }
 
 func (a *museCards) close() (err error) {

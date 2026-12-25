@@ -427,7 +427,7 @@ func TestServePictures(t *testing.T) {
 	if status, body := ask(dataURL(t, m)); status != 400 || !strings.Contains(body, "no pictures") {
 		t.Errorf("without a tower: status %d: %s", status, body)
 	}
-	s.pixels = 1 << 18
+	s.eyes = qwenEyes(1 << 18)
 	if status, body := ask(dataURL(t, m)); status != 200 || !strings.Contains(body, `"prompt_tokens":`+strconv.Itoa(len(e.promptIDs(t, s))+200)) {
 		t.Errorf("status %d: %s", status, body)
 	}

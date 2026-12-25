@@ -24,6 +24,12 @@ const (
 	museMessage = "<|message|>"
 	museMore    = "<|eom|>" // ends a message when the same speaker goes on
 	museTurn    = "<|eot|>" // and when not
+
+	museImage      = "<|image_start|>"
+	museImageEnd   = "<|image_end|>"
+	museVideo      = "<|vid_start|>"
+	museVideoFrame = "<|vid_frame_separator|>"
+	museVideoEnd   = "<|vid_end|>"
 )
 
 func loadMuseTokenizer(dir string) (*tokenizer, error) {
@@ -137,9 +143,11 @@ func (c *chat) strength() (int, error) {
 // musePrompter writes a chat as tokens. What stands between two control tokens is tokenized as one text, so nothing in it can
 // become a control token.
 type musePrompter struct {
-	t    *tokenizer
-	ids  []int
-	text strings.Builder
+	t        *tokenizer
+	ids      []int
+	text     strings.Builder
+	eyes     eyes
+	pictures pictures
 }
 
 func (p *musePrompter) say(parts ...string) {
@@ -151,6 +159,36 @@ func (p *musePrompter) say(parts ...string) {
 func (p *musePrompter) control(name string) {
 	p.ids = append(p.t.text(p.ids, p.text.String()), p.t.special[name])
 	p.text.Reset()
+}
+
+// put writes what a message says, and the marks that the reference's processing_muse_glimmer.py leaves around its pictures.
+func (p *musePrompter) put(content []part) {
+	see := func(x *picture) {
+		p.pictures[x.id] = x
+		for i := range x.rows * x.cols {
+			p.ids = append(p.ids, x.id+i)
+		}
+	}
+	for _, x := range content {
+		switch {
+		case x.picture != nil:
+			p.control(museImage)
+			see(x.picture)
+			p.control(museImageEnd)
+		case x.video != nil:
+			p.control(museVideo)
+			for i, pair := range x.video.pairs {
+				if i > 0 {
+					p.control(museVideoFrame)
+				}
+				p.ids = p.t.text(p.ids, fmt.Sprintf("Time: %.1fs", x.video.times[i]))
+				see(pair)
+			}
+			p.control(museVideoEnd)
+		default:
+			p.say(museEsc(x.text))
+		}
+	}
 }
 
 // begin starts a message, whose head says who speaks and to whom.
@@ -179,11 +217,19 @@ func (t *tokenizer) musePrompt(c *chat, date string) (ids []int, system int, err
 	if len(c.Messages) == 0 {
 		return nil, 0, errors.New("no messages")
 	}
-	p := &musePrompter{t: t}
+	c.pictures = pictures{}
+	p := &musePrompter{t: t, eyes: c.eyes, pictures: c.pictures}
 	rest, told := c.Messages, ""
 	if bySystem(&rest[0]) {
-		if told, err = museContent(rest[0].Content); err != nil {
+		content, err := parts(rest[0].Content, c.eyes)
+		if err != nil {
 			return nil, 0, fmt.Errorf("message 0: %w", err)
+		}
+		for _, x := range content {
+			if x.picture != nil || x.video != nil {
+				return nil, 0, errors.New("message 0: the system's instructions can't have pictures")
+			}
+			told += museEsc(x.text)
 		}
 		told = strings.NewReplacer("Reasoning effort", "Reasoning strength", "Reasoning Effort", "Reasoning Strength",
 			"reasoning effort", "reasoning strength", "REASONING EFFORT", "REASONING STRENGTH").Replace(told)
@@ -228,28 +274,16 @@ func (t *tokenizer) musePrompt(c *chat, date string) (ids []int, system int, err
 
 func bySystem(m *message) bool { return m.Role == "system" || m.Role == "developer" }
 
-func museContent(raw json.RawMessage) (string, error) {
-	all, err := parts(raw, 0)
-	if err != nil {
-		return "", err
-	}
-	var b strings.Builder
-	for _, x := range all {
-		b.WriteString(museEsc(x.text))
-	}
-	return b.String(), nil
-}
-
 // message writes one message. more tells whether the next is by the same speaker.
 func (p *musePrompter) message(m *message, all []message, more bool) error {
-	content, err := museContent(m.Content)
+	content, err := parts(m.Content, p.eyes)
 	if err != nil {
 		return err
 	}
 	switch m.Role {
 	case "system", "developer", "user":
 		p.begin(m.Role)
-		p.say(content)
+		p.put(content)
 		p.control(museTurn)
 	case "tool":
 		name := m.Name
@@ -267,7 +301,9 @@ func (p *musePrompter) message(m *message, all []message, more bool) error {
 			return errors.New("a tool's message has neither a name nor a tool_call_id")
 		}
 		p.begin("tool " + museHead(name))
-		p.say(`<tool_output name="`, museAttr(name), "\">\n", content, "\n</tool_output>")
+		p.say(`<tool_output name="`, museAttr(name), "\">\n")
+		p.put(content)
+		p.say("\n</tool_output>")
 		p.control(museTurn)
 	case "assistant":
 		return p.reply(m, content, more)
@@ -278,7 +314,8 @@ func (p *musePrompter) message(m *message, all []message, more bool) error {
 }
 
 // reply writes an earlier reply of the model's: its reasoning, what it said and its calls.
-func (p *musePrompter) reply(m *message, content string, more bool) error {
+func (p *musePrompter) reply(m *message, content []part, more bool) error {
+	silent := !slices.ContainsFunc(content, func(x part) bool { return x != part{} })
 	reasoning, err := reasoningText(m.Reasoning)
 	if err == nil && reasoning == "" {
 		reasoning, err = reasoningText(m.Reasoning2)
@@ -292,16 +329,16 @@ func (p *musePrompter) reply(m *message, content string, more bool) error {
 		p.control(museMore)
 	}
 	if len(m.Calls) == 0 {
-		if content != "" || reasoning == "" {
+		if !silent || reasoning == "" {
 			p.begin("assistant to=user")
-			p.say(content)
+			p.put(content)
 			p.control(museTurn)
 		}
 		return nil
 	}
-	if content != "" {
+	if !silent {
 		p.begin("assistant to=commentary")
-		p.say(content)
+		p.put(content)
 		p.control(museMore)
 	}
 	for i := range m.Calls {

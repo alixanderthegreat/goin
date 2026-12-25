@@ -24,7 +24,8 @@ os.makedirs(out, exist_ok=True)
 file = json.load(open(f"{src}/tokenizer.json"))
 if size:
     full = len(file["model"]["vocab"])
-    keep = ["<|begin_of_text|>", "<|end_of_text|>", "<|eom|>", "<|eot|>", "<|start|>", "<|message|>", "<|patch|>", "<|video|>"]
+    keep = ["<|begin_of_text|>", "<|end_of_text|>", "<|eom|>", "<|eot|>", "<|start|>", "<|message|>", "<|patch|>", "<|video|>",
+            "<|image_start|>", "<|image_end|>", "<|vid_start|>", "<|vid_end|>", "<|vid_frame_separator|>"]
     file["model"]["vocab"] = {k: i for k, i in file["model"]["vocab"].items() if i < size}
     small = file["model"]["vocab"]
     file["model"]["merges"] = [m for m in file["model"]["merges"] if m[0] in small and m[1] in small and m[0] + m[1] in small]
@@ -140,5 +141,23 @@ for c in chats:
     text = t.apply_chat_template(c["messages"], tools=c.get("tools"), chat_template=template, add_generation_prompt=True, tokenize=False,
                                  **({"reasoning_effort": c["reasoning_effort"]} if "reasoning_effort" in c else {}))
     golden["chats"].append({"chat": c, "ids": t.backend_tokenizer.encode(text, add_special_tokens=False).ids})
+
+# Chats with pictures of one token, and a video of four frames, two to a second. The marks are what processing_muse_glimmer.py makes of
+# the template's: it can't be imported without torchvision.
+IMAGE, VIDEO = {"type": "image_url", "image_url": {"url": "PICTURE"}}, {"type": "video", "video": ["FRAME0", "FRAME1", "FRAME0", "FRAME1"]}
+SHOWN = {"<|patch|>": "<|image_start|><|patch|><|image_end|>",
+         "<|video|>": "<|vid_start|>Time: 0.0s<|video|><|vid_frame_separator|>Time: 1.0s<|video|><|vid_end|>"}
+said = lambda s: {"type": "text", "text": s}
+golden["seen"] = []
+for messages in [
+    [{"role": "user", "content": [said("What is "), IMAGE, said(" this? <|patch|>"), IMAGE]}],
+    [{"role": "system", "content": "x"}, {"role": "user", "content": [VIDEO, said("When?"), IMAGE]}],
+    [{"role": "user", "content": [IMAGE]}, {"role": "assistant", "content": [IMAGE], "reasoning_content": "Hm."}, {"role": "user", "content": "go"},
+     {"role": "assistant", "content": [said("a"), VIDEO], "tool_calls": [{"id": "1", "type": "function", "function": {"name": "f", "arguments": {}}}]},
+     {"role": "tool", "tool_call_id": "1", "content": [said("here"), IMAGE]}]]:
+    text = t.apply_chat_template(messages, chat_template=template, add_generation_prompt=True, tokenize=False)
+    for mark, shown in SHOWN.items():
+        text = text.replace(mark, shown)
+    golden["seen"].append({"chat": {"messages": messages}, "ids": t.backend_tokenizer.encode(text, add_special_tokens=False).ids})
 json.dump(golden, open(f"{out}/golden.json", "w"), ensure_ascii=False, separators=(",", ":"))
 print(len(file["model"]["vocab"]), "tokens,", len(golden["texts"]), "texts,", len(golden["chats"]), "chats")

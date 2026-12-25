@@ -22,9 +22,21 @@ type video struct {
 
 // readVideo makes a video of its frames, which are data URLs, sent so many to a second. No frame has more pixels than most.
 func readVideo(urls []string, rate float64, most int) (*video, error) {
+	v, err := qwenLens.video(urls, rate, mostFrames, cubic, func(n, h, w int) (rows, cols int) { return fitVideo(n, h, w, most) })
+	if err != nil {
+		return nil, err
+	}
+	for i := range v.times { // the middle of the two frames
+		v.times[i] = (v.times[i] + float64(min(2*i+1, len(urls)-1))/rate) / 2
+	}
+	return v, nil
+}
+
+// video reads frames of equal size, and makes each as large as fit says. Its times are those of the pairs' first frames.
+func (l lens) video(urls []string, rate float64, most int, f filter, fit func(n, h, w int) (rows, cols int)) (*video, error) {
 	n := len(urls)
-	if n < 2 || n > mostFrames {
-		return nil, fmt.Errorf("%d frames: want 2 to %d", n, mostFrames)
+	if n < 2 || n > most {
+		return nil, fmt.Errorf("%d frames: want 2 to %d", n, most)
 	}
 	if !(rate >= 1e-4 && rate <= 1000) {
 		return nil, errors.New("fps is out of range")
@@ -38,17 +50,17 @@ func readVideo(urls []string, rate float64, most int) (*video, error) {
 		}
 		if i == 0 {
 			w, h = wide, high
-			rows, cols = fitVideo(n, h, w, most)
+			rows, cols = fit(n, h, w)
 		} else if wide != w || high != h {
 			return nil, fmt.Errorf("frame %d is %dx%d, and the first %dx%d", i, wide, high, w, h)
 		}
-		frames[i] = resize(rgb, w, h, cols*tokenLine, rows*tokenLine)
+		frames[i] = resize(rgb, w, h, cols*l.line(), rows*l.line(), f)
 	}
 	v := &video{}
 	for i := 0; i < n; i += 2 {
 		j := min(i+1, n-1) // the last of an odd number is its own second
-		v.pairs = append(v.pairs, newFrames(frames[i], frames[j], rows, cols))
-		v.times = append(v.times, (float64(i)/rate+float64(j)/rate)/2)
+		v.pairs = append(v.pairs, l.frames(frames[i], frames[j], rows, cols))
+		v.times = append(v.times, float64(i)/rate)
 	}
 	return v, nil
 }

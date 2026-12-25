@@ -138,7 +138,7 @@ func readOptions(args []string, out io.Writer) (o options, err error) {
 	f.IntVar(&c.batch, "batch", 1024, "`tokens` of a prompt to read at once")
 	f.IntVar(&c.draft, "draft", mostChecked, "how many `tokens` of a reply to guess at most, and check at once, by copying and with the model's own guesser or the one of -drafter: the reply is the same without, but slower. 0 is for none")
 	f.StringVar(&c.drafter, "drafter", "", "the `folder` of a DFlash-2 drafter for the model, which guesses for Muse Glimmer")
-	f.IntVar(&c.pixels, "pixels", 1<<21, "the most `pixels` in a picture or a video's frame: a larger one is shrunk. A token is 1024 of them. 0 is for no pictures, and leaves 1.2 GB of the first card free")
+	f.IntVar(&c.pixels, "pixels", 1<<21, "the most `pixels` in a picture or a video's frame: a larger one is shrunk. A token is 1024 of them, or 784 for Muse Glimmer. 0 is for no pictures, and leaves 1.2 GB of the first card free, or 2.4 GB")
 	f.StringVar(&c.name, "model", "", "the model's `name` (default the folder's)")
 	o.small = make([]smallOptions, len(smallKinds))
 	for i, kind := range smallKinds {
@@ -287,7 +287,7 @@ func (s *server) loadChat(o chatOptions) error {
 	return nil
 }
 
-// loadMuse gives a sequence for every conversation, and how many tokens they can guess at once. Muse Glimmer has no pictures yet.
+// loadMuse gives a sequence for every conversation, and how many tokens they can guess at once.
 func (s *server) loadMuse(o chatOptions, cards, layers []int) ([]engine, int, error) {
 	t, err := loadMuseTokenizer(o.dir)
 	if err != nil {
@@ -303,6 +303,16 @@ func (s *server) loadMuse(o chatOptions, cards, layers []int) ([]engine, int, er
 		return nil, 0, err
 	}
 	s.closers = append(s.closers, a.close)
+	if o.pixels > 0 {
+		v, err := loadMuseVision(o.dir, m.c)
+		if err == nil && v != nil {
+			e := museEyes(o.pixels)
+			s.eyes, err = e, a.see(v, e.patches())
+		}
+		if err != nil {
+			return nil, 0, fmt.Errorf("%w (-pixels 0 does without pictures)", err)
+		}
+	}
 	a.checked(o.draft + 1)
 	if o.drafter != "" && o.draft > 0 {
 		d, err := loadDrafter(o.drafter, m.c)
@@ -348,7 +358,7 @@ func (s *server) loadQwen(o chatOptions, cards, layers []int) ([]engine, int, er
 		if err := g.see(o.pixels); err != nil {
 			return nil, 0, fmt.Errorf("%w (-pixels 0 does without pictures)", err)
 		}
-		s.pixels = o.pixels
+		s.eyes = qwenEyes(o.pixels)
 	}
 	g.drafts(o.draft + 1)
 	engines := make([]engine, o.talks)

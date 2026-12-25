@@ -79,6 +79,15 @@ func (d *Device) Vision() (map[string]Func, error) {
 	})
 }
 
+// MuseVision loads those of Muse Glimmer's.
+func (d *Device) MuseVision() (map[string]Func, error) {
+	return d.some(map[string][]string{
+		"vision":         {"vision_norm", "vision_gelu", "vision_rope", "vision_unpack", "vision_fold"},
+		"gemm_f16_tc80":  {"gemm_f16f32_tc80"},
+		"attn_fused_vit": {"attn_vit_hd96_bm128"},
+	})
+}
+
 // Speech loads Whisper's kernels, which need them as well.
 func (d *Device) Speech() (map[string]Func, error) {
 	return d.some(map[string][]string{
