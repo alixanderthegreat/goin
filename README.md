@@ -101,6 +101,9 @@ curl http://127.0.0.1:11435/v1/chat/completions -d '{
 }'
 ```
 
+To put one model in another's place without changing its callers, let it answer to the old name too: `-also qwen4`.
+Better still, give callers a name that isn't a model's, such as `chat`.
+
 If the cards run out of memory, give it less to hold: `-pixels 0` does without pictures and saves 1.2 GB on the first card (2.2 GB with Muse Glimmer);
 `-talks 1` holds one conversation, not two; and `-size 32768` makes the longest one shorter. `goin serve -h` lists every flag.
 

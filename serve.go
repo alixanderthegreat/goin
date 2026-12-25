@@ -11,6 +11,7 @@ import (
 	"log"
 	mrand "math/rand/v2"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 )
@@ -24,6 +25,7 @@ type server struct {
 	embed    *embedder
 	reranker *reranker
 	name     string
+	also     []string          // other names that a chat may ask for
 	origins  map[string]origin // of each model, by its name
 	key      string            // a caller must send it; "" for none
 	t        *tokenizer
@@ -89,6 +91,11 @@ func (s *server) handler() http.Handler {
 		}
 		for _, x := range s.small() {
 			list = append(list, s.listed(x.name))
+		}
+		if s.talks != nil {
+			for _, name := range s.also { // for callers that look for the name they were told
+				list = append(list, map[string]any{"id": name, "object": "model", "owned_by": "goin", "context_length": s.talks.size, "alias_of": s.name})
+			}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": list, "build": build()})
 	})
@@ -194,7 +201,7 @@ func (s *server) prepare(body io.Reader) (*order, error) {
 		}
 		return nil, badRequest("the request isn't a chat completion's JSON: %v", err)
 	}
-	if q.Model != "" && q.Model != s.name {
+	if q.Model != "" && q.Model != s.name && !slices.Contains(s.also, q.Model) {
 		return nil, &apiError{http.StatusNotFound, fmt.Sprintf("no model %q here, only %q", q.Model, s.name)}
 	}
 	if q.Thinking == nil {

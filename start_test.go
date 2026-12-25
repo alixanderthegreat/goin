@@ -11,10 +11,10 @@ import (
 )
 
 func TestOptions(t *testing.T) {
-	o, err := readOptions(strings.Fields("-gpus 20,20 -model a/b -embed /models/near -embed-gpu 1 -talks 3 /models/chat"), io.Discard)
+	o, err := readOptions(strings.Fields("-gpus 20,20 -model a/b -also c,d/e -embed /models/near -embed-gpu 1 -talks 3 /models/chat"), io.Discard)
 	want := options{
 		addr: "127.0.0.1:11435",
-		chat: chatOptions{dir: "/models/chat", name: "a/b", split: "20,20", talks: 3, size: 131072, pool: 196608, batch: 1024,
+		chat: chatOptions{dir: "/models/chat", name: "a/b", also: []string{"c", "d/e"}, split: "20,20", talks: 3, size: 131072, pool: 196608, batch: 1024,
 			draft: mostChecked, pixels: 1 << 21},
 		small: []smallOptions{{}, {dir: "/models/near", name: "near", card: 1}, {}},
 	}
@@ -44,6 +44,7 @@ func TestWrongOptions(t *testing.T) {
 		"-talks 17 -gpus 1 m":           "-talks or -pool is out of range",
 		"-size 100 -pool 201 -gpus 1 m": "-talks or -pool is out of range",
 		"-model a! -gpus 1 m":           `model name "a!": only letters, digits and ._/-`,
+		"-also a,,b -gpus 1 m":          `model name "": only letters, digits and ._/-`,
 		"-rerank r -rerank-model a!":    `model name "a!": only letters, digits and ._/-`,
 	} {
 		var out strings.Builder

@@ -371,6 +371,36 @@ func testReplies(t *testing.T, server func(t *testing.T, says string) (*httptest
 	}
 }
 
+func TestOtherNames(t *testing.T) {
+	h, _, s, _ := testServer(t, "</think>x<|im_end|>")
+	s.also = []string{"old", "older"}
+	for name, want := range map[string]int{"test/model": 200, "old": 200, "older": 200, "oldest": 404} {
+		status, body := post(t, h, `{"model":"`+name+`",`+hello+`}`)
+		if status != want || status == 200 && !strings.Contains(body, `"model":"test/model"`) {
+			t.Errorf("%s: status %d: %s", name, status, body)
+		}
+	}
+	r, _ := http.NewRequest("GET", h.URL+"/v1/models", nil)
+	r.Header.Set("Authorization", "Bearer secret")
+	resp, err := http.DefaultClient.Do(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var list struct {
+		Data []struct {
+			ID    string
+			Alias string `json:"alias_of"`
+		}
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := fmt.Sprint(list.Data), "[{test/model } {old test/model} {older test/model}]"; got != want {
+		t.Errorf("listed %s, want %s", got, want)
+	}
+}
+
 func TestServeRefuses(t *testing.T) {
 	h, _, _, out := testServer(t, "</think>x<|im_end|>")
 	for name, x := range map[string]struct {
