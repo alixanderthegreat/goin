@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -23,7 +24,7 @@ type muse struct {
 	cos, sin []float32
 	ones     []float32
 	now      int  // the next token's position
-	rounds   bool // products take inputs rounded to int8, and the cache is f16, as on the cards
+	rounds   bool // products take inputs rounded to int8, and queries, weights and the cache are f16, as on the cards
 
 	x, out     []float32
 	in         *vec
@@ -306,11 +307,20 @@ func (m *muse) attend(y *museLayer) {
 		if y.turns {
 			rotate(q, m.cos, m.sin)
 		}
+		if m.rounds {
+			for i, v := range q {
+				q[i] = fromF16(toF16(v))
+			}
+		}
 		scale, at := float32(1/math.Sqrt(float64(d))), h/group*d
 		for i := range weights {
 			weights[i] = dot(q, y.keys.at(first + i)[at:][:d]) * scale
 		}
-		softmax(weights)
+		if m.rounds {
+			roundedSoftmax(weights, first)
+		} else {
+			softmax(weights)
+		}
 		clear(out)
 		for i, w := range weights {
 			axpy(out, y.values.at(first + i)[at:][:d], w)
@@ -321,6 +331,31 @@ func (m *muse) attend(y *museLayer) {
 	})
 	m.round(m.attn.f)
 	y.o.mul(m.attn, m.out)
+}
+
+// roundedSoftmax is softmax with each weight rounded to f16 when the cards do it: by the highest score of its stretch of the cache up to
+// the end of its page. x[0] is the score of token first.
+func roundedSoftmax(x []float32, first int) {
+	all := slices.Max(x)
+	var sum, high float32
+	for from, to := 0, 0; from < len(x); from = to {
+		page := (first + from) / pageTokens
+		to = min(len(x), (page+1)*pageTokens-first)
+		most := slices.Max(x[from:to])
+		if from == 0 || page%museStretch == 0 {
+			high = most
+		}
+		high = max(high, most)
+		by := float32(math.Exp(float64(high - all)))
+		for i, v := range x[from:to] {
+			w := float32(math.Exp(float64(v - high)))
+			sum += w * by
+			x[from+i] = fromF16(toF16(w)) * by
+		}
+	}
+	for i := range x {
+		x[i] /= sum
+	}
 }
 
 // round gives x the values it has as int8 with one scale, if m rounds.

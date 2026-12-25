@@ -41,8 +41,8 @@ func TestMuseCardGolden(t *testing.T) {
 	}
 }
 
-// roundAsCards has the CPU engine round what the cards do: inputs to int8 and the cache to f16, but not the weights to bf16. That
-// last matters more than it seems: an input that hardly moves can still move to the next int8.
+// roundAsCards has the CPU engine round what the cards do: inputs to int8, and queries, weights and the cache to f16, but not the
+// model's weights to bf16. That last matters more than it seems: an input that hardly moves can still move to the next int8.
 func roundAsCards(m *muse) {
 	m.rounds, m.head.fine = true, true
 	for i := range m.layers {
@@ -53,11 +53,13 @@ func roundAsCards(m *muse) {
 	}
 }
 
-// TestMuseCard compares with the CPU engine over several pages of the cache, with windows that end inside a page and at its edge.
+// TestMuseCard compares with the CPU engine over several pages of the cache, with windows that end inside a page and at its edge, and one
+// so long that the cards take the cache in more than one stretch.
 func TestMuseCard(t *testing.T) {
 	index := card(t)
 	dir := filepath.Join("testdata", "muse-int4")
-	for _, window := range []int{5, 64, 70, 200} {
+	for _, window := range []int{5, 64, 70, 200, 1100} {
+		tokens := max(330, window*5/4)
 		for _, exact := range []bool{true, false} {
 			for _, layers := range [][]int{{2}, {1, 1}} {
 				right, m := mustLoadMuse(t, dir), mustLoadMuse(t, dir)
@@ -68,11 +70,11 @@ func TestMuseCard(t *testing.T) {
 					x.layers[0].window = window
 				}
 				cards := slices.Repeat([]int{index}, len(layers))
-				a := mustMuseCards(t, m, cards, layers, 330, 1, exact)
+				a := mustMuseCards(t, m, cards, layers, tokens, 1, exact)
 				r := rand.New(rand.NewPCG(uint64(window), 1))
 				var worst, dot, x2, y2 float64
 				same := 0
-				for range 330 {
+				for range tokens {
 					id := r.IntN(m.c.Vocab)
 					want, got := must(right.step(id, true))(t), must(a.step(id, true))(t)
 					for j, v := range got {
@@ -82,7 +84,7 @@ func TestMuseCard(t *testing.T) {
 					same += btoi(argmax(got) == argmax(want))
 				}
 				likeness := dot / math.Sqrt(x2*y2)
-				t.Logf("window %d, exact %v, layers %v: largest difference %.3g, likeness %.6f, same choice %d of 330", window, exact, layers, worst, likeness, same)
+				t.Logf("window %d, exact %v, layers %v: largest difference %.3g, likeness %.6f, same choice %d of %d", window, exact, layers, worst, likeness, same, tokens)
 				if exact && !(worst <= 1e-4) || !(likeness > 0.9999) {
 					t.Errorf("window %d, exact %v, layers %v: too far", window, exact, layers)
 				}
@@ -146,15 +148,14 @@ func TestMuseMul(t *testing.T) {
 func TestMuseBatches(t *testing.T) {
 	index := card(t)
 	dir := filepath.Join("testdata", "muse-int4")
-	defer func(n int) { museSums = n }(museSums)
-	for _, window := range []int{5, 70, 200} {
+	for _, window := range []int{5, 70, 200, 1100} {
 		for _, exact := range []bool{true, false} {
 			m := mustLoadMuse(t, dir)
 			m.layers[0].window = window
-			one := mustMuseCards(t, m, []int{index}, []int{2}, 700, 1, exact)
-			many := mustMuseCards(t, m, []int{index, index}, []int{1, 1}, 700, 130, exact)
+			one := mustMuseCards(t, m, []int{index}, []int{2}, 2300, 1, exact)
+			many := mustMuseCards(t, m, []int{index, index}, []int{1, 1}, 2300, 130, exact)
 			r := rand.New(rand.NewPCG(uint64(window), 2))
-			ids := make([]int, 700)
+			ids := make([]int, 2300)
 			for i := range ids {
 				ids[i] = r.IntN(m.c.Vocab)
 			}
@@ -162,12 +163,7 @@ func TestMuseBatches(t *testing.T) {
 			for i, at := 0, 0; at < len(ids); i++ {
 				n := min([]int{1, 2, 7, 8, 63, 64, 65, 130, 200}[i%9], len(ids)-at)
 				want := slices.Clone(must(one.feed(ids[at:at+n], true))(t))
-				museSums = 1 << 12
-				if window != 70 { // the other way to sum, for all batches but those of a few pages
-					museSums = 20
-				}
 				got := must(many.feed(ids[at:at+n], true))(t)
-				museSums = 1 << 12
 				for j, v := range got {
 					worst = max(worst, math.Abs(float64(v)-float64(want[j])))
 				}
