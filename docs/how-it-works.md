@@ -1,29 +1,53 @@
 # How goin works
 
 For whoever changes goin next: what the parts are, why they are as they are, and how to tell that a change is right. How to run
-it is in the [README](../README.md). The speeds here were measured on 2026-12-23 with Qwen4-35B-A3B on two RTX 5060 Ti (16 GB,
-PCIe 3.0 x8), 20 layers on each.
+it is in the [README](../README.md), and what a new model takes in [Adding a chat model](adding-a-model.md).
+
+There are two chat models, Qwen4-35B-A3B and Muse Glimmer 1.5 30B. Each has its own engine, and the server, the conversations and the
+guessing around them are the same. The speeds here were measured on two RTX 5060 Ti (16 GB, PCIe 3.0 x8) with half the layers on
+each, and are Qwen4's where no model is named (2026-12-23).
 
 ## The life of a request
 
-1. **`serve.go`** (started by `start.go`) checks the request, and **`chat.go`** and **`token.go`** turn the conversation into
-   tokens, as Qwen's own chat template would. Every request brings its whole conversation.
+1. **`serve.go`** (started by `start.go`) checks the request, and the model's **format** turns the conversation into tokens, as the
+   model's own chat template would. Every request brings its whole conversation.
 2. **`talks.go`** picks one of the conversations it holds (two by default): the one that leaves least to read and loses least.
    When all are in use, the request waits.
 3. **`reuse.go`** compares the tokens with those already on the cards, goes back to where they part, and reads only the rest.
-4. **`gpus.go`**, **`gpu.go`** and **`batch.go`** read those in batches of up to 1,024 tokens, through all layers,
-   one card after the other.
-5. **`sample.go`** picks a token from the logits, among those that **`grammar.go`** allows if the request has a grammar.
-   **`draft.go`** and **`mtp.go`** guess what follows, and one pass checks all the guesses.
-6. `serve.go` streams the text, and writes one line to the log: counts and times, never what was said.
+4. The model's **engine** reads those in batches, through all layers, one card after the other. **`pipe.go`** has every card at
+   work on a batch of its own.
+5. **`sample.go`** picks a token from the logits, among those that **`grammar.go`** allows if the request has a grammar. Something
+   guesses what follows (**`draft.go`**, and the model's own guesser), and one pass checks all the guesses.
+6. The format tells thoughts, calls and the answer apart, and `serve.go` streams them. It writes one line to the log: counts and
+   times, never what was said.
 
 Whisper (`speech.go`, `transcribe.go`, `whisper.go`, `sound.go`), the embedder and the reranker (`encoder.go`, `embed.go`,
-`rerank.go`) and the picture tower (`vision.go`, `picture.go`, `video.go`) are beside this path, each with its own kernels. What they all need of a card, its
-memory, uploads and f16 products, is in `board.go`.
+`rerank.go`) are beside this path, each with its own kernels.
 
-## The model
+## Where things are
 
-Qwen4-35B-A3B has 40 layers. Each has a mixer of tokens and then a mixture of experts:
+| | Qwen4 | Muse Glimmer | Both |
+|---|---|---|---|
+| Text, prompts and replies | `token.go`, `chat.go` | `muse_token.go`, `muse_prompt.go`, `muse_tools.go`, `muse_reply.go` | `sample.go`, `grammar.go` |
+| The model on the CPU | `model.go`, `attention.go` | `muse.go` | `kernels.go`, `checkpoint.go` |
+| On the cards | `gpu.go`, `batch.go`, `upload.go` | `muse_gpu.go` | `board.go`: a card's memory, uploads and f16 products |
+| A conversation on the cards | `gpus.go` (`seq`) | `muse_seq.go` | `pages.go`, `pipe.go`, `line.go`, `talks.go`, `reuse.go` |
+| Guessing | `mtp.go` | `dflash.go`, `dflash_gpu.go` | `draft.go` |
+| Pictures and video | `vision.go` | `muse_vision.go` | `picture.go`, `video.go` |
+
+**A model has two engines.** The one on the CPU is there to be right. `testdata/` has small random models with the logits that
+the reference code gives for them, and this engine is held to those. The one on the cards is there to be fast. Its tests run small
+random models too, and compare with the CPU engine. So a wrong kernel is caught without the real model, on any card.
+
+`cuda/` calls the driver without cgo and loads kernels that were compiled beforehand (`.ptx`, with the source beside each as
+`.cu`). Most come from our fork of goinfer, all but one unchanged ([NOTICE](../NOTICE) says who wrote which). After a change to a
+`.cu`, its `.ptx` has to be compiled again: nothing does that for you. The first lines of a `.ptx` say with which compiler.
+
+`exact` in the code means unquantized inputs and a 32-bit cache. Only tests use it.
+
+## Qwen4
+
+It has 40 layers. Each has a mixer of tokens and then a mixture of experts:
 
 - **30 linear layers** keep a state of fixed size. It can't be cut short: to go back, you need a copy from before.
 - **10 sparse attention layers** keep keys and values for every token. An index scores blocks of tokens, and only the best blocks
@@ -31,56 +55,75 @@ Qwen4-35B-A3B has 40 layers. Each has a mixer of tokens and then a mixture of ex
 - **An n-gram table** of 41 GB is looked up once a token, by the last few tokens: 16 rows of 256 bytes. It stays on the disk.
 - **One more layer** (`mtp`) was trained to guess the tokens after the next.
 
-## Two engines
+Weights are int4, with a 16-bit scale for every 32. The inputs of a product are int8, and keys and values 16-bit floats.
 
-**The CPU engine** (`model.go`, `attention.go`, `kernels.go`) is there to be right. `testdata/` has small random models with the
-logits that Hugging Face's own code gives for them, and this engine is held to those.
+## Muse Glimmer
 
-Muse Glimmer has an engine of its own, `muse.go`, and for the cards `muse_gpu.go` and `muse_seq.go`, its conversations. A token
-gets the same bits there whatever batch it is read in: its attention goes over fixed stretches of 1,024 tokens, each on its own,
-which are then put together in order. The engine reads Meta's int4 weights as they are: a code of 4 bits each, and a scale and an
-offset for every 256. `tools/muse_fixtures.py` made its test models.
-The model keeps nothing of a token but its keys and values. So a conversation can go back to any token without a mark, and a request
-reads only from the first token that differs. All layers keep all keys and values, 53 KB a token, though three in four look back
-only 2,048 tokens: that is what makes going back free.
+It has 52 layers, each attention with a gate and then a SwiGLU. Three in four look back only 2,048 tokens, and the fourth at
+everything. goin
+reads Meta's int4 weights as they are: a code of 4 bits each, and a scale and an offset for every 256.
+
+**Going back is free.** The model keeps nothing of a token but its keys and values. So a conversation can go back to any token without
+a mark, and a request reads only from the first token that differs. For that, all layers keep all keys and values, 53 KB a token,
+though most look back only a little.
+
+**A token gets the same bits whatever batch it is read in.** Its attention goes over fixed stretches of 1,024 tokens, each on its
+own, which are then put together in order. What limits a product of a few rows is only how fast the card reads the weights, if the
+kernel reads whole cache lines of 128 bytes and fetches the next while it works: with half lines, it took 1.6 times as long.
+
+### Messages have an address
+
+A Qwen4 reply is a thought, then an answer or calls. Muse Glimmer writes messages, each with a head that says whom it is for:
+
+| Head | What it is | What a caller gets |
+|---|---|---|
+| `to=self` | a thought | `reasoning_content` |
+| `to=user` | the answer, which ends the turn | `content` |
+| `to=commentary` | a word to the user before a call or between calls | `content` |
+| `to=` and a tool's name | a call, in a form of its own (`parseAtem`) | `tool_calls` |
+
+The model sometimes names somebody else, and writes its plans there, which would then be read as the answer. So `allows` in
+`muse_reply.go` holds a head to those four, token by token, and to a tool that was offered.
+
+The four files of its format are compared with what the `tokenizer.json` and `chat_template.jinja` that Meta ships give for the same
+texts and chats (`tools/muse_text_fixtures.py`).
+
+### Why it always thinks a little
+
+Kept from thinking at all, it repeats the question, or makes up what it could have looked up. Told to think the least, it takes 20
+to 140 tokens and then answers well. So `enable_thinking: false` means the least strength and at most 256 tokens of thought
+(`format.least`). Neither those nor the heads count against `max_tokens`: whoever asks for 8 tokens means 8 tokens of answer.
+
+### The drafter
+
 Its guesses come from a second model, Meta's DFlash-2 drafter: `dflash.go` on the CPU, held to its authors' own code
-(`tools/dflash_fixtures.py`), and `dflash_gpu.go` on the cards. It reads what five of the big model's layers made of each token, and
-from that and the last token guesses 15 more in one pass, all at once and not one by one. Then it picks a path: for each place the
-one of its best 16 that suits the token before it. It sits beside the head, which both use, on the last card. Every card
-makes its layers' part of what the drafter reads and passes on the sum, so that this costs no more than the state itself. It takes its
-inputs in int8, though it was made for f16: that costs it about 2% of its right guesses, and spares a kernel. Its keys and values are in a ring of
-4,160 tokens a conversation. After a longer way back it guesses worse for a while, and nothing else changes.
-On the 30B a check of 15 tokens takes 41 ms, where one alone takes 38, and a guess takes 10. 2 to 15 tokens come of each.
-What limits a product of a few rows is only how fast the card reads the weights, if the kernel reads whole cache lines of 128 bytes
-and fetches the next while it works: with half lines, it took 1.6 times as long.
-Its words are in four files: `muse_token.go` cuts text into tokens, `muse_prompt.go` writes a chat as Meta's template does,
-`muse_tools.go` has what the template says of tools and reads the calls, and `muse_reply.go` takes the model's messages apart. They
-are compared with what the tokenizer.json and chat_template.jinja that Meta ships give for the same texts and chats
-(`tools/muse_text_fixtures.py`).
-Its pictures go through a tower of its own on the first card, `muse_vision.go`, 50 layers that see patches of 14x14 pixels. In most
-of them a patch looks only at its window of 32x32 patches. The weights stay there in Meta's int4 and int8, 1.7 GB, and
-each product unpacks its own to f16 just before, which takes a tenth of a millisecond. 10,560 patches take 1.4 seconds, near what
-the f16 tensor cores can do: attention over all of them 16 ms a layer, and the products 20. transformers 5.26 follows Muse Glimmer 1.0 here, and ignores two keys of 1.5's config.json:
-where a patch reads the table of places, and that a video's patches are averaged 2x2 first. Without them the
-places in a picture that isn't square are mixed up, and a video's tokens aren't those the model was trained on. Meta's own code for ExecuTorch has both, so `tools/muse_vision_fixtures.py`
-adds them to the reference. `TestMuseTowerReal` compares the real tower with it (`tools/muse_vision_check.py`): the cosine is 0.99999.
-The server knows a model's way of writing as a `format`: how to write a prompt, how to read a reply, and what may come next where a
-reply isn't answering.
-`TestDraftReal` has the real model answer chats with the drafter and without, and expects the same replies.
-`TestMuseReal` has it answer chats, and `tools/muse_check.py` compares every logit with the reference, a layer at a time.
+(`tools/dflash_fixtures.py`), and `dflash_gpu.go` on the cards.
 
-**The GPU engine** (`gpus.go`, `gpu.go`, `batch.go`, `upload.go`) is there to be fast. Its tests make random models and compare with the CPU
-engine. So a wrong kernel is caught without the 35B, on any card.
+- **What it does:** it reads what five of the big model's layers made of each token. From that and the last token it guesses 15 more,
+  all in one pass. Then it picks a path: for each place the one of its best 16 that suits the token before it.
+- **Where it is:** on the last card, beside the head, which both use. Every card makes its layers' part of what the drafter reads and
+  passes on the sum, so that this costs no more than passing on the state itself.
+- **What was given up:** it takes its inputs in int8, though it was made for f16. That costs about 2% of its right guesses, and spares
+  a kernel. Its keys and values are in a ring of 4,160 tokens a conversation: after a longer way back it guesses worse for a while,
+  and nothing else changes.
+- **What it brings:** a guess takes 10 ms, and a check of 15 tokens 41, where one token alone takes 38. 2 to 15 tokens come of each.
 
-`cuda/` calls the driver without cgo and loads kernels that were compiled beforehand (`.ptx`, with the source beside each as `.cu`).
-Most come from our fork of goinfer, all but one unchanged ([NOTICE](../NOTICE) says who wrote which). After a change to a `.cu`, its `.ptx` has to be compiled again: nothing does that for you.
+### Pictures
 
-**What is in which precision:** weights int4, with a 16-bit scale for every 32; inputs of a product int8; keys and values 16-bit
-floats. `exact` in the code means unquantized inputs and a 32-bit cache. Only tests use it.
+They go through a tower on the first card, 50 layers that see patches of 14x14 pixels. In most of them a patch looks only at its
+window of 32x32 patches. The weights stay there in Meta's int4 and int8, 1.7 GB, and each product unpacks its own to f16 just
+before, which takes a tenth of a millisecond. 10,560 patches take 1.4 seconds, near what the f16 tensor cores can do: attention over
+all of them takes 16 ms a layer, and the products 20.
+
+**The reference is wrong here.** transformers 5.26 follows Muse Glimmer 1.0, and ignores two keys of 1.5's `config.json`: where a patch
+reads the table of places, and that a video's patches are averaged 2x2 first. Without them the places in a picture that isn't square
+are mixed up, and a video's tokens aren't those the model was trained on. Meta's own code for ExecuTorch has both, so
+`tools/muse_vision_fixtures.py` adds them to the reference.
 
 ## Same bits, or as good
 
-This decides how a change is tested:
+This decides how a change is tested. **Muse Glimmer always gives the same bits**, in any batch and with any guesses, so its tests compare
+bit for bit throughout. For Qwen4 it depends:
 
 - **One token at a time, checks of guesses, and batches with `fast` unset** give the same bits. That is why guessing can't change
   a reply, and tests compare bit for bit.
@@ -94,6 +137,8 @@ from the reference's as before it (0.466 and 0.464 on average, as logarithms), a
 before.
 
 ## Why it is fast
+
+This is about Qwen4, but for sharing the cards, which both do.
 
 ### Reading only what is new
 
@@ -170,6 +215,10 @@ GOIN_TEST_GPU=0 go test ./...   # with a card; it is GOIN_TEST_GPU, and without 
 
 - **Something shared between conversations:** `TestBeside` puts part of a reply between every two layers of a prompt and compares
   both bit for bit. Make it fail once, by sharing a buffer that must not be, to see that it looks where you changed.
+- **Something in Muse Glimmer:** the tests on the real model are skipped unless `GOIN_TEST_MUSE` names its folder. `TestMuseReal`
+  has it answer chats, and `tools/muse_check.py` compares every logit with the reference, a layer at a time. `TestDraftReal` expects the
+  same replies with the drafter and without. `TestMuseTowerReal` does the pictures, with `tools/muse_vision_check.py`: the cosine
+  was 0.99999. Each says at its top what else it wants to be told.
 - **Something about speed:** measure on text the server hasn't seen, and that isn't one file repeated. Repetition kept the table's
   pages in memory, and hid the largest cost of reading for a day.
 - **A kernel for the fast path:** measure quality, as above.
@@ -177,5 +226,6 @@ GOIN_TEST_GPU=0 go test ./...   # with a card; it is GOIN_TEST_GPU, and without 
 ## Where the limits are
 
 - A third request waits until one of two conversations is free. `-talks` holds more, if the cards have room.
-- Between the cards everything goes through the host, about 5 ms each way for a full batch.
-- It runs the models in the README and no others. Sizes that the kernels can't take are refused at the start (`fits` in `upload.go`).
+- Between the cards everything goes through the host, about 5 ms each way for a full batch of Qwen4's.
+- It runs the models in the README and no others. Sizes that the kernels can't take are refused at the start (`fits` in `upload.go`,
+  and `newMuseCards`).

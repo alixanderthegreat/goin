@@ -1,7 +1,8 @@
 # Contributing to goin
 
 Thanks for looking. goin runs a few models on NVIDIA cards, in Go; the [README](README.md) says which and how.
-[How goin works](docs/how-it-works.md) explains the parts and why they are as they are.
+[How goin works](docs/how-it-works.md) explains the parts and why they are as they are, and
+[Adding a chat model](docs/adding-a-model.md) is for the largest change there is.
 
 ## Set up
 
