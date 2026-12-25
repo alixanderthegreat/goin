@@ -20,7 +20,7 @@ type draftCards struct {
 
 	layers            []draftCardLayer
 	state, norm, freq cuda.Buf
-	gate              cuda.Buf // f16
+	gate              halfMat
 	table             cuda.Buf // the page of the ring that each pageTokens tokens are in
 	room              int      // the tokens that the ring's table is for
 
@@ -43,7 +43,10 @@ type draftCardLayer struct {
 	attnMix, innerMix   draftCardMix
 }
 
-type draftCardMix struct{ base, own cuda.Buf } // own is f16
+type draftCardMix struct {
+	base cuda.Buf
+	own  halfMat
+}
 
 // draftOwn is what the last card holds of a sequence for the drafter: keys and values of the tokens from from to to.
 type draftOwn struct {
@@ -97,12 +100,12 @@ func (x *draftCards) upload(g *museCard, rows, block, heads, shared int) {
 		l := draftCardLayer{
 			in: g.matrix(y.q, y.k, y.v), out: g.matrix(y.o), pair: g.matrix(y.open, y.up), down: g.matrix(y.down),
 			normQ: g.floats(y.normQ), normK: g.floats(y.normK), attn: g.floats(y.attn), inner: g.floats(y.inner),
-			attnMix: draftCardMix{g.floats(y.attnMix.base), g.halves(&y.attnMix.own)}, innerMix: draftCardMix{g.floats(y.innerMix.base), g.halves(&y.innerMix.own)},
+			attnMix: draftCardMix{g.floats(y.attnMix.base), g.half(&y.attnMix.own)}, innerMix: draftCardMix{g.floats(y.innerMix.base), g.half(&y.innerMix.own)},
 		}
 		l.kv = museMat{rows: 2 * shared, cols: n, codes: l.in.codes + cuda.Buf(heads*n/2), scales: l.in.scales + cuda.Buf(4*heads*n/f4Group)}
 		x.layers = append(x.layers, l)
 	}
-	x.state, x.norm, x.freq, x.gate = g.floats(x.d.state), g.floats(x.d.norm), g.floats(x.d.freq), g.halves(&x.d.gate)
+	x.state, x.norm, x.freq, x.gate = g.floats(x.d.state), g.floats(x.d.norm), g.floats(x.d.freq), g.half(&x.d.gate)
 	table := make([]int32, pagesOf(x.room))
 	for i := range table {
 		table[i] = int32(i % (x.ring / pageTokens))
@@ -122,23 +125,6 @@ func (x *draftCards) upload(g *museCard, rows, block, heads, shared int) {
 // stretches is the most that a block looks at: they begin at a multiple of museStretch pages.
 func (x *draftCards) stretches() int {
 	return stretchesOf(pagesOf(x.d.c.Window+x.d.c.Draft.Block) + museStretch)
-}
-
-// halves uploads a matrix as f16.
-func (g *museCard) halves(m *mat) cuda.Buf {
-	x := make([]uint16, m.rows*m.cols)
-	par(m.rows, func(i int) {
-		row := make([]float32, m.cols)
-		m.row(i, row)
-		for j, v := range row {
-			x[i*m.cols+j] = toF16(v)
-		}
-	})
-	b := g.alloc((len(x) + 1) / 2)
-	if g.err == nil {
-		g.err = cuda.Upload(b, x)
-	}
-	return b
 }
 
 // columns copies n columns of an f4 matrix from first on, both multiples of f4Group.
@@ -203,11 +189,6 @@ func (x *draftCards) turn(g *museCard, l *draftCardLayer, o *draftOwn, i, heads,
 		l.normQ, l.normK, heads, 0, c.KVHeads, c.HeadDim, pos, float32(c.Eps), float32(1), 1, 1)
 }
 
-// dense sets y to an f16 matrix times each of n rows.
-func (g *museCard) dense(w cuda.Buf, rows, cols int, x, y cuda.Buf, n int) {
-	g.s.Launch(g.k["gemm_f16f32_tc80"], cuda.Grid{X: (rows + 127) / 128, Y: (n + 127) / 128, Block: 256}, w, x, cuda.Buf(0), rows, cols, n, y, 0)
-}
-
 // mix convolves n rows of from by a mix's weights for the way in, or for the way out, by which it adds to what is there.
 func (x *draftCards) mix(g *museCard, m *draftCardMix, from, to cuda.Buf, out, n int) {
 	c := x.d.c
@@ -219,7 +200,7 @@ func (x *draftCards) mix(g *museCard, m *draftCardMix, from, to cuda.Buf, out, n
 // block runs the drafter on the n rows of x.x, the places from pos on, and leaves logits, the best of them, and gates of all but the first.
 func (x *draftCards) block(g *museCard, o *draftOwn, pos, n int) {
 	c, s := x.d.c, g.s
-	heads, dim, groups := c.Heads*c.HeadDim, c.HeadDim, c.Hidden/c.Draft.Group
+	heads, dim := c.Heads*c.HeadDim, c.HeadDim
 	low := max(o.from, 0)
 	first := max(low, pos-c.Window+1) / pageTokens / museStretch * museStretch
 	stretches := stretchesOf((pos+n-1)/pageTokens + 1 - first)
@@ -228,7 +209,7 @@ func (x *draftCards) block(g *museCard, o *draftOwn, pos, n int) {
 	for i := range x.layers {
 		l := &x.layers[i]
 		g.normed(x.x, l.attn, x.in.f, c.Eps, false, n)
-		g.dense(l.attnMix.own, 4*groups, c.Hidden, x.in.f, x.own, n)
+		g.gemm(&l.attnMix.own, x.in.f, x.own, n, false)
 		x.mix(g, &l.attnMix, x.in.f, x.mixed, 0, n)
 		x.times(g, l.in, in, x.heads, n)
 		x.turn(g, l, o, i, c.Heads, pos, n)
@@ -239,7 +220,7 @@ func (x *draftCards) block(g *museCard, o *draftOwn, pos, n int) {
 		x.mix(g, &l.attnMix, x.out, x.x, 1, n)
 
 		g.normed(x.x, l.inner, x.in.f, c.Eps, false, n)
-		g.dense(l.innerMix.own, 4*groups, c.Hidden, x.in.f, x.own, n)
+		g.gemm(&l.innerMix.own, x.in.f, x.own, n, false)
 		x.mix(g, &l.innerMix, x.in.f, x.mixed, 0, n)
 		x.times(g, l.pair, in, x.pairs, n)
 		s.Launch(g.k["muse_glu"], cuda.Over(n*c.Inner, 256), x.pairs, x.inner.f, c.Inner, n)
@@ -249,7 +230,7 @@ func (x *draftCards) block(g *museCard, o *draftOwn, pos, n int) {
 	g.normed(x.x+cuda.Buf(4*c.Hidden), x.norm, x.in.f, c.Eps, false, n-1)
 	x.times(g, g.head, x.in, x.logits, n-1)
 	s.Launch(g.k["dflash_best"], cuda.Grid{X: n - 1, Block: 256}, x.logits, x.best, c.Vocab, min(c.Draft.Top, c.Vocab), draftRoom)
-	g.dense(x.gate, c.Draft.Rank, c.Hidden, x.in.f, x.gates, n-1)
+	g.gemm(&x.gate, x.in.f, x.gates, n-1, false)
 }
 
 // guess gives up to most tokens that the drafter expects after id, which comes next.

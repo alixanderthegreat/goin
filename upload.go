@@ -37,23 +37,6 @@ func fits(c *config) error {
 	return nil
 }
 
-func (g *gpu) alloc(values int) cuda.Buf {
-	if g.err != nil {
-		return 0
-	}
-	b, err := g.d.Alloc(4 * values)
-	g.err = err
-	return b
-}
-
-func (g *gpu) floats(x []float32) cuda.Buf {
-	b := g.alloc(len(x))
-	if g.err == nil {
-		g.err = cuda.Upload(b, x)
-	}
-	return b
-}
-
 // offsets uploads a norm's scales as the kernels want them: less the 1 that the loader added. Nothing is lost
 // for a scale between 0.5 and 2.
 func (g *gpu) offsets(x []float32) cuda.Buf {
@@ -62,12 +45,6 @@ func (g *gpu) offsets(x []float32) cuda.Buf {
 		y[i] = v - 1
 	}
 	return g.floats(y)
-}
-
-func (g *gpu) plain(m *mat) cuda.Buf {
-	x := make([]float32, m.rows*m.cols)
-	par(m.rows, func(i int) { m.row(i, x[i*m.cols:][:m.cols]) })
-	return g.floats(x)
 }
 
 func (g *gpu) vec(n int) gpuVec { return gpuVec{f: g.alloc(n), q: g.alloc(n/4 + 1), s: g.alloc(1)} }

@@ -361,15 +361,15 @@ func (p *picture) fold(order []int) []int32 {
 
 // museTower is the tower on a card. The weights stay as they are stored there, and a product has its own unpacked to f16 just before.
 type museTower struct {
-	g    *gpu
+	g    *board
 	v    *museVision
 	most int // patches in a picture
 
 	mu                         sync.Mutex // for one picture at a time
-	frames                     [2]towerMat
-	pre, post                  towerNorm
+	frames                     [2]halfMat
+	pre, post                  layerNorm
 	blocks                     []museTowerBlock
-	first, second, last        towerMat
+	first, second, last        halfMat
 	pixels, cos, sin, folds    cuda.Buf
 	x, normed, seen, q, k, val cuda.Buf // val follows k, and k q, all f16
 	wide, open                 cuda.Buf // wide is in q's place, and open is for the weights of one product
@@ -377,13 +377,13 @@ type museTower struct {
 
 type museTowerBlock struct {
 	window                 bool
-	norm1, norm2           towerNorm
+	norm1, norm2           layerNorm
 	q, k, val, o, up, down packedMat
 }
 
 // packedMat is a matrix as stored, or without codes one in f16.
 type packedMat struct {
-	towerMat
+	halfMat
 	codes, scales, low cuda.Buf
 }
 
@@ -393,48 +393,34 @@ func newMuseTower(d *cuda.Device, s *cuda.Stream, v *museVision, most int) (*mus
 	if err != nil {
 		return nil, fmt.Errorf("pictures: %w", err)
 	}
-	g, c := &gpu{d: d, s: s, k: k}, v.c.Tower
+	g, c := &board{d: d, s: s, k: k}, v.c.Tower
 	t := &museTower{g: g, v: v, most: most}
-	halves := func(rows, cols int, row func(i int, x []float32)) cuda.Buf {
-		x := make([]float32, rows*cols)
-		par(rows, func(i int) { row(i, x[i*cols:][:cols]) })
-		return g.halves(x)
-	}
-	get := func(m *mat) towerMat { return towerMat{out: m.rows, in: m.cols, w: halves(m.rows, m.cols, m.row)} }
-	norm := func(p affine) towerNorm { return towerNorm{g.plain(&p.w), g.plain(&p.b)} }
-	bytes := func(x []byte) cuda.Buf {
-		b := g.alloc((len(x) + 3) / 4)
-		if g.err == nil {
-			g.err = cuda.Upload(b, x)
-		}
-		return b
-	}
 	largest := 0
 	fine := func(m *fineMat, bias *mat) packedMat {
-		p := packedMat{towerMat: towerMat{out: m.rows, in: m.cols, b: g.plain(bias)}}
+		p := packedMat{halfMat: halfMat{out: m.rows, in: m.cols, b: g.plain(bias)}}
 		if m.codes == nil {
-			p.w = halves(m.rows, m.cols, m.row)
+			p.w = g.halves(floatsOf(m.rows, m.cols, m.row))
 			return p
 		}
-		p.codes, p.scales = bytes(m.codes), bytes(m.scales)
+		p.codes, p.scales = g.bytes(m.codes), g.bytes(m.scales)
 		if m.low != nil {
-			p.low = bytes(m.low)
+			p.low = g.bytes(m.low)
 		}
 		largest = max(largest, m.rows*m.cols)
 		return p
 	}
 	each := museLens.values()
 	for i := range t.frames {
-		t.frames[i] = towerMat{out: c.Hidden, in: each, w: halves(c.Hidden, each, func(j int, x []float32) {
+		t.frames[i] = halfMat{out: c.Hidden, in: each, w: g.halves(floatsOf(c.Hidden, each, func(j int, x []float32) {
 			row := make([]float32, 2*each)
 			v.patch.row(j, row)
 			copy(x, row[i*each:])
-		})}
+		}))}
 	}
-	t.pre, t.post, t.first, t.second, t.last = norm(v.pre), norm(v.post), get(&v.first), get(&v.second), get(&v.last)
+	t.pre, t.post, t.first, t.second, t.last = g.layerNorm(&v.pre), g.layerNorm(&v.post), g.half(&v.first), g.half(&v.second), g.half(&v.last)
 	for i := range v.blocks {
 		b := &v.blocks[i]
-		t.blocks = append(t.blocks, museTowerBlock{window: b.window, norm1: norm(b.norm1), norm2: norm(b.norm2),
+		t.blocks = append(t.blocks, museTowerBlock{window: b.window, norm1: g.layerNorm(&b.norm1), norm2: g.layerNorm(&b.norm2),
 			q: fine(&b.q, &b.bq), k: fine(&b.k, &b.bk), val: fine(&b.v, &b.bv), o: fine(&b.o, &b.bo), up: fine(&b.up, &b.bu), down: fine(&b.down, &b.bd)})
 	}
 	t.open = g.alloc((largest + 1) / 2)
@@ -528,7 +514,7 @@ func (t *museTower) see(p *picture, on func(func() error) error) error {
 // block runs one layer on n patches. They look at each other in runs, which end at ends. What goes into a product is f16.
 func (t *museTower) block(b *museTowerBlock, n int, ends []int) {
 	g, c := t.g, t.v.c.Tower
-	norm := func(w *towerNorm) {
+	norm := func(w *layerNorm) {
 		g.s.Launch(g.k["tower_norm"], cuda.Grid{X: n, Block: 256}, t.x, w.w, w.b, t.normed, c.Hidden, c.Eps)
 	}
 	norm(&b.norm1)

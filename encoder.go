@@ -138,7 +138,7 @@ func readQwen3(data []byte) (*encoderShape, error) {
 // The weights are f16, as are the inputs of the products. Everything else is f32.
 type encoder struct {
 	*encoderShape
-	g       *gpu
+	g       *board
 	words   *tensor // on the host
 	project []float32
 	layers  []encoderLayer
@@ -154,8 +154,8 @@ type encoderLayer struct {
 	turn                           *encoderTurn
 	before, after, before2, after2 cuda.Buf // norms
 	normQ, normK                   cuda.Buf
-	q, k, v, o, up, gate, down     towerMat
-	pleIn, pleGate, pleOut         towerMat
+	q, k, v, o, up, gate, down     halfMat
+	pleIn, pleGate, pleOut         halfMat
 	plePost                        cuda.Buf
 	scale                          float32
 }
@@ -195,23 +195,9 @@ func loadEncoder(dir string, card int, read func([]byte) (*encoderShape, error))
 	if err != nil {
 		return nil, err
 	}
-	d, err := cuda.Open(card)
-	if err != nil {
+	e := &encoder{encoderShape: shape, g: &board{}, turns: map[encoderLayerShape]*encoderTurn{}}
+	if err := e.g.open(card, (*cuda.Device).Encoder, func() error { e.upload(l); return l.err }); err != nil {
 		return nil, err
-	}
-	e := &encoder{encoderShape: shape, g: &gpu{d: d}, turns: map[encoderLayerShape]*encoderTurn{}}
-	err = d.Do(func() (err error) {
-		if e.g.k, err = d.Encoder(); err != nil {
-			return err
-		}
-		if e.g.s, err = d.NewStream(); err != nil {
-			return err
-		}
-		e.upload(l)
-		return errors.Join(l.err, e.g.err)
-	})
-	if err != nil {
-		return nil, errors.Join(err, d.Close())
 	}
 	return e, nil
 }
@@ -232,10 +218,10 @@ func (e *encoder) upload(l *loader) {
 		}
 		return 0
 	}
-	matrix := func(name string, out, in int) towerMat {
-		m := towerMat{out: out, in: in}
+	matrix := func(name string, out, in int) halfMat {
+		m := halfMat{out: out, in: in}
 		if t := l.find(name+".weight", out, in); t != nil {
-			m.w = g.half(l, t)
+			m.w = g.tensor(l, t)
 		}
 		return m
 	}
@@ -281,7 +267,7 @@ func (e *encoder) upload(l *loader) {
 				part := *gates
 				size := len(gates.data) / gates.rows * n
 				part.rows, part.data = n, gates.data[i*size:][:size]
-				y.pleIn = towerMat{out: n, in: n, w: g.half(l, &part)}
+				y.pleIn = halfMat{out: n, in: n, w: g.tensor(l, &part)}
 			}
 		} else {
 			y.before2 = norm(at+"post_attention_layernorm", n)
@@ -415,7 +401,7 @@ func (e *encoder) layer(l *encoderLayer, rows, longest, texts int) {
 }
 
 // add adds m times every row of from to x, by way of a norm if there is one.
-func (e *encoder) add(m *towerMat, from, norm cuda.Buf, rows int, scale float32) {
+func (e *encoder) add(m *halfMat, from, norm cuda.Buf, rows int, scale float32) {
 	if norm == 0 {
 		e.g.gemm(m, from, e.x, rows, true)
 		return

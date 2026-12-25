@@ -1,7 +1,6 @@
 package main
 
 import (
-	"errors"
 	"math"
 
 	"github.com/alixanderthegreat/goin/cuda"
@@ -14,13 +13,10 @@ import (
 // the vector as it is: slower, but close enough to the reference to test everything else against it. Then the cache
 // of keys and values is f32 too, and not f16.
 type gpu struct {
+	board
 	m     *model
 	c     *config
-	d     *cuda.Device
-	s     *cuda.Stream
-	k     map[string]cuda.Func
 	exact bool
-	err   error // the first failed allocation or upload
 
 	from, to int // its layers
 	size     int // tokens it has room for in a sequence
@@ -102,24 +98,10 @@ type gpuPLE struct {
 }
 
 func newGPU(m *model, index, from, to, size, pool int, exact bool) (*gpu, error) {
-	d, err := cuda.Open(index)
-	if err != nil {
+	g := &gpu{m: m, c: m.c, exact: exact, from: from, to: to, size: pagesOf(size) * pageTokens, pool: pagesOf(pool) * pageTokens}
+	kernels := func(d *cuda.Device) (map[string]cuda.Func, error) { return d.Kernels(!exact) }
+	if err := g.open(index, kernels, func() error { g.upload(); return nil }); err != nil {
 		return nil, err
-	}
-	g := &gpu{m: m, c: m.c, d: d, exact: exact, from: from, to: to, size: pagesOf(size) * pageTokens, pool: pagesOf(pool) * pageTokens}
-	err = d.Do(func() error {
-		var err error
-		if g.k, err = d.Kernels(!exact); err != nil {
-			return err
-		}
-		if g.s, err = d.NewStream(); err != nil {
-			return err
-		}
-		g.upload()
-		return g.err
-	})
-	if err != nil {
-		return nil, errors.Join(err, d.Close())
 	}
 	return g, nil
 }
