@@ -22,14 +22,11 @@ type museCards struct {
 // museCard is one card's part. The kernels multiply Meta's int4 weights by inputs in int8, as the model was trained to have them.
 // With exact set they take the inputs as they are, and the cache is f32: slower, and to compare with the CPU engine.
 type museCard struct {
+	board
 	m     *muse
-	d     *cuda.Device
-	s     *cuda.Stream
-	k     map[string]cuda.Func
 	exact bool
 	size  int // the tokens a sequence may have
 	line  line
-	err   error // the first failed allocation or upload
 
 	layers []museCardLayer
 	norm   cuda.Buf
@@ -131,24 +128,9 @@ func (a *museCards) close() (err error) {
 }
 
 func newMuseCard(m *muse, index, from, to, size, pool, rows int, exact bool) (*museCard, error) {
-	d, err := cuda.Open(index)
-	if err != nil {
+	g := &museCard{m: m, exact: exact, size: size, last: to == m.c.Layers}
+	if err := g.open(index, (*cuda.Device).Muse, func() error { g.upload(from, to, pool, rows); return nil }); err != nil {
 		return nil, err
-	}
-	g := &museCard{m: m, d: d, exact: exact, size: size, last: to == m.c.Layers}
-	err = d.Do(func() error {
-		var err error
-		if g.k, err = d.Muse(); err != nil {
-			return err
-		}
-		if g.s, err = d.NewStream(); err != nil {
-			return err
-		}
-		g.upload(from, to, pool, rows)
-		return g.err
-	})
-	if err != nil {
-		return nil, errors.Join(err, d.Close())
 	}
 	return g, nil
 }
@@ -193,23 +175,6 @@ func (g *museCard) most(pos, n int) int {
 		return max(1, min(n, museScores/(g.m.c.Heads*pages*pageTokens)))
 	}
 	return max(1, min(n, museParts/stretchesOf(pages)))
-}
-
-func (g *museCard) alloc(values int) cuda.Buf {
-	if g.err != nil {
-		return 0
-	}
-	b, err := g.d.Alloc(4 * values)
-	g.err = err
-	return b
-}
-
-func (g *museCard) floats(x []float32) cuda.Buf {
-	b := g.alloc(len(x))
-	if g.err == nil {
-		g.err = cuda.Upload(b, x)
-	}
-	return b
 }
 
 func (g *museCard) vec(rows, n int) museVec {

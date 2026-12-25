@@ -103,30 +103,23 @@ func newVision(l *loader) *vision {
 
 // tower is the vision part on a card. Its products run on the tensor cores, with weights and inputs rounded to f16.
 type tower struct {
-	g    *gpu
+	g    *board
 	v    *vision
 	most int // patches in a picture
 
 	mu                   sync.Mutex // for one picture at a time
-	patch, first, last   towerMat
-	frames               [2]towerMat // what patch is the sum of: for a video, whose two frames differ
+	patch, first, last   halfMat
+	frames               [2]halfMat // what patch is the sum of: for a video, whose two frames differ
 	blocks               []towerBlock
-	norm                 towerNorm
+	norm                 layerNorm
 	pixels, cos, sin     cuda.Buf
 	x, normed, q, k, val cuda.Buf // val follows k, and k q
 	seen, wide           cuda.Buf // wide is in q's place, as they are never needed at once
 }
 
-type towerMat struct {
-	out, in int
-	w, b    cuda.Buf
-}
-
-type towerNorm struct{ w, b cuda.Buf }
-
 type towerBlock struct {
-	norm1, norm2              towerNorm
-	q, k, val, proj, up, down towerMat
+	norm1, norm2              layerNorm
+	q, k, val, proj, up, down halfMat
 }
 
 // newTower puts v on the card, with room for a picture of so many pixels.
@@ -139,20 +132,14 @@ func (g *gpu) newTower(v *vision, pixels int) (*tower, error) {
 		g.k[name] = f
 	}
 	c, n := v.c, v.c.Hidden
-	t := &tower{g: g, v: v, most: pixels / (patchSide * patchSide)}
-	read := func(m *mat) []float32 {
-		x := make([]float32, m.rows*m.cols)
-		par(m.rows, func(i int) { m.row(i, x[i*m.cols:][:m.cols]) })
-		return x
+	t := &tower{g: &g.board, v: v, most: pixels / (patchSide * patchSide)}
+	weights := func(x []float32, b cuda.Buf, out, in int) halfMat {
+		return halfMat{out: out, in: in, w: g.halves(x), b: b}
 	}
-	weights := func(x []float32, b cuda.Buf, out, in int) towerMat {
-		return towerMat{out: out, in: in, w: g.halves(x), b: b}
-	}
-	get := func(p affine) towerMat { return weights(read(&p.w), g.plain(&p.b), p.w.rows, p.w.cols) }
-	norm := func(p affine) towerNorm { return towerNorm{g.plain(&p.w), g.plain(&p.b)} }
+	get := func(p affine) halfMat { return weights(p.w.floats(), g.plain(&p.b), p.w.rows, p.w.cols) }
 
 	// An image is a film of two equal frames, so the weights for both can be added up.
-	all, sum := read(&v.patch), make([]float32, n*patchValues)
+	all, sum := v.patch.floats(), make([]float32, n*patchValues)
 	const plane = patchSide * patchSide
 	for frame, bias := range [2]cuda.Buf{g.plain(&v.bias), g.floats(make([]float32, n))} {
 		one := make([]float32, len(sum))
@@ -163,36 +150,22 @@ func (g *gpu) newTower(v *vision, pixels int) (*tower, error) {
 		t.frames[frame] = weights(one, bias, n, patchValues)
 	}
 	t.patch = weights(sum, t.frames[0].b, n, patchValues)
-	for _, b := range v.blocks {
-		y := towerBlock{norm1: norm(b.norm1), norm2: norm(b.norm2), proj: get(b.proj), up: get(b.up), down: get(b.down)}
+	for i := range v.blocks {
+		b := &v.blocks[i]
+		y := towerBlock{norm1: g.layerNorm(&b.norm1), norm2: g.layerNorm(&b.norm2), proj: get(b.proj), up: get(b.up), down: get(b.down)}
 		all := get(b.qkv)
-		for i, part := range []*towerMat{&y.q, &y.k, &y.val} {
-			*part = towerMat{out: n, in: n, w: all.w + cuda.Buf(2*i*n*n), b: all.b + cuda.Buf(4*i*n)}
+		for i, part := range []*halfMat{&y.q, &y.k, &y.val} {
+			*part = halfMat{out: n, in: n, w: all.w + cuda.Buf(2*i*n*n), b: all.b + cuda.Buf(4*i*n)}
 		}
 		t.blocks = append(t.blocks, y)
 	}
-	t.norm, t.first, t.last = norm(v.norm), get(v.first), get(v.last)
+	t.norm, t.first, t.last = g.layerNorm(&v.norm), get(v.first), get(v.last)
 
 	t.pixels, t.cos, t.sin = g.alloc(t.most*patchValues), g.alloc(t.most*visionHead/2), g.alloc(t.most*visionHead/2)
 	t.x, t.normed, t.seen = g.alloc(t.most*n), g.alloc(t.most*n), g.alloc(t.most*n)
 	t.q = g.alloc(t.most * max(3*n, c.Inner))
 	t.k, t.val, t.wide = t.q+cuda.Buf(4*t.most*n), t.q+cuda.Buf(8*t.most*n), t.q
 	return t, g.err
-}
-
-func (g *gpu) halves(x []float32) cuda.Buf {
-	b := g.alloc((len(x) + 1) / 2)
-	if g.err == nil {
-		y := make([]uint16, len(x))
-		const some = 1 << 14
-		par((len(x)+some-1)/some, func(i int) {
-			for j := i * some; j < min((i+1)*some, len(x)); j++ {
-				y[j] = toF16(x[j])
-			}
-		})
-		g.err = cuda.Upload(b, y)
-	}
-	return b
 }
 
 // place gives the patches' place vectors, between the four nearest of the square that the model knows, and the cosines
@@ -241,10 +214,10 @@ func (t *tower) see(p *picture, on func(func() error) error) error {
 	}
 	places, cos, sin := t.v.place(p)
 	values := [][]float32{p.values(p.rgb)}
-	layers := []*towerMat{&t.patch}
+	layers := []*halfMat{&t.patch}
 	if p.second != nil {
 		values = append(values, p.values(p.second))
-		layers = []*towerMat{&t.frames[0], &t.frames[1]}
+		layers = []*halfMat{&t.frames[0], &t.frames[1]}
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -298,24 +271,4 @@ func (t *tower) block(b *towerBlock, rows int) {
 	t.g.gemm(&b.up, t.normed, t.wide, rows, false)
 	t.g.gelu(t.wide, rows*c.Inner, 0)
 	t.g.gemm(&b.down, t.wide, t.x, rows, true)
-}
-
-// gemm sets y to w times every row of x, or adds that to y.
-func (g *gpu) gemm(w *towerMat, x, y cuda.Buf, rows int, add bool) {
-	more := 0
-	if add {
-		more = 1
-	}
-	g.s.Launch(g.k["gemm_f16f32_tc80"], cuda.Grid{X: (w.out + 127) / 128, Y: (rows + 127) / 128, Block: 256},
-		w.w, x, w.b, w.out, w.in, rows, y, more)
-}
-
-// normalize sets y to the layer norm of every row of x.
-func (g *gpu) normalize(n *towerNorm, x, y cuda.Buf, rows, cols int, eps float32) {
-	g.s.Launch(g.k["vision_norm"], cuda.Grid{X: rows, Block: 256}, x, n.w, n.b, y, cols, eps)
-}
-
-// gelu is the exact one if exact is 1, or its tanh approximation.
-func (g *gpu) gelu(x cuda.Buf, n, exact int) {
-	g.s.Launch(g.k["vision_gelu"], cuda.Over(n, 256), x, n, exact)
 }

@@ -64,16 +64,16 @@ func (c *whisperConfig) check() error {
 // The weights are f16, as the larger checkpoints have them, and so are the inputs of products of many rows.
 type whisper struct {
 	c *whisperConfig
-	g *gpu
+	g *board
 
 	words, places *tensor // on the host: a token's vector, and what is added to it for its place
 
-	conv1, conv2     towerMat
+	conv1, conv2     halfMat
 	spots            cuda.Buf
 	enc              []whisperBlock
 	dec              []whisperBlock
-	encNorm, decNorm towerNorm
-	head             towerMat
+	encNorm, decNorm layerNorm
+	head             halfMat
 
 	mels, x, normed, wide, seen cuda.Buf // the encoder's, and the decoder's too, which needs less
 	q, k, v                     cuda.Buf // v follows k, and k q
@@ -82,16 +82,16 @@ type whisper struct {
 }
 
 type whisperAttention struct {
-	norm        towerNorm
-	q, k, v, o  towerMat
+	norm        layerNorm
+	q, k, v, o  halfMat
 	keys, value cuda.Buf // the decoder's, kept
 }
 
 type whisperBlock struct {
 	self     whisperAttention
 	cross    whisperAttention // the decoder's, to what was heard
-	norm     towerNorm
-	up, down towerMat
+	norm     layerNorm
+	up, down halfMat
 }
 
 // loadWhisper puts a released checkpoint on a card.
@@ -112,23 +112,9 @@ func loadWhisper(dir string, card int) (*whisper, error) {
 	if err != nil {
 		return nil, err
 	}
-	d, err := cuda.Open(card)
-	if err != nil {
+	w := &whisper{c: c, g: &board{}, row: make([]float32, c.Vocab)}
+	if err := w.g.open(card, (*cuda.Device).Speech, func() error { w.upload(l); return l.err }); err != nil {
 		return nil, err
-	}
-	w := &whisper{c: c, g: &gpu{d: d}, row: make([]float32, c.Vocab)}
-	err = d.Do(func() (err error) {
-		if w.g.k, err = d.Speech(); err != nil {
-			return err
-		}
-		if w.g.s, err = d.NewStream(); err != nil {
-			return err
-		}
-		w.upload(l)
-		return errors.Join(l.err, w.g.err)
-	})
-	if err != nil {
-		return nil, errors.Join(err, d.Close())
 	}
 	return w, nil
 }
@@ -144,12 +130,12 @@ func (w *whisper) upload(l *loader) {
 		}
 		return g.floats(t.floats())
 	}
-	norm := func(name string) towerNorm { return towerNorm{vector(name+".weight", n), vector(name+".bias", n)} }
+	norm := func(name string) layerNorm { return layerNorm{vector(name+".weight", n), vector(name+".bias", n)} }
 	// cols is the last dimension as it is stored, which is not all of in for a convolution.
-	matrix := func(name string, out, in, cols int, biased bool) towerMat {
-		m := towerMat{out: out, in: in}
+	matrix := func(name string, out, in, cols int, biased bool) halfMat {
+		m := halfMat{out: out, in: in}
 		if t := l.find(name+".weight", out*in/cols, cols); t != nil {
-			m.w = g.half(l, t)
+			m.w = g.tensor(l, t)
 		}
 		if biased {
 			m.b = vector(name+".bias", out)
@@ -185,7 +171,7 @@ func (w *whisper) upload(l *loader) {
 	if l.err != nil {
 		return
 	}
-	w.head = towerMat{out: c.Vocab, in: n, w: g.half(l, w.words)}
+	w.head = halfMat{out: c.Vocab, in: n, w: g.tensor(l, w.words)}
 	// The second convolution's input is twice as long as the rest, and goes where the queries and keys will.
 	rows := max(c.Frames, c.Size)
 	w.mels, w.x, w.normed, w.seen = g.alloc(c.Mels*windowFrames), g.alloc(rows*n), g.alloc(rows*n), g.alloc(rows*n)
@@ -210,11 +196,7 @@ func openTensors(dir string) (*loader, error) {
 }
 
 // floats gives a tensor's values, which are bf16, f16 or f32.
-func (t *tensor) floats() []float32 {
-	x := make([]float32, t.rows*t.cols)
-	par(t.rows, func(i int) { t.row(i, x[i*t.cols:][:t.cols]) })
-	return x
-}
+func (t *tensor) floats() []float32 { return floatsOf(t.rows, t.cols, t.row) }
 
 // row gives a row's values.
 func (t *tensor) row(i int, x []float32) {
@@ -234,8 +216,8 @@ func (t *tensor) row(i int, x []float32) {
 	}
 }
 
-// half puts a tensor on the card as f16.
-func (g *gpu) half(l *loader, t *tensor) cuda.Buf {
+// tensor puts a tensor on the card as f16.
+func (g *board) tensor(l *loader, t *tensor) cuda.Buf {
 	if t.dtype != "F16" {
 		return g.halves(t.floats())
 	}
@@ -366,7 +348,7 @@ func (w *whisper) attend(a *whisperAttention, rows, keys, at int) {
 }
 
 // mul sets y to m times every row of x. The tensor cores' kernel is for many rows.
-func (w *whisper) mul(m *towerMat, x, y cuda.Buf, rows int) {
+func (w *whisper) mul(m *halfMat, x, y cuda.Buf, rows int) {
 	if rows >= 16 {
 		w.g.gemm(m, x, y, rows, false)
 		return
@@ -379,6 +361,6 @@ func (w *whisper) add(y cuda.Buf, rows int) {
 	w.g.s.Launch(w.g.k["speech_add"], cuda.Over(n, 256), w.x, y, n)
 }
 
-func (w *whisper) normalize(n *towerNorm, rows int) {
+func (w *whisper) normalize(n *layerNorm, rows int) {
 	w.g.normalize(n, w.x, w.normed, rows, w.c.Hidden, 1e-5)
 }
