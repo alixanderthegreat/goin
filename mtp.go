@@ -165,7 +165,7 @@ func likeliest(logits []float32) (id int, chance float64) {
 // guess gives up to most tokens that the model expects after id, which comes next.
 func (q *seq) guess(id, most int) (ids []int, err error) {
 	at, last := q.at[0], len(q.parts)-1
-	most = min(most, mostOwn, q.pages*pageTokens-at, q.parts[0].size-at)
+	most = min(most, mostOwn, q.holds()-at)
 	if q.parts[last].mtp == nil || q.parts[last].small == nil || at == 0 || most <= 0 {
 		return nil, nil
 	}

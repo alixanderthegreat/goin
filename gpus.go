@@ -32,29 +32,22 @@ type seq struct {
 	recent  []int       // the n-gram table's tokens
 	seen    pictures    // what the tokens to come may be of
 	spots   []spot      // its tokens'
-	table   []int32     // the page of the pool that each pageTokens tokens are in
-	pages   int         // how many of the table are set
 	row     []float32   // a token's streams on their way from one card to the next
 	streams [][]float32 // and a batch's: two buffers for every card
 	logits  []float32
 	checked []int // the last check's tokens
 	before  []int // and recent before them
+	pageTable
 	pace
 }
 
 // gpuSeq is what a card holds of a sequence, but for the keys and values.
 type gpuSeq struct {
-	table  cuda.Buf
-	placed int        // how much of the table is on the card
 	all    cuda.Buf   // what gpu.kept lists
 	blocks []cuda.Buf // the index blocks of each layer that has them, and of the guesser
 	undo   *undo      // nil if it does no checks
 	batch  *batch     // for its prompts, or nil
 }
-
-const pageTokens = 64 // of the kernels' key and value cache
-
-func pagesOf(tokens int) int { return (tokens + pageTokens - 1) / pageTokens }
 
 // newGPUs copies m to the cards, layers[i] of its layers to cards[i]. A sequence can have size tokens, and all of them
 // pool. m must not be stepped while they are in use.
@@ -95,7 +88,7 @@ func (a *gpus) close() (err error) {
 func (a *gpus) open() (*seq, error) {
 	c := a.parts[0].c
 	q := &seq{gpus: a, at: make([]int, len(a.parts)), own: make([]gpuSeq, len(a.parts)), recent: make([]int, c.NGram),
-		table: make([]int32, a.parts[0].size/pageTokens), row: make([]float32, c.Streams*c.Hidden), logits: make([]float32, c.Vocab)}
+		pageTable: newPageTable(a.parts[0].size, len(a.parts)), row: make([]float32, c.Streams*c.Hidden), logits: make([]float32, c.Vocab)}
 	if a.rows > 0 {
 		q.streams = make([][]float32, 2*len(a.parts))
 		for i := range q.streams {
@@ -104,6 +97,7 @@ func (a *gpus) open() (*seq, error) {
 	}
 	for i, g := range a.parts {
 		err := g.d.Do(func() (err error) {
+			q.copies[i].at = g.alloc(len(q.table))
 			if q.own[i], err = g.newSeq(); err == nil && a.checks > 1 {
 				q.own[i].undo, err = g.newUndo(a.checks)
 			}
@@ -118,23 +112,6 @@ func (a *gpus) open() (*seq, error) {
 	}
 	a.seqs, a.paces = append(a.seqs, q), append(a.paces, &q.pace)
 	return q, q.reset()
-}
-
-// place gives the sequence pages of the pool from the page at on, and takes those it had there.
-func (q *seq) place(at int, pages []int32) {
-	q.pages = at + copy(q.table[at:], pages)
-	for i := range q.own {
-		q.own[i].placed = min(q.own[i].placed, at)
-	}
-}
-
-// placeAll is for a sequence that has the pool to itself.
-func (q *seq) placeAll() {
-	pages := make([]int32, len(q.table))
-	for i := range pages {
-		pages[i] = int32(i)
-	}
-	q.place(0, pages)
 }
 
 // on runs f on a card, with the sequence in place there.
@@ -203,7 +180,7 @@ func (q *seq) restore(k *mark) error {
 
 // room is an error if the sequence can't take n more tokens.
 func (q *seq) room(n int) error {
-	if have := min(q.pages*pageTokens, q.parts[0].size); n > have-q.at[0] {
+	if have := q.holds(); n > have-q.at[0] {
 		return fmt.Errorf("no room for more than %d tokens", have)
 	}
 	return nil

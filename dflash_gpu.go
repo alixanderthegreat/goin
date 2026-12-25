@@ -255,7 +255,7 @@ func (x *draftCards) block(g *museCard, o *draftOwn, pos, n int) {
 // guess gives up to most tokens that the drafter expects after id, which comes next.
 func (q *museSeq) guess(id, most int) ([]int, error) {
 	x, at := q.draft, q.at[0]
-	most = min(most, q.pages*pageTokens-at, q.parts[0].size-at)
+	most = min(most, q.holds()-at)
 	if x == nil || at == 0 || most <= 0 || id >= x.d.c.Vocab {
 		return nil, nil
 	}
@@ -297,7 +297,7 @@ func (q *museSeq) guess(id, most int) ([]int, error) {
 // check takes tokens with the logits after each, which are on the last card until the next check.
 func (q *museSeq) check(ids []int) (n int, err error) {
 	at, vocab := q.at[0], q.parts[0].m.c.Vocab
-	most := min(len(ids), q.checks, min(q.pages*pageTokens, q.parts[0].size)-at)
+	most := min(len(ids), q.checks, q.holds()-at)
 	if most < 1 || ids[0] < 0 || ids[0] >= vocab {
 		return 0, fmt.Errorf("no room for a token, or none that is in the vocabulary: %d", ids[0])
 	}
