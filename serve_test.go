@@ -276,7 +276,8 @@ func TestMuseHeads(t *testing.T) {
 		}
 	}
 	// With no more thoughts but no grammar, a tool may be called, even one whose name begins like "self".
-	for text, want := range map[string]bool{" to=self": false, " to=user": true, " to=commentary": true, " to=look": true, " to=": false, " to=s": false, "": true} {
+	for text, want := range map[string]bool{" to=self": false, " to=user": true, " to=commentary": true, " to=look": true, " to=": false, " to=s": false,
+		"": false, " to": false, " to:self to=user": false, "assistant to=user": true, "assistant": false} {
 		r := k.newMuseReply(&chat{})
 		allowed := true
 		for _, id := range append(k.text(nil, text), k.special[museMessage]) {
