@@ -452,6 +452,7 @@ type format struct {
 	prompt  func(c *chat) (ids []int, system int, err error)
 	reader  func(c *chat, callID string) replyReader // for what follows a prompt of c
 	sampler sampler
+	least   int // tokens that it may think for whoever wants no thinking, if it can't do without
 }
 
 // replyReader reads a reply, token by token. A token is reasoning, or the answer's, or, in some formats, about what follows.
@@ -473,7 +474,7 @@ func qwenFormat(t *tokenizer) format {
 		r := t.newReply(c)
 		r.callID = callID
 		return r
-	}, sampler{temperature: 1, topK: 20, topP: 0.95}}
+	}, sampler{temperature: 1, topK: 20, topP: 0.95}, 0}
 }
 
 // reply reads the model's tokens. The parts are told apart by control tokens, not by what the text says.

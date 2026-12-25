@@ -205,7 +205,7 @@ func TestServeMuse(t *testing.T) {
 		return h, out
 	}, []spoken{
 		{name: "plain", says: " to=self<|message|>hm" + next + " to=user<|message|>Hi 🙂<|eot|>", reasoning: "hm", content: "Hi 🙂", finish: "stop"},
-		{name: "calls", says: " to=commentary<|message|>See:" + next + call + next + call + "<|eot|>", content: "See:", finish: "tool_calls",
+		{name: "calls", says: " to=commentary<|message|>See:" + next + call + next + call + "<|eot|>", ask: `,"tools":[{"type":"function","function":{"name":"look"}}]`, content: "See:", finish: "tool_calls",
 			calls: []string{`look {"at": 7}`, `look {"at": 7}`}},
 		{name: "a stop", says: " to=self<|message|>one two" + next + " to=user<|message|>one two three<|eot|>", ask: `,"stop":" two t"`, reasoning: "one two", content: "one", finish: "stop"},
 		// What it says goes on where the server ended the thought: with the message to the user.
@@ -218,9 +218,19 @@ func TestServeMuse(t *testing.T) {
 			ask: `,"temperature":0,"grammar":"root ::= [0-9] \"!\"?"`, reasoning: "hm\ufffd", content: "0", finish: "stop"}, // the first token instead: half a character
 	})
 	_, _, s, _ := serverOf(t, mustMuseTokenizer(t, museText), museFormat, "")
-	for ask, none := range map[string]bool{"": false, `,"reasoning_effort":"low"`: false, `,"reasoning_effort":"off"`: true, `,"enable_thinking":false`: true} {
+	// It can't do without any thought, so whoever wants none gets a little.
+	s.effort = "medium"
+	for ask, want := range map[string]struct {
+		think  int
+		effort string
+	}{
+		`,"max_tokens":1200`: {900, "medium"}, `,"max_tokens":1200,"reasoning_effort":"low"`: {900, "low"},
+		`,"max_tokens":1200,"chat_template_kwargs":{"reasoning_effort":"high"}`: {900, "high"},
+		`,"max_tokens":1200,"reasoning_effort":"off"`:                           {256, "off"}, `,"max_tokens":1200,"enable_thinking":false`: {256, ""},
+		`,"max_tokens":40,"enable_thinking":false`: {10, ""}, `,"max_tokens":1200,"enable_thinking":false,"thinking_token_budget":0`: {0, ""},
+	} {
 		q, err := s.prepare(strings.NewReader("{" + hello + ask + "}"))
-		if err != nil || (q.think == 0) != none || q.sampler.topK != 64 {
+		if err != nil || q.think != want.think || q.Effort != want.effort || q.sampler.topK != 64 {
 			t.Errorf("%s: %+v, %v", ask, q, err)
 		}
 	}
@@ -275,17 +285,25 @@ func TestMuseHeads(t *testing.T) {
 			t.Errorf("after a thought, token %d (%q): allowed %v", id, k.piece(id), r.allows(id, true, false))
 		}
 	}
-	// With no more thoughts but no grammar, a tool may be called, even one whose name begins like "self".
-	for text, want := range map[string]bool{" to=self": false, " to=user": true, " to=commentary": true, " to=look": true, " to=": false, " to=s": false,
-		"": false, " to": false, " to:self to=user": false, "assistant to=user": true, "assistant": false} {
-		r := k.newMuseReply(&chat{})
-		allowed := true
-		for _, id := range append(k.text(nil, text), k.special[museMessage]) {
-			allowed = allowed && r.allows(id, true, false)
-			r.add(id)
-		}
-		if allowed != want {
-			t.Errorf("a head %q: allowed %v", text, allowed)
+	// Without a grammar a head has to name somebody there is, and of the tools one that was offered.
+	tools := []json.RawMessage{json.RawMessage(`{"type":"function","function":{"name":"selfie"}}`), json.RawMessage(`{"type":"namespace","name":"web","tools":[{"name":"find"}]}`)}
+	const never, always, thinking, offered = 0, 1, 2, 3 // when a head is allowed
+	for text, when := range map[string]int{" to=user": always, "assistant to=user": always, " to=self": thinking, "assistant to=self": thinking,
+		" to=commentary": offered, " to=selfie": offered, " to=web.find": offered, " to=web.other": offered,
+		"": never, "assistant": never, " to=": never, " to": never, " to=s": never, " to=plan": never, " to=web.": never, " to=web.a b": never,
+		" to=user, briefly": never, " to:self to=user": never, " Need a short reply to=user": never} {
+		for _, spent := range []bool{false, true} {
+			for _, with := range [][]json.RawMessage{nil, tools} {
+				r := k.newMuseReply(&chat{Tools: with})
+				allowed := true
+				for _, id := range append(k.text(nil, text), k.special[museMessage]) {
+					allowed = allowed && r.allows(id, spent, false)
+					r.add(id)
+				}
+				if want := when == always || when == thinking && !spent || when == offered && with != nil; allowed != want {
+					t.Errorf("a head %q, thoughts spent %v, %d tools: allowed %v", text, spent, len(with), allowed)
+				}
+			}
 		}
 	}
 }
@@ -368,6 +386,36 @@ func testReplies(t *testing.T, server func(t *testing.T, says string) (*httptest
 				}
 			}
 		})
+	}
+}
+
+func TestOtherNames(t *testing.T) {
+	h, _, s, _ := testServer(t, "</think>x<|im_end|>")
+	s.also = []string{"old", "older"}
+	for name, want := range map[string]int{"test/model": 200, "old": 200, "older": 200, "oldest": 404} {
+		status, body := post(t, h, `{"model":"`+name+`",`+hello+`}`)
+		if status != want || status == 200 && !strings.Contains(body, `"model":"test/model"`) {
+			t.Errorf("%s: status %d: %s", name, status, body)
+		}
+	}
+	r, _ := http.NewRequest("GET", h.URL+"/v1/models", nil)
+	r.Header.Set("Authorization", "Bearer secret")
+	resp, err := http.DefaultClient.Do(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var list struct {
+		Data []struct {
+			ID    string
+			Alias string `json:"alias_of"`
+		}
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := fmt.Sprint(list.Data), "[{test/model } {old test/model} {older test/model}]"; got != want {
+		t.Errorf("listed %s, want %s", got, want)
 	}
 }
 

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -38,7 +39,8 @@ type options struct {
 
 // chatOptions is the chat model's part. There is none without a dir.
 type chatOptions struct {
-	dir, drafter, name, split               string
+	dir, drafter, name, effort, split       string
+	also                                    []string // other names it answers to
 	talks, size, pool, batch, draft, pixels int
 }
 
@@ -140,6 +142,8 @@ func readOptions(args []string, out io.Writer) (o options, err error) {
 	f.StringVar(&c.drafter, "drafter", "", "the `folder` of a DFlash-2 drafter for the model, which guesses for Muse Glimmer")
 	f.IntVar(&c.pixels, "pixels", 1<<21, "the most `pixels` in a picture or a video's frame: a larger one is shrunk. A token is 1024 of them, or 784 for Muse Glimmer. 0 is for no pictures, and leaves 1.2 GB of the first card free, or 2.2 GB")
 	f.StringVar(&c.name, "model", "", "the model's `name` (default the folder's)")
+	also := f.String("also", "", "other `names` to answer to, such as a,b: those of a model that this one replaces. Replies have the name of -model")
+	f.StringVar(&c.effort, "effort", "", "how hard to think for a request that has no reasoning_effort: low, medium, high or xhigh (default the model's own, which is the most)")
 	o.small = make([]smallOptions, len(smallKinds))
 	for i, kind := range smallKinds {
 		x := &o.small[i]
@@ -172,6 +176,14 @@ func readOptions(args []string, out io.Writer) (o options, err error) {
 	if chats {
 		if c.name, err = nameOr(c.name, c.dir); err != nil {
 			return o, err
+		}
+		if *also != "" {
+			c.also = strings.Split(*also, ",")
+		}
+		for _, x := range c.also {
+			if !plainName.MatchString(x) {
+				return o, wrongName(x)
+			}
 		}
 	}
 	for i := range o.small {
@@ -218,9 +230,13 @@ func nameOr(name, dir string) (string, error) {
 		name = filepath.Base(full)
 	}
 	if !plainName.MatchString(name) {
-		return "", fmt.Errorf("model name %q: only letters, digits and ._/-", name)
+		return "", wrongName(name)
 	}
 	return name, nil
+}
+
+func wrongName(name string) error {
+	return fmt.Errorf("model name %q: only letters, digits and ._/-", name)
 }
 
 // listen opens the address. Other machines may reach it only if there is a key.
@@ -282,6 +298,11 @@ func (s *server) loadChat(o chatOptions) error {
 	}
 	for _, k := range s.talks.all {
 		k.drafts = drafts
+	}
+	s.also = o.also
+	s.effort = o.effort
+	if _, _, err := s.format.prompt(&chat{Effort: o.effort, Messages: []message{{Role: "user", Content: json.RawMessage(`"hi"`)}}}); err != nil {
+		return fmt.Errorf("-effort: %w", err)
 	}
 	s.origins[s.name] = origin{o.dir, cards}
 	return nil
