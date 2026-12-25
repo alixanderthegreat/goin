@@ -605,10 +605,17 @@ func (r *museReply) allows(id int, spent, held bool) bool {
 		}
 		return slices.ContainsFunc(heads, func(s string) bool { return strings.HasPrefix(s, head) })
 	}
-	_, to, addressed := strings.Cut(head, "to=")
+	// Kept from to=self halfway, the model would end the head there or write around it, and think aloud in the answer.
+	before, to, addressed := strings.Cut(head, "to=")
+	if !addressed {
+		return !special && (strings.HasPrefix(" to=", head) || strings.HasPrefix("assistant to=", head))
+	}
+	if before != " " && before != "assistant " {
+		return false
+	}
 	to = strings.TrimSpace(to)
 	if special {
-		return !addressed || to != ""
+		return to != ""
 	}
 	return to == "" || !strings.HasPrefix("self", to) && !strings.HasPrefix(to, "self")
 }
