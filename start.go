@@ -259,27 +259,80 @@ func (s *server) loadChat(o chatOptions) error {
 	if err != nil {
 		return err
 	}
-	if s.t, err = loadTokenizer(o.dir); err != nil {
-		return err
-	}
-	m, err := load(o.dir)
+	_, kind, _, err := textConfig(filepath.Join(o.dir, "config.json"))
 	if err != nil {
 		return err
+	}
+	var engines []engine
+	drafts := 0
+	if kind == museType {
+		engines, err = s.loadMuse(o, cards, layers)
+	} else {
+		engines, drafts, err = s.loadQwen(o, cards, layers)
+	}
+	if err != nil {
+		return err
+	}
+	if s.talks, err = newTalks(engines, o.size, o.pool); err != nil {
+		return err
+	}
+	for _, k := range s.talks.all {
+		k.drafts = drafts
+	}
+	s.origins[s.name] = origin{o.dir, cards}
+	return nil
+}
+
+// loadMuse gives a sequence for every conversation. Muse Glimmer has no pictures and no guesses yet.
+func (s *server) loadMuse(o chatOptions, cards, layers []int) ([]engine, error) {
+	t, err := loadMuseTokenizer(o.dir)
+	if err != nil {
+		return nil, err
+	}
+	s.t, s.format = t, museFormat(t)
+	m, err := loadMuse(o.dir)
+	if err != nil {
+		return nil, err
+	}
+	a, err := newMuseCards(m, cards, layers, o.size, o.pool, min(o.batch, o.size, museRows), false)
+	if err != nil {
+		return nil, err
+	}
+	s.closers = append(s.closers, a.close)
+	engines := make([]engine, o.talks)
+	for i := range engines {
+		if engines[i], err = a.open(); err != nil {
+			return nil, err
+		}
+	}
+	return engines, nil
+}
+
+// loadQwen does so for Qwen4, and gives how many tokens it can guess at once.
+func (s *server) loadQwen(o chatOptions, cards, layers []int) ([]engine, int, error) {
+	t, err := loadTokenizer(o.dir)
+	if err != nil {
+		return nil, 0, err
+	}
+	s.t, s.format = t, qwenFormat(t)
+	m, err := load(o.dir)
+	if err != nil {
+		return nil, 0, err
 	}
 	if o.draft == 0 {
 		m.mtp = nil
 	}
 	g, err := newGPUs(m, cards, layers, o.size, o.pool, false)
 	if err != nil {
-		return err
+		return nil, 0, err
 	}
 	s.closers = append(s.closers, g.close)
 	if err := g.batches(min(o.batch, o.size), true); err != nil {
-		return err
+		return nil, 0, err
 	}
 	if m.vision != nil && o.pixels > 0 {
 		if err := g.see(o.pixels); err != nil {
-			return fmt.Errorf("%w (-pixels 0 does without pictures)", err)
+			return nil, 0, fmt.Errorf("%w (-pixels 0 does without pictures)", err)
 		}
 		s.pixels = o.pixels
 	}
@@ -287,17 +340,10 @@ func (s *server) loadChat(o chatOptions) error {
 	engines := make([]engine, o.talks)
 	for i := range engines {
 		if engines[i], err = g.open(); err != nil {
-			return err
+			return nil, 0, err
 		}
 	}
-	if s.talks, err = newTalks(engines, o.size, o.pool); err != nil {
-		return err
-	}
-	for _, k := range s.talks.all {
-		k.drafts = min(o.draft, g.checks-1)
-	}
-	s.origins[s.name] = origin{o.dir, cards}
-	return nil
+	return engines, min(o.draft, g.checks-1), nil
 }
 
 // close gives the cards back, the last model first.

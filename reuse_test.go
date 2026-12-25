@@ -83,6 +83,21 @@ func (e *tape) restore(k *mark) error {
 
 func (e *tape) reset() error { e.pos = 0; return nil }
 
+// loose is a tape that can go back to any token.
+type loose struct{ *tape }
+
+func (loose) anywhere() {}
+
+func (e loose) restore(k *mark) error {
+	if len(k.recent) > 0 {
+		return errors.New("a mark was used")
+	}
+	e.pos = k.pos
+	return nil
+}
+
+func (e loose) save() (*mark, error) { return &mark{pos: e.pos}, nil }
+
 // talkOf is a conversation with a pool to itself.
 func talkOf(t *testing.T, e engine, size int) *talk {
 	t.Helper()
@@ -210,10 +225,18 @@ func fed(x []float32, _ int, err error) ([]float32, error) { return x, err }
 
 // TestTalkRandom compares every answer with a fresh engine's, over requests that part from the last anywhere.
 func TestTalkRandom(t *testing.T) {
+	marked, roaming := testTalkRandom(t, newTape()), testTalkRandom(t, loose{newTape()})
+	if marked == 0 || roaming <= marked {
+		t.Errorf("reused %d tokens with marks, and %d without the need for any", marked, roaming)
+	}
+}
+
+func testTalkRandom(t *testing.T, e engine) (saved int) {
 	r := rand.New(rand.NewPCG(1, 2))
-	k := talkOf(t, newTape(), 1<<16)
-	ids, saved := upTo(20), 0
+	k := talkOf(t, e, 1<<16)
+	ids := upTo(20)
 	for i := range 3000 {
+		before := ids
 		ids = slices.Clone(ids[:1+r.IntN(len(ids))])
 		for range r.IntN(40) {
 			ids = append(ids, r.IntN(3))
@@ -222,6 +245,9 @@ func TestTalkRandom(t *testing.T) {
 		logits, reused, err := k.read(t.Context(), ids, cuts...)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if k.roams && i > 0 && reused < same(before, ids)-1 {
+			t.Fatalf("request %d: reused %d of %d", i, reused, same(before, ids))
 		}
 		saved += reused
 		for range r.IntN(5) {
@@ -237,9 +263,15 @@ func TestTalkRandom(t *testing.T) {
 			t.Fatalf("%d marks", len(k.marks))
 		}
 	}
-	if saved == 0 {
-		t.Error("nothing was ever reused")
+	return saved
+}
+
+// same counts the tokens that a and b both start with.
+func same(a, b []int) (n int) {
+	for n < min(len(a), len(b)) && a[n] == b[n] {
+		n++
 	}
+	return n
 }
 
 // TestReuse holds a conversation on the card and compares every logit, by its bits, with an engine that reads

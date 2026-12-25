@@ -9,13 +9,11 @@ import (
 	"github.com/alixanderthegreat/goin/cuda"
 )
 
-// museCards is Muse Glimmer on one or more cards, each with its own run of layers, and one sequence.
+// museCards is Muse Glimmer on one or more cards, each with its own run of layers. muse_seq.go has its sequences.
 type museCards struct {
-	parts  []*museCard
-	pos    int
-	rows   int // the most tokens in a batch
-	x      []float32
-	logits []float32
+	parts []*museCard
+	rows  int // the most tokens in a batch
+	paces paces
 }
 
 // museCard is one card's part. The kernels multiply Meta's int4 weights by inputs in int8, as the model was trained to have them.
@@ -26,20 +24,23 @@ type museCard struct {
 	s     *cuda.Stream
 	k     map[string]cuda.Func
 	exact bool
-	size  int   // the tokens it has room for
+	size  int // the tokens a sequence may have
+	line  line
 	err   error // the first failed allocation or upload
 
 	layers []museCardLayer
 	norm   cuda.Buf
 	head   museMat
 
-	table, freq          cuda.Buf
-	x, out, heads, pairs cuda.Buf
-	in, attn, inner      museVec
-	parts, ends          cuda.Buf // of what the tokens find, by stretches of the cache
-	scores               cuda.Buf // only with exact set
-	logits               cuda.Buf
-	last                 bool // whether it has the head
+	table, x cuda.Buf // of the sequence it is at, which museSeq.use sets
+
+	freq              cuda.Buf
+	out, heads, pairs cuda.Buf
+	in, attn, inner   museVec
+	parts, ends       cuda.Buf // of what the tokens find, by stretches of the cache
+	scores            cuda.Buf // only with exact set
+	logits            cuda.Buf
+	last              bool // whether it has the head
 }
 
 // museMat is a matrix on a card: the codes as stored, and for each 256 a word with the scale and the offset.
@@ -66,12 +67,13 @@ const (
 	museScores  = 1 << 26 // the most scores of a batch, with exact set
 	museParts   = 1 << 14 // the most stretches, over all tokens of a batch
 	museStretch = 16      // pages, as in muse.cu
+	museRows    = 256     // the most tokens in a batch
 	museFew     = 8       // from so many tokens on, products go to the tensor cores
 )
 
-// newMuseCards copies m to the cards, layers[i] of its layers to cards[i], with room for size tokens, which it reads
-// rows at a time.
-func newMuseCards(m *muse, cards, layers []int, size, rows int, exact bool) (*museCards, error) {
+// newMuseCards copies m to the cards, layers[i] of its layers to cards[i], for sequences of up to size
+// tokens, which it reads up to rows at a time. All of them together can have pool tokens.
+func newMuseCards(m *muse, cards, layers []int, size, pool, rows int, exact bool) (*museCards, error) {
 	c, sum := m.c, 0
 	for _, n := range layers {
 		if n < 1 {
@@ -94,9 +96,9 @@ func newMuseCards(m *muse, cards, layers []int, size, rows int, exact bool) (*mu
 			return nil, errors.New("the cards can't take this model: " + rule.what)
 		}
 	}
-	all, from := &museCards{rows: rows, x: make([]float32, rows*c.Hidden), logits: make([]float32, c.Vocab)}, 0
+	all, from := &museCards{rows: rows}, 0
 	for i, card := range cards {
-		g, err := newMuseCard(m, card, from, from+layers[i], pagesOf(size)*pageTokens, rows, exact)
+		g, err := newMuseCard(m, card, from, from+layers[i], pagesOf(size)*pageTokens, pagesOf(pool)*pageTokens, rows, exact)
 		if err != nil {
 			return nil, errors.Join(fmt.Errorf("card %d: %w", card, err), all.close())
 		}
@@ -112,7 +114,7 @@ func (a *museCards) close() (err error) {
 	return err
 }
 
-func newMuseCard(m *muse, index, from, to, size, rows int, exact bool) (*museCard, error) {
+func newMuseCard(m *muse, index, from, to, size, pool, rows int, exact bool) (*museCard, error) {
 	d, err := cuda.Open(index)
 	if err != nil {
 		return nil, err
@@ -126,7 +128,7 @@ func newMuseCard(m *muse, index, from, to, size, rows int, exact bool) (*museCar
 		if g.s, err = d.NewStream(); err != nil {
 			return err
 		}
-		g.upload(from, to, size, rows)
+		g.upload(from, to, pool, rows)
 		return g.err
 	})
 	if err != nil {
@@ -135,10 +137,10 @@ func newMuseCard(m *muse, index, from, to, size, rows int, exact bool) (*museCar
 	return g, nil
 }
 
-func (g *museCard) upload(from, to, size, rows int) {
+func (g *museCard) upload(from, to, pool, rows int) {
 	c := g.m.c
 	heads, shared := c.Heads*c.HeadDim, c.KVHeads*c.HeadDim
-	room := size * shared
+	room := pool * shared
 	if !g.exact {
 		room = (room + 1) / 2 // f16
 	}
@@ -154,23 +156,27 @@ func (g *museCard) upload(from, to, size, rows int) {
 	if g.last {
 		g.norm, g.head, g.logits = g.floats(g.m.norm), g.matrix(g.m.head), g.alloc(c.Vocab)
 	}
-	table := make([]int32, size/pageTokens)
-	for i := range table {
-		table[i] = int32(i)
-	}
-	g.table, g.freq = g.alloc(len(table)), g.floats(g.m.freq)
-	if g.err == nil {
-		g.err = cuda.Upload(g.table, table)
-	}
-	g.x, g.out, g.heads, g.pairs = g.alloc(rows*c.Hidden), g.alloc(rows*c.Hidden), g.alloc(rows*2*(heads+shared)), g.alloc(rows*2*c.Inner)
+	g.freq = g.floats(g.m.freq)
+	g.out, g.heads, g.pairs = g.alloc(rows*c.Hidden), g.alloc(rows*2*(heads+shared)), g.alloc(rows*2*c.Inner)
 	g.in, g.attn, g.inner = g.vec(rows, c.Hidden), g.vec(rows, heads), g.vec(rows, c.Inner)
 	if g.exact {
-		g.scores = g.alloc(max(c.Heads*size, min(rows*c.Heads*size, museScores)))
+		g.scores = g.alloc(max(c.Heads*g.size, min(rows*c.Heads*g.size, museScores)))
 		return
 	}
-	stretches := (size/pageTokens + museStretch - 1) / museStretch
+	stretches := stretchesOf(g.size / pageTokens)
 	parts := max(stretches, min(rows*stretches, museParts))
 	g.parts, g.ends = g.alloc(parts*heads), g.alloc(2*parts*c.Heads)
+}
+
+func stretchesOf(pages int) int { return (pages + museStretch - 1) / museStretch }
+
+// most is how many of n tokens a batch from pos on can have.
+func (g *museCard) most(pos, n int) int {
+	pages := pagesOf(pos + n)
+	if g.exact {
+		return max(1, min(n, museScores/(g.m.c.Heads*pages*pageTokens)))
+	}
+	return max(1, min(n, museParts/stretchesOf(pages)))
 }
 
 func (g *museCard) alloc(values int) cuda.Buf {
@@ -277,7 +283,7 @@ func (g *museCard) attend(l *museCardLayer, pos, n int) {
 	pages := (pos+n-1)/pageTokens + 1
 	if !g.exact {
 		first = first / museStretch * museStretch // the same stretches in any batch
-		stretches := (pages - first + museStretch - 1) / museStretch
+		stretches := stretchesOf(pages - first)
 		s.Launch(g.k["muse_attend"], cuda.Grid{X: stretches, Y: (n + 3) / 4, Z: c.KVHeads, Block: 128}, g.heads, l.keys, l.values, g.table,
 			g.parts, g.ends, c.Heads, c.KVHeads, d, pos, n, first, l.window, scale)
 		s.Launch(g.k["muse_join"], cuda.Over(n*c.Heads*d, 256), g.parts, g.ends, g.heads, g.attn.f, stretches, c.Heads, c.KVHeads, d, n)
@@ -290,81 +296,4 @@ func (g *museCard) attend(l *museCardLayer, pos, n int) {
 	s.Launch(g.k["muse_softmax"], cuda.Grid{X: n * c.Heads, Block: 256}, g.scores, pages*pageTokens)
 	s.Launch(g.k["muse_gather"], cuda.Grid{X: c.Heads, Y: n, Block: d}, g.scores, l.values, g.table, g.heads, g.attn.f,
 		c.Heads, c.KVHeads, d, pos, first, l.window, pages)
-}
-
-// step feeds one token. It gives the next token's logits if asked to, in a slice the next step reuses.
-func (a *museCards) step(id int, want bool) ([]float32, error) { return a.feed([]int{id}, want) }
-
-// feed is step for many tokens. The logits are those after the last.
-func (a *museCards) feed(ids []int, want bool) ([]float32, error) {
-	if len(ids) == 0 {
-		return nil, errors.New("no tokens")
-	}
-	c := a.parts[0].m.c
-	if room := a.parts[0].size; len(ids) > room-a.pos {
-		return nil, fmt.Errorf("no room for more than %d tokens", room)
-	}
-	for _, id := range ids {
-		if id < 0 || id >= c.Vocab {
-			return nil, fmt.Errorf("token %d is outside the vocabulary of %d", id, c.Vocab)
-		}
-	}
-	for len(ids) > 0 {
-		n := min(a.rows, len(ids))
-		pages := pagesOf(a.pos + n)
-		if a.parts[0].exact {
-			n = max(1, min(n, museScores/(c.Heads*pages*pageTokens)))
-		} else {
-			n = max(1, min(n, museParts/((pages+museStretch-1)/museStretch)))
-		}
-		if err := a.run(ids[:n], want && n == len(ids)); err != nil {
-			return nil, err
-		}
-		ids = ids[n:]
-	}
-	if !want {
-		return nil, nil
-	}
-	return a.logits, nil
-}
-
-// run takes one batch through all layers.
-func (a *museCards) run(ids []int, want bool) error {
-	m, n := a.parts[0].m, len(ids)
-	c := m.c
-	x := a.x[:n*c.Hidden]
-	par(n, func(i int) {
-		row := x[i*c.Hidden:][:c.Hidden]
-		m.embed.row(ids[i], row)
-		rmsNorm(row, row, m.ones[:c.Hidden], c.Eps)
-	})
-	for _, g := range a.parts {
-		err := g.d.Do(func() error {
-			g.s.Upload(g.x, x)
-			for i := range g.layers {
-				g.layer(&g.layers[i], a.pos, n)
-			}
-			if g.last && want {
-				g.normed(g.x+cuda.Buf(4*(n-1)*c.Hidden), g.norm, g.in.f, c.Eps, false, 1)
-				g.quantize(g.in, 1)
-				g.mul(g.head, g.in, g.logits, 1)
-				g.s.Launch(g.k["muse_cap"], cuda.Over(c.Vocab, 256), g.logits, c.Vocab, float32(c.OutScale), float32(c.SoftCap))
-			}
-			if err := g.s.Sync(); err != nil {
-				return err
-			}
-			switch {
-			case !g.last:
-				return cuda.Download(x, g.x)
-			case want:
-				return cuda.Download(a.logits, g.logits)
-			}
-			return nil
-		})
-		if err != nil {
-			return err
-		}
-	}
-	a.pos += n
-	return nil
 }

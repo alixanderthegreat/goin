@@ -1,4 +1,4 @@
-// An engine and a server for Qwen4-35B-A3B, on NVIDIA cards or the CPU, and for Whisper, on a card.
+// An engine and a server for Qwen4-35B-A3B and Muse Glimmer 1.5 30B, on NVIDIA cards or the CPU, and for Whisper, on a card.
 package main
 
 import (
@@ -79,12 +79,17 @@ func run(dir, count string, words []string, split string) error {
 		}
 		size := max(1, len(ids)+n)
 		if u != nil {
-			a, err := newMuseCards(u, cards, layers, size, 1, false)
+			a, err := newMuseCards(u, cards, layers, size, size, 1, false)
 			if err != nil {
 				return err
 			}
 			defer a.close()
-			step = a.step
+			q, err := a.open()
+			if err != nil {
+				return err
+			}
+			q.placeAll()
+			step = q.step
 		} else {
 			g, err := newGPUs(m, cards, layers, size, size, false)
 			if err != nil {

@@ -27,6 +27,7 @@ type server struct {
 	origins  map[string]origin // of each model, by its name
 	key      string            // a caller must send it; "" for none
 	t        *tokenizer
+	format   format
 	talks    *talks
 	pixels   int        // the most in a picture, or 0 if it takes none
 	failed   chan error // the engine's first error: what it holds after that can't be trusted
@@ -35,7 +36,7 @@ type server struct {
 }
 
 func newServer(name, key string, t *tokenizer, k *talks, out io.Writer) *server {
-	return &server{name: name, key: key, t: t, talks: k, origins: map[string]origin{}, failed: make(chan error, 1), log: log.New(out, "", 0)}
+	return &server{name: name, key: key, t: t, format: qwenFormat(t), talks: k, origins: map[string]origin{}, failed: make(chan error, 1), log: log.New(out, "", 0)}
 }
 
 // origin is where a model came from and where it is.
@@ -202,6 +203,7 @@ func (s *server) prepare(body io.Reader) (*order, error) {
 	if q.Effort == "" {
 		q.Effort = q.Template.Effort
 	}
+	q.sampler = s.format.sampler
 	for _, step := range []func() error{q.supported, q.readGrammar, q.readStops, q.readSampler} {
 		if err := step(); err != nil {
 			return nil, err
@@ -209,7 +211,7 @@ func (s *server) prepare(body io.Reader) (*order, error) {
 	}
 	var err error
 	q.pixels = s.pixels
-	if q.ids, q.system, err = s.t.prompt(&q.chat); err != nil {
+	if q.ids, q.system, err = s.format.prompt(&q.chat); err != nil {
 		return nil, badRequest("%v", err)
 	}
 	if err := q.limit(s.talks.size); err != nil {
@@ -277,9 +279,8 @@ func (q *order) readStops() error {
 	return nil
 }
 
-// readSampler sets how tokens are picked. What a request leaves out is as the checkpoint's generation_config.json has it.
+// readSampler sets how tokens are picked, where the request says something of it.
 func (q *order) readSampler() error {
-	q.sampler = sampler{temperature: 1, topK: 20, topP: 0.95}
 	seed := mrand.Uint64()
 	for _, x := range []struct {
 		name     string
@@ -326,6 +327,9 @@ func (q *order) limit(size int) error {
 			return badRequest("thinking_token_budget %d is out of range", *n)
 		}
 		q.think = min(q.think, *n)
+	}
+	if q.silent() {
+		q.think = 0
 	}
 	return nil
 }
@@ -430,7 +434,7 @@ func (s *server) run(ctx context.Context, q *order, a *answer, out *stream) erro
 	if err := p.make(ctx, k, logits); err != nil {
 		return err
 	}
-	if !p.cut.hit && !p.r.done {
+	if !p.cut.hit && !p.r.ended() {
 		p.say(p.r.end(), true)
 	}
 	if a.finish == "stop" && len(a.calls) > 0 {
@@ -445,14 +449,14 @@ type replier struct {
 	q    *order
 	a    *answer
 	out  *stream // or nil
-	r    *reply
+	r    replyReader
 	cut  stopper
 	held *constraint // by the request's grammar, or nil
 }
 
 func (s *server) newReplier(q *order, a *answer, out *stream) *replier {
-	p := &replier{t: s.t, q: q, a: a, out: out, r: s.t.newReply(&q.chat), cut: stopper{stops: q.stops}}
-	p.r.callID = "call_" + strings.TrimPrefix(a.id, "chatcmpl-")[:12] + "_"
+	p := &replier{t: s.t, q: q, a: a, out: out, cut: stopper{stops: q.stops}}
+	p.r = s.format.reader(&q.chat, "call_"+strings.TrimPrefix(a.id, "chatcmpl-")[:12]+"_")
 	if q.grammar != nil {
 		p.held = s.t.constrain(q.grammar)
 	}
@@ -462,12 +466,8 @@ func (s *server) newReplier(q *order, a *answer, out *stream) *replier {
 // make picks tokens until the reply ends or has no more room. logits are for the first.
 func (p *replier) make(ctx context.Context, k *talk, logits []float32) error {
 	a := p.a
-	var allow func(id int) bool
-	if p.held != nil {
-		allow = p.allows
-	}
 	for {
-		id, err := p.pick(logits, allow)
+		id, err := p.pick(logits)
 		if err != nil {
 			return err
 		}
@@ -491,16 +491,16 @@ func (p *replier) make(ctx context.Context, k *talk, logits []float32) error {
 	}
 }
 
-// allows tells if the grammar lets a token come next. It is for the answer: the reasoning before it is free, but can't be
-// the end.
-func (p *replier) allows(id int) bool {
-	if p.r.thinking {
-		return !p.t.ending(id)
+// pick chooses the next token. A grammar is for the answer: the reasoning before it is free, but can't be the end.
+func (p *replier) pick(logits []float32) (int, error) {
+	spent := p.a.thought >= p.q.think
+	var allow func(id int) bool // any, which saves asking for each
+	switch {
+	case p.held != nil && p.r.answering():
+		allow = p.held.allows
+	case p.held != nil || spent && !p.r.answering() && !p.r.reasoning():
+		allow = func(id int) bool { return p.r.allows(id, spent, p.held != nil) }
 	}
-	return p.held.allows(id)
-}
-
-func (p *replier) pick(logits []float32, allow func(id int) bool) (int, error) {
 	id := p.q.sampler.pick(logits, allow)
 	if p.held != nil && p.held.m.err != nil {
 		return 0, badRequest("grammar: %v", p.held.m.err)
@@ -508,8 +508,8 @@ func (p *replier) pick(logits []float32, allow func(id int) bool) (int, error) {
 	if id < 0 {
 		return 0, errors.New("no token can be picked")
 	}
-	if p.r.thinking && p.a.thought >= p.q.think {
-		id = p.t.special[thinkClose]
+	if next := p.r.must(spent); next >= 0 {
+		id = next
 	}
 	return id, nil
 }
@@ -520,16 +520,16 @@ func (p *replier) add(id int) (ends bool) {
 	if a.made++; a.made == 1 {
 		a.answered = time.Now()
 	}
-	answering := !r.thinking
+	answering := r.answering()
 	d := r.add(id)
-	p.say(d, r.done)
-	if r.thinking {
+	p.say(d, r.ended())
+	if r.reasoning() {
 		a.thought++
 	}
 	if p.held != nil && answering {
 		p.held.add(id)
 	}
-	return r.done || p.cut.hit || p.held != nil && !r.thinking && p.held.m.done(p.held.at)
+	return r.ended() || p.cut.hit || p.held != nil && r.answering() && p.held.m.done(p.held.at)
 }
 
 // say passes on what a token added. last is for the reply's end, when nothing has to be held back any more.

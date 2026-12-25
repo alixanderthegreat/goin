@@ -58,8 +58,8 @@ func TestBatch(t *testing.T) {
 	}
 }
 
-func must(x []float32, err error) func(*testing.T) []float32 {
-	return func(t *testing.T) []float32 {
+func must[T any](x T, err error) func(*testing.T) T {
+	return func(t *testing.T) T {
 		t.Helper()
 		if err != nil {
 			t.Fatal(err)

@@ -8,6 +8,7 @@ It runs a few models, not any model:
 | For | Model | Endpoint |
 |---|---|---|
 | chat, tools, pictures and video | [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) | `/v1/chat/completions` |
+| chat and tools, new and still slow | [Muse-Glimmer-1.5-30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4), in Meta's int4 | `/v1/chat/completions` |
 | speech to text | [Whisper](https://huggingface.co/openai/whisper-small), the multilingual ones | `/v1/audio/transcriptions` |
 | embeddings | [EmbeddingGemma 2](https://huggingface.co/google/embeddinggemma-2) | `/v1/embeddings` |
 | reranking | [Qwen3-Reranker-0.6B](https://huggingface.co/Qwen/Qwen3-Reranker-0.6B) | `/v1/systemone` |
@@ -102,6 +103,18 @@ curl http://127.0.0.1:11435/v1/chat/completions -d '{
 
 If the cards run out of memory, give it less to hold: `-pixels 0` does without pictures and saves 1.2 GB on the first card;
 `-talks 1` holds one conversation, not two; and `-size 32768` makes the longest one shorter. `goin serve -h` lists every flag.
+
+### Or Muse Glimmer 1.5
+
+Meta's int4 checkpoint is served as it is, 16 GB with nothing to pack. It has 52 layers:
+
+```sh
+hf download meta-models/Muse-Glimmer-1.5-30B-INT4 --local-dir Muse-Glimmer-1.5-30B-INT4
+goin serve -gpus 26,26 -model muse Muse-Glimmer-1.5-30B-INT4
+```
+
+This is new, and text and tools only so far: no pictures, and no guessing. On two RTX 5060 Ti it reads about 1,700 tokens a second
+and writes 27. It takes 24 GB of the cards; `-pool` and `-size` make that less, at 53 KB a token.
 
 ### Send a video
 

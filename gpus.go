@@ -7,7 +7,6 @@ import (
 	"maps"
 	"slices"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/alixanderthegreat/goin/cuda"
@@ -20,6 +19,7 @@ type gpus struct {
 	rows   int // the most tokens in a batch, or 0
 	checks int // and in a check
 	seqs   []*seq
+	paces  paces
 	tower  *tower // on the first card, or nil
 }
 
@@ -37,10 +37,9 @@ type seq struct {
 	row     []float32   // a token's streams on their way from one card to the next
 	streams [][]float32 // and a batch's: two buffers for every card
 	logits  []float32
-	checked []int        // the last check's tokens
-	before  []int        // and recent before them
-	stepped atomic.Int64 // when it last took a token alone, in Unix milliseconds
-	left    atomic.Int64 // how many tokens of a prompt it still has to read
+	checked []int // the last check's tokens
+	before  []int // and recent before them
+	pace
 }
 
 // gpuSeq is what a card holds of a sequence, but for the keys and values.
@@ -117,7 +116,7 @@ func (a *gpus) open() (*seq, error) {
 			return nil, err
 		}
 	}
-	a.seqs = append(a.seqs, q)
+	a.seqs, a.paces = append(a.seqs, q), append(a.paces, &q.pace)
 	return q, q.reset()
 }
 
@@ -335,46 +334,16 @@ func (q *seq) feed(ctx context.Context, ids []int, want bool) (logits []float32,
 	return logits, len(ids), nil
 }
 
-// besideRows is how many tokens a batch may have while another sequence makes a reply or reads a shorter prompt, which
-// waits for one of its layers each time it needs a card. With more the reply loses more than the prompt gains.
-var besideRows = 256
-
-// most is how many tokens the next batch may have.
-func (q *seq) most() int {
-	for _, x := range q.seqs {
-		if x == q {
-			continue
-		}
-		left := x.left.Load()
-		if shorter := left > 0 && left < q.left.Load(); shorter || time.Now().UnixMilli()-x.stepped.Load() < 1000 {
-			return min(q.rows, besideRows)
-		}
-	}
-	return q.rows
-}
-
-// passes runs ids in batches, every card on its own: while one is at a batch, the card before is at the next.
-// Only the first card heeds ctx: the others finish what it began, so all end at the same token.
+// passes runs ids in batches.
 func (q *seq) passes(ctx context.Context, ids []int, want bool) (taken int, err error) {
-	type pass struct {
-		ids     []int
-		want    bool
-		streams []float32
-	}
 	defer q.left.Store(0)
-	errs := make([]error, len(q.parts))
-	stop := make(chan struct{}) // closed at the first error
-	var once sync.Once
-	var all sync.WaitGroup
-	var in, back chan pass // from the card before, and its buffers back to it
 	// The n-gram table is mostly on the disk, and a card would wait for it. So the system hears early what comes next.
 	const early = 4 // batches
-	table := q.parts[0].m.ple
-	var words []int
-	told := 0
+	var all sync.WaitGroup
+	defer all.Wait()
 	expect := func(n int) {}
-	if table != nil {
-		words = table.after(q.recent, ids)
+	if table := q.parts[0].m.ple; table != nil {
+		words, told := table.after(q.recent, ids), 0
 		expect = func(n int) {
 			if first, to := told, min(n, len(ids)); first < to {
 				told = to
@@ -385,71 +354,10 @@ func (q *seq) passes(ctx context.Context, ids []int, want bool) (taken int, err 
 			}
 		}
 	}
-	for i := range q.parts {
-		var out, free chan pass
-		if i+1 < len(q.parts) {
-			out, free = make(chan pass, 2), make(chan pass, 2)
-			for j := range 2 {
-				free <- pass{streams: q.streams[i*2+j]}
-			}
-		}
-		from, done := in, back
-		all.Go(func() {
-			if out != nil {
-				defer close(out)
-			}
-			for {
-				var x, y pass
-				if from != nil {
-					var more bool
-					select {
-					case x, more = <-from:
-					case <-stop:
-					}
-					if !more {
-						return
-					}
-				} else {
-					if taken == len(ids) || ctx.Err() != nil {
-						return
-					}
-					q.left.Store(int64(len(ids) - taken))
-					x.ids = ids[taken:min(taken+q.most(), len(ids))]
-					x.want = want && taken+len(x.ids) == len(ids)
-					expect(taken + early*q.rows)
-				}
-				if free != nil {
-					select {
-					case y = <-free:
-					case <-stop:
-						return
-					}
-				}
-				err := q.run(i, x.ids, x.want, x.streams, y.streams)
-				if err != nil {
-					errs[i] = err
-					once.Do(func() { close(stop) })
-					return
-				}
-				if done != nil {
-					done <- x
-				} else {
-					taken += len(x.ids)
-				}
-				if out != nil {
-					y.ids, y.want = x.ids, x.want
-					out <- y
-				}
-			}
-		})
-		in, back = out, free
-	}
-	all.Wait()
-	if err := errors.Join(errs...); err != nil {
-		return taken, err
-	}
-	if taken < len(ids) {
-		return taken, ctx.Err()
-	}
-	return taken, nil
+	p := pipe{len(q.parts), q.streams, func(taken int) int {
+		q.left.Store(int64(len(ids) - taken))
+		expect(taken + early*q.rows)
+		return q.paces.most(&q.pace, q.rows)
+	}, q.run}
+	return p.feed(ctx, ids, want)
 }

@@ -35,12 +35,17 @@ Qwen4-35B-A3B has 40 layers. Each has a mixer of tokens and then a mixture of ex
 **The CPU engine** (`model.go`, `attention.go`, `kernels.go`) is there to be right. `testdata/` has small random models with the
 logits that Hugging Face's own code gives for them, and this engine is held to those.
 
-Muse Glimmer has an engine of its own, `muse.go`, and `muse_gpu.go` for the cards, so far only for `goin run`. A token gets the
-same bits there whatever batch it is read in: its attention goes over fixed stretches of 1,024 tokens, each on its own, which are
-then put together in order. The engine reads Meta's int4 weights as they are: a code of 4 bits each, and a scale and an offset for
-every 256. `tools/muse_fixtures.py` made its test models.
+Muse Glimmer has an engine of its own, `muse.go`, and for the cards `muse_gpu.go` and `muse_seq.go`, its conversations. A token
+gets the same bits there whatever batch it is read in: its attention goes over fixed stretches of 1,024 tokens, each on its own,
+which are then put together in order. The engine reads Meta's int4 weights as they are: a code of 4 bits each, and a scale and an
+offset for every 256. `tools/muse_fixtures.py` made its test models.
+The model keeps nothing of a token but its keys and values. So a conversation can go back to any token without a mark, and a request
+reads only from the first token that differs. All layers keep all keys and values, 53 KB a token, though three in four look back
+only 2,048 tokens: that is what makes going back free.
 `muse_text.go` is its tokenizer and chat format, both ways, compared with what the tokenizer.json and chat_template.jinja that Meta
-ships give for the same texts and chats (`tools/muse_text_fixtures.py`). The server does not use it yet.
+ships give for the same texts and chats (`tools/muse_text_fixtures.py`).
+The server knows a model's way of writing as a `format`: how to write a prompt, how to read a reply, and what may come next where a
+reply isn't answering.
 `TestMuseReal` has the real model answer chats, and `tools/muse_check.py` compares every logit with the reference, a layer at a time.
 
 **The GPU engine** (`gpus.go`, `gpu.go`, `batch.go`, `upload.go`) is there to be fast. Its tests make random models and compare with the CPU

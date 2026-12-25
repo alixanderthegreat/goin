@@ -73,6 +73,11 @@ func (c *chat) effort() (string, error) {
 	return level, nil
 }
 
+// silent tells whether a request wants no reasoning at all.
+func (c *chat) silent() bool {
+	return c.Thinking != nil && !*c.Thinking || slices.Contains([]string{"off", "none"}, strings.ToLower(c.Effort))
+}
+
 // prompt gives the tokens of a chat up to where the model's reply starts, by the rules of the checkpoint's
 // encoding_qwen4.py. system is the length of the part before the first message that isn't the system's.
 func (t *tokenizer) prompt(c *chat) (ids []int, system int, err error) {
@@ -442,6 +447,35 @@ type delta struct {
 	call               *toolCall
 }
 
+// format is how a chat model's prompts and replies are written, and how it is meant to be sampled.
+type format struct {
+	prompt  func(c *chat) (ids []int, system int, err error)
+	reader  func(c *chat, callID string) replyReader // for what follows a prompt of c
+	sampler sampler
+}
+
+// replyReader reads a reply, token by token. A token is reasoning, or the answer's, or, in some formats, about what follows.
+type replyReader interface {
+	add(id int) delta
+	end() delta      // what is left when the reply stops
+	ended() bool     // the model ended its turn
+	reasoning() bool // the next token is reasoning
+	answering() bool // the next token is the answer's
+	// must gives the token that has to come next, or -1 if any may. spent is that there may be no more reasoning.
+	must(spent bool) int
+	// allows tells whether a token can come next where it isn't the answer's. held is that the answer has to follow a grammar.
+	allows(id int, spent, held bool) bool
+}
+
+// qwenFormat is that of the released Qwen4 checkpoints.
+func qwenFormat(t *tokenizer) format {
+	return format{t.prompt, func(c *chat, callID string) replyReader {
+		r := t.newReply(c)
+		r.callID = callID
+		return r
+	}, sampler{temperature: 1, topK: 20, topP: 0.95}}
+}
+
 // reply reads the model's tokens. The parts are told apart by control tokens, not by what the text says.
 type reply struct {
 	t        *tokenizer
@@ -460,6 +494,19 @@ func (t *tokenizer) newReply(c *chat) *reply {
 	effort, _ := c.effort()
 	return &reply{t: t, tools: c.Tools, thinking: effort != "off", callID: "call_"}
 }
+
+func (r *reply) ended() bool     { return r.done }
+func (r *reply) reasoning() bool { return r.thinking }
+func (r *reply) answering() bool { return !r.thinking }
+
+func (r *reply) must(spent bool) int {
+	if spent && r.thinking {
+		return r.t.special[thinkClose]
+	}
+	return -1
+}
+
+func (r *reply) allows(id int, _, held bool) bool { return !held || !r.t.ending(id) }
 
 // add takes the next token, and gives what it completes, if anything.
 func (r *reply) add(id int) (d delta) {

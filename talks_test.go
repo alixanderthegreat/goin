@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math/rand/v2"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"sync"
@@ -143,8 +144,23 @@ func TestTalksPool(t *testing.T) {
 
 // TestTalksRandom runs many requests at once over a pool that is too small for them, and checks every answer.
 func TestTalksRandom(t *testing.T) {
+	for _, roams := range []bool{false, true} {
+		testTalksRandom(t, roams)
+	}
+}
+
+func testTalksRandom(t *testing.T, roams bool) {
 	const size, pool, count = 1000, 1700, 3
-	a := mustTalks(t, count, size, pool)
+	engines := newTapes(count, pool)
+	for i, e := range engines {
+		if roams {
+			engines[i] = loose{e.(*tape)}
+		}
+	}
+	a, err := newTalks(engines, size, pool)
+	if err != nil {
+		t.Fatal(err)
+	}
 	var all sync.WaitGroup
 	var mu sync.Mutex
 	saved, full, gone := 0, 0, 0
@@ -213,6 +229,12 @@ func TestTalksRandom(t *testing.T) {
 	}
 }
 
+// stepper is an engine that the card tests also step by hand.
+type stepper interface {
+	engine
+	step(id int, want bool) ([]float32, error)
+}
+
 // TestTogether runs conversations at the same time on the card, over a pool that is too small for them, and compares
 // every logit, by its bits, with an engine that has a card and a pool to itself.
 func TestTogether(t *testing.T) {
@@ -225,62 +247,91 @@ func TestTogether(t *testing.T) {
 		for _, q := range mustSeqs(t, mustLoad(t, dir), cards, layers, 640, 768, false, 64, false, 2) {
 			engines = append(engines, q)
 		}
-		a, err := newTalks(engines, 640, 768)
-		if err != nil {
-			t.Fatal(err)
+		t.Logf("layers %v", layers)
+		testTogether(t, alone, engines, 640, 768, func(who int) []int { return testIDs(alone.parts[0].c, 600, uint64(10*seed+who)) })
+	}
+}
+
+// TestMuseTogether does so for Muse Glimmer, whose batches may be cut anywhere.
+func TestMuseTogether(t *testing.T) {
+	index := card(t)
+	for _, layers := range [][]int{{2}, {1, 1}} {
+		m := mustLoadMuse(t, filepath.Join("testdata", "muse-int4"))
+		m.layers[0].window = 70
+		cards := slices.Repeat([]int{index}, len(layers))
+		alone := mustMuseSeq(t, m, cards, layers, 640, 1, false)
+		a := mustMuseCards(t, m, cards, layers, 640, 768, 64, false)
+		var engines []engine
+		for range 2 {
+			engines = append(engines, must(a.open())(t))
 		}
-		type request struct {
-			ids  []int
-			want [][]float32 // after the prompt, and after each token of the reply
-		}
-		var jobs [2][]request
-		for who := range jobs {
-			ids := testIDs(alone.parts[0].c, 600, uint64(10*seed+who))
-			for _, n := range []int{150, 290, 450, 451, 200, 420} {
-				x := request{ids: ids[:n]}
-				if err := alone.reset(); err != nil {
-					t.Fatal(err)
-				}
-				logits := must(fed(alone.feed(t.Context(), x.ids, true)))(t)
-				for range 40 {
-					x.want = append(x.want, slices.Clone(logits))
-					logits = must(alone.step(argmax(logits), true))(t)
-				}
-				jobs[who] = append(jobs[who], x)
+		t.Logf("layers %v", layers)
+		testTogether(t, alone, engines, 640, 768, func(who int) (ids []int) {
+			r := rand.New(rand.NewPCG(uint64(who), 3))
+			for range 600 {
+				ids = append(ids, r.IntN(m.c.Vocab))
 			}
+			return ids
+		})
+	}
+}
+
+func testTogether(t *testing.T, alone stepper, engines []engine, size, pool int, idsOf func(who int) []int) {
+	a, err := newTalks(engines, size, pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type request struct {
+		ids  []int
+		want [][]float32 // after the prompt, and after each token of the reply
+	}
+	var jobs [2][]request
+	for who := range jobs {
+		ids := idsOf(who)
+		for _, n := range []int{150, 290, 450, 451, 200, 420} {
+			x := request{ids: ids[:n]}
+			if err := alone.reset(); err != nil {
+				t.Fatal(err)
+			}
+			logits := must(fed(alone.feed(t.Context(), x.ids, true)))(t)
+			for range 40 {
+				x.want = append(x.want, slices.Clone(logits))
+				logits = must(alone.step(argmax(logits), true))(t)
+			}
+			jobs[who] = append(jobs[who], x)
 		}
-		var all sync.WaitGroup
-		var reused, full [len(jobs)]int
-		for who := range jobs {
-			all.Go(func() {
-				for i, x := range jobs[who] {
-					k, err := a.take(t.Context(), x.ids)
-					if err != nil {
-						t.Error(err)
-						return
-					}
-					got, n, err := k.read(t.Context(), x.ids, 40, len(x.ids))
-					reused[who] += n
-					for j, want := range x.want {
-						if errors.Is(err, errFull) {
-							full[who]++
-							break
-						}
-						if err != nil || !slices.Equal(got, want) {
-							t.Errorf("layers %v, conversation %d, request %d: other logits %d tokens on, or error %v", layers, who, i, j, err)
-							break
-						}
-						got, err = k.step(t.Context(), argmax(want))
-					}
-					a.give(k)
+	}
+	var all sync.WaitGroup
+	var reused, full [len(jobs)]int
+	for who := range jobs {
+		all.Go(func() {
+			for i, x := range jobs[who] {
+				k, err := a.take(t.Context(), x.ids)
+				if err != nil {
+					t.Error(err)
+					return
 				}
-			})
-		}
-		all.Wait()
-		whole(t, a)
-		t.Logf("layers %v: reused %v, ended for want of room %v", layers, reused, full)
-		if reused[0]+reused[1] == 0 {
-			t.Error("nothing was reused")
-		}
+				got, n, err := k.read(t.Context(), x.ids, 40, len(x.ids))
+				reused[who] += n
+				for j, want := range x.want {
+					if errors.Is(err, errFull) {
+						full[who]++
+						break
+					}
+					if err != nil || !slices.Equal(got, want) {
+						t.Errorf("conversation %d, request %d: other logits %d tokens on, or error %v", who, i, j, err)
+						break
+					}
+					got, err = k.step(t.Context(), argmax(want))
+				}
+				a.give(k)
+			}
+		})
+	}
+	all.Wait()
+	whole(t, a)
+	t.Logf("reused %v, ended for want of room %v", reused, full)
+	if reused[0]+reused[1] == 0 {
+		t.Error("nothing was reused")
 	}
 }

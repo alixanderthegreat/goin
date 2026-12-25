@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -515,6 +516,64 @@ type museReply struct {
 
 func (t *tokenizer) newMuseReply(c *chat) *museReply {
 	return &museReply{t: t, tools: c.Tools, in: 'h', spoke: map[bool]bool{}, callID: "call_"}
+}
+
+// museFormat is that of Muse Glimmer, sampled as its generation_config.json has it.
+func museFormat(t *tokenizer) format {
+	return format{func(c *chat) ([]int, int, error) { return t.musePrompt(c, time.Now().Format(time.DateOnly)) },
+		func(c *chat, callID string) replyReader {
+			r := t.newMuseReply(c)
+			r.callID = callID
+			return r
+		}, sampler{temperature: 1, topK: 64, topP: 0.95}}
+}
+
+func (r *museReply) ended() bool     { return r.done }
+func (r *museReply) reasoning() bool { return r.in == 'b' && r.to == "self" }
+func (r *museReply) answering() bool { return r.in == 'b' && r.to != "self" }
+
+// must ends a thought when there may be no more.
+func (r *museReply) must(spent bool) int {
+	if spent && r.reasoning() {
+		return r.t.special[museMore]
+	}
+	return -1
+}
+
+// allows holds a head to what may follow: no thought once they are spent, and with a grammar nothing but thoughts and the answer.
+func (r *museReply) allows(id int, spent, held bool) bool {
+	name, special := r.t.names[id]
+	switch {
+	case !spent && !held:
+		return true
+	case r.in == 0:
+		return special && name == museStart
+	case r.in == 'b':
+		return !held || !r.t.ending(id)
+	case special && name != museMessage:
+		return false
+	case special:
+		name = ""
+	default:
+		name = r.t.piece(id)
+	}
+	head := r.head.String() + name
+	if held {
+		heads := []string{" to=user", "assistant to=user", " to=self", "assistant to=self"}
+		if spent {
+			heads = heads[:2]
+		}
+		if special { // that is all of the head, and one that names nobody is for the user
+			return head == "" || slices.Contains(heads, head)
+		}
+		return slices.ContainsFunc(heads, func(s string) bool { return strings.HasPrefix(s, head) })
+	}
+	_, to, addressed := strings.Cut(head, "to=")
+	to = strings.TrimSpace(to)
+	if special {
+		return !addressed || to != ""
+	}
+	return to == "" || !strings.HasPrefix("self", to) && !strings.HasPrefix(to, "self")
 }
 
 func (r *museReply) calling() bool {
