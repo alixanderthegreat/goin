@@ -27,13 +27,13 @@ func TestMuseReal(t *testing.T) {
 		t.Fatal(err)
 	}
 	k := mustMuseTokenizer(t, dir)
-	var cards *museCards
+	var cards *museSeq
 	if split := os.Getenv("GOIN_TEST_MUSE_SPLIT"); split != "" {
 		on, layers, err := parseSplit(split)
 		if err != nil {
 			t.Fatal(err)
 		}
-		cards = mustMuseCards(t, mustLoadMuse(t, dir), on, layers, 4096, 256, false)
+		cards = mustMuseSeq(t, mustLoadMuse(t, dir), on, layers, 4096, 256, false)
 	}
 	for i := range chats {
 		c := &chats[i]
@@ -44,7 +44,9 @@ func TestMuseReal(t *testing.T) {
 		}
 		next := m.step
 		if cards != nil {
-			cards.pos = 0
+			if err := cards.reset(); err != nil {
+				t.Fatal(err)
+			}
 			next = cards.step
 		}
 		ids, _, err := k.musePrompt(&c.chat, "2026-12-24")
@@ -69,7 +71,7 @@ func TestMuseReal(t *testing.T) {
 		at = time.Now()
 		prompt := len(ids)
 		if cards != nil && os.Getenv("GOIN_TEST_MUSE_FAST") != "" { // no logits of the prompt then
-			if logits, err = cards.feed(ids, true); err != nil {
+			if logits, err = fed(cards.feed(t.Context(), ids, true)); err != nil {
 				t.Fatal(err)
 			}
 		} else {

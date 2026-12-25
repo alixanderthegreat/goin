@@ -25,6 +25,9 @@ type engine interface {
 	place(at int, pages []int32)
 }
 
+// roamer is an engine that can go back to any token it has read: a mark needs only its place.
+type roamer interface{ anywhere() }
+
 // maxMarks limits a talk's marks. Each takes 66 MB of the host's memory for the 35B, however long the talk is.
 const maxMarks = 16
 
@@ -35,6 +38,7 @@ type talk struct {
 	marks []*mark // oldest first, all within ids
 	lost  bool    // the engine failed part way, so what it holds is unknown
 	moved bool    // the engine isn't at the end of ids, and has to go back to a mark
+	roams bool    // it can go back to any token
 
 	drafts int // how many tokens to guess at most, if the engine is a checker
 	copier copier
@@ -50,7 +54,10 @@ type talk struct {
 	waits bool      // for pages
 }
 
-func newTalk(e engine) (*talk, error) { return &talk{e: e}, e.reset() }
+func newTalk(e engine) (*talk, error) {
+	_, roams := e.(roamer)
+	return &talk{e: e, roams: roams}, e.reset()
+}
 
 // show gives the pictures that the next request's tokens are of.
 func (t *talk) show(p pictures) { t.e.show(p) }
@@ -178,7 +185,11 @@ func (t *talk) rewind(ids []int) (int, error) {
 		return n, nil
 	}
 	if t.cut(n); n > 0 {
-		if err := t.e.restore(t.marks[len(t.marks)-1]); err != nil {
+		k := &mark{pos: n}
+		if !t.roams {
+			k = t.marks[len(t.marks)-1]
+		}
+		if err := t.e.restore(k); err != nil {
 			t.lost = true
 			return 0, err
 		}
@@ -214,8 +225,11 @@ func (t *talk) reusable(ids []int) int {
 	return t.markBefore(same)
 }
 
-// markBefore gives where the last mark up to n is, or 0.
+// markBefore gives where the last mark up to n is, or 0. An engine that roams needs none.
 func (t *talk) markBefore(n int) int {
+	if t.roams {
+		return n
+	}
 	for i := len(t.marks) - 1; i >= 0; i-- {
 		if t.marks[i].pos <= n {
 			return t.marks[i].pos

@@ -10,9 +10,9 @@ import (
 	"github.com/alixanderthegreat/goin/cuda"
 )
 
-func mustMuseCards(t *testing.T, m *muse, cards, layers []int, size, rows int, exact bool) *museCards {
+func mustMuseCards(t *testing.T, m *muse, cards, layers []int, size, pool, rows int, exact bool) *museCards {
 	t.Helper()
-	a, err := newMuseCards(m, cards, layers, size, rows, exact)
+	a, err := newMuseCards(m, cards, layers, size, pool, rows, exact)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -24,11 +24,19 @@ func mustMuseCards(t *testing.T, m *muse, cards, layers []int, size, rows int, e
 	return a
 }
 
+// mustMuseSeq gives a sequence with a pool to itself.
+func mustMuseSeq(t *testing.T, m *muse, cards, layers []int, size, rows int, exact bool) *museSeq {
+	t.Helper()
+	q := must(mustMuseCards(t, m, cards, layers, size, size, rows, exact).open())(t)
+	q.placeAll()
+	return q
+}
+
 // TestMuseCardGolden holds the exact kernels to the reference's own logits.
 func TestMuseCardGolden(t *testing.T) {
 	index := card(t)
 	g := readGolden(t, "muse-int4")
-	a := mustMuseCards(t, mustLoadMuse(t, filepath.Join("testdata", "muse-int4")), []int{index}, []int{2}, len(g.IDs), 1, true)
+	a := mustMuseSeq(t, mustLoadMuse(t, filepath.Join("testdata", "muse-int4")), []int{index}, []int{2}, len(g.IDs), 1, true)
 	var worst float64
 	for i, id := range g.IDs {
 		for j, v := range must(a.step(id, true))(t) {
@@ -70,7 +78,7 @@ func TestMuseCard(t *testing.T) {
 					x.layers[0].window = window
 				}
 				cards := slices.Repeat([]int{index}, len(layers))
-				a := mustMuseCards(t, m, cards, layers, tokens, 1, exact)
+				a := mustMuseSeq(t, m, cards, layers, tokens, 1, exact)
 				r := rand.New(rand.NewPCG(uint64(window), 1))
 				var worst, dot, x2, y2 float64
 				same := 0
@@ -88,7 +96,7 @@ func TestMuseCard(t *testing.T) {
 				if exact && !(worst <= 1e-4) || !(likeness > 0.9999) {
 					t.Errorf("window %d, exact %v, layers %v: too far", window, exact, layers)
 				}
-				if _, err := a.step(1, false); exact && a.pos >= a.parts[0].size && err == nil {
+				if _, err := a.step(1, false); exact && a.at[0] >= a.parts[0].size && err == nil {
 					t.Error("took more tokens than it has room for")
 				}
 			}
@@ -99,7 +107,7 @@ func TestMuseCard(t *testing.T) {
 // TestMuseMul checks the product with int8 inputs against the same sums in plain Go.
 func TestMuseMul(t *testing.T) {
 	index := card(t)
-	a := mustMuseCards(t, mustLoadMuse(t, filepath.Join("testdata", "muse-int4")), []int{index}, []int{2}, 1, 70, false)
+	a := mustMuseCards(t, mustLoadMuse(t, filepath.Join("testdata", "muse-int4")), []int{index}, []int{2}, 1, 1, 70, false)
 	g := a.parts[0]
 	w := f4Matrix(137, 9*f4Group)
 	r := rand.New(rand.NewPCG(7, 8))
@@ -152,8 +160,8 @@ func TestMuseBatches(t *testing.T) {
 		for _, exact := range []bool{true, false} {
 			m := mustLoadMuse(t, dir)
 			m.layers[0].window = window
-			one := mustMuseCards(t, m, []int{index}, []int{2}, 2300, 1, exact)
-			many := mustMuseCards(t, m, []int{index, index}, []int{1, 1}, 2300, 130, exact)
+			one := mustMuseSeq(t, m, []int{index}, []int{2}, 2300, 1, exact)
+			many := mustMuseSeq(t, m, []int{index, index}, []int{1, 1}, 2300, 130, exact)
 			r := rand.New(rand.NewPCG(uint64(window), 2))
 			ids := make([]int, 2300)
 			for i := range ids {
@@ -162,8 +170,8 @@ func TestMuseBatches(t *testing.T) {
 			var worst float64
 			for i, at := 0, 0; at < len(ids); i++ {
 				n := min([]int{1, 2, 7, 8, 63, 64, 65, 130, 200}[i%9], len(ids)-at)
-				want := slices.Clone(must(one.feed(ids[at:at+n], true))(t))
-				got := must(many.feed(ids[at:at+n], true))(t)
+				want := slices.Clone(must(fed(one.feed(t.Context(), ids[at:at+n], true)))(t))
+				got := must(fed(many.feed(t.Context(), ids[at:at+n], true)))(t)
 				for j, v := range got {
 					worst = max(worst, math.Abs(float64(v)-float64(want[j])))
 				}

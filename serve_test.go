@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"image"
 	"io"
+	"maps"
 	"math"
 	"math/rand/v2"
 	"net/http"
@@ -87,14 +88,19 @@ func (l *lines) String() string {
 // testServer has a conversation for an engine that says something, and for each of more.
 func testServer(t *testing.T, says string, more ...engine) (*httptest.Server, *script, *server, *lines) {
 	t.Helper()
-	k := mustTokenizer(t, filepath.Join("testdata", "text"))
-	e := &script{vocab: slices.Max([]int{len(k.pieces) + len(k.names)}), says: k.markup(nil, says)}
+	return serverOf(t, mustTokenizer(t, filepath.Join("testdata", "text")), qwenFormat, says, more...)
+}
+
+func serverOf(t *testing.T, k *tokenizer, f func(*tokenizer) format, says string, more ...engine) (*httptest.Server, *script, *server, *lines) {
+	t.Helper()
+	e := &script{vocab: 1 + slices.Max(slices.Collect(maps.Keys(k.names))), says: k.markup(nil, says)}
 	out := &lines{}
 	all, err := newTalks(append([]engine{e}, more...), 2000, 2000)
 	if err != nil {
 		t.Fatal(err)
 	}
 	s := newServer("test/model", "secret", k, all, out)
+	s.format = f(k)
 	h := httptest.NewServer(s.handler())
 	t.Cleanup(h.Close)
 	return h, e, s, out
@@ -151,14 +157,20 @@ var requestLine = regexp.MustCompile(`^request: (POST|GET) /v1/[a-z/]+ model=[A-
 // chartLine is how the dashboards read a chat's line.
 var chartLine = regexp.MustCompile(`model=[^ ]+ status=200 prompt_tokens=[0-9]+ completion_tokens=[0-9]+ ttft=[0-9]+ms total=[0-9]+ms reused=[0-9]+ `)
 
+// spoken is a reply that an engine is told to give, and what the server should make of it.
+type spoken struct {
+	name, says, ask            string
+	reasoning, content, finish string
+	calls                      []string
+	made, thought              int
+}
+
 func TestServe(t *testing.T) {
 	const call = "<tool_call>\n<function=look>\n<parameter=at>\n7\n</parameter>\n</function>\n</tool_call>"
-	for _, x := range []struct {
-		name, says, ask            string
-		reasoning, content, finish string
-		calls                      []string
-		made, thought              int
-	}{
+	testReplies(t, func(t *testing.T, says string) (*httptest.Server, *lines) {
+		h, _, _, out := testServer(t, says)
+		return h, out
+	}, []spoken{
 		{name: "plain", says: "hm</think>Hi 🙂<|im_end|>", reasoning: "hm", content: "Hi 🙂", finish: "stop"},
 		{name: "no thinking", says: "Hi<|im_end|>", ask: `,"chat_template_kwargs":{"enable_thinking":false}`, content: "Hi", finish: "stop"},
 		{name: "a call", says: "x</think>See:" + call + call + "<|im_end|>", reasoning: "x", content: "See:", finish: "tool_calls",
@@ -176,9 +188,112 @@ func TestServe(t *testing.T) {
 			reasoning: "hm!", content: "0", finish: "stop"},
 		{name: "a grammar and a limit", says: "7", ask: `,"temperature":0,"max_tokens":2,"chat_template_kwargs":{"enable_thinking":false},"grammar":"root ::= [0-9] \"!\"{9}"`,
 			content: "7!", finish: "length", made: 2},
+	})
+}
+
+// TestServeMuse is the same with Muse Glimmer's format, whose replies are messages, each with a head.
+func TestServeMuse(t *testing.T) {
+	const next = "<|eom|><|start|>assistant"
+	const call = ` to=look<|message|><atem:function_calls>
+<atem:invoke name="look">
+<atem:parameter name="at">7</atem:parameter>
+</atem:invoke>
+</atem:function_calls>`
+	const off = `,"temperature":0,"chat_template_kwargs":{"enable_thinking":false}`
+	testReplies(t, func(t *testing.T, says string) (*httptest.Server, *lines) {
+		h, _, _, out := serverOf(t, mustMuseTokenizer(t, museText), museFormat, says)
+		return h, out
+	}, []spoken{
+		{name: "plain", says: " to=self<|message|>hm" + next + " to=user<|message|>Hi 🙂<|eot|>", reasoning: "hm", content: "Hi 🙂", finish: "stop"},
+		{name: "calls", says: " to=commentary<|message|>See:" + next + call + next + call + "<|eot|>", content: "See:", finish: "tool_calls",
+			calls: []string{`look {"at": 7}`, `look {"at": 7}`}},
+		{name: "a stop", says: " to=self<|message|>one two" + next + " to=user<|message|>one two three<|eot|>", ask: `,"stop":" two t"`, reasoning: "one two", content: "one", finish: "stop"},
+		// What it says goes on where the server ended the thought: with the message to the user.
+		{name: "a budget", says: " to=self<|message|>!!!!!!!!!!!!!!!!!!!!!!!!", ask: `,"temperature":0,"thinking_token_budget":3,"max_tokens":12`, finish: "length", made: 12, thought: 3},
+		{name: "no thinking", says: " to=user<|message|>Hi<|eot|>", ask: off, content: "Hi", finish: "stop"},
+		{name: "a grammar", says: " to=user<|message|>0<|eot|>", ask: off + `,"grammar":"root ::= [0-9] \"!\""`, content: "0!", finish: "stop"},
+		{name: "a grammar after thought", says: " to=self<|message|>hm" + next + " to=user<|message|>0<|eot|>", ask: `,"temperature":0,"grammar":"root ::= [0-9] \"!\"?"`,
+			reasoning: "hm", content: "0", finish: "stop"},
+		{name: "a grammar and an end in thought", says: " to=self<|message|>hm<|eot|>" + next + " to=user<|message|>0<|eot|>",
+			ask: `,"temperature":0,"grammar":"root ::= [0-9] \"!\"?"`, reasoning: "hm\ufffd", content: "0", finish: "stop"}, // the first token instead: half a character
+	})
+	_, _, s, _ := serverOf(t, mustMuseTokenizer(t, museText), museFormat, "")
+	for ask, none := range map[string]bool{"": false, `,"reasoning_effort":"low"`: false, `,"reasoning_effort":"off"`: true, `,"enable_thinking":false`: true} {
+		q, err := s.prepare(strings.NewReader("{" + hello + ask + "}"))
+		if err != nil || (q.think == 0) != none || q.sampler.topK != 64 {
+			t.Errorf("%s: %+v, %v", ask, q, err)
+		}
+	}
+}
+
+// TestMuseHeads has every token tried wherever a head is held to something, and walks through all heads that can come of it.
+func TestMuseHeads(t *testing.T) {
+	k := mustMuseTokenizer(t, museText)
+	const thought = " to=self<|message|>a<|eom|><|start|>"
+	for _, x := range []struct {
+		spent bool
+		start string // what the reply has so far
+		want  []string
+	}{
+		// A head that names nobody is for the user.
+		{true, "", []string{"", " to=user", "assistant to=user"}},
+		{false, "", []string{"", " to=self", " to=user", "assistant to=self", "assistant to=user"}},
+		{true, thought, []string{"", " to=user", "assistant to=user"}},
 	} {
+		found := map[string]bool{}
+		var walk func(ids []int)
+		walk = func(ids []int) {
+			r := k.newMuseReply(&chat{})
+			for _, id := range slices.Concat(k.markup(nil, x.start), ids) {
+				r.add(id)
+			}
+			for id := range k.pieces {
+				if r.allows(id, x.spent, true) {
+					walk(append(slices.Clone(ids), id))
+				}
+			}
+			for id, name := range k.names {
+				if r.allows(id, x.spent, true) {
+					found[r.head.String()] = true
+					if name != museMessage {
+						t.Errorf("%s in a head", name)
+					}
+				}
+			}
+		}
+		walk(nil)
+		if got := slices.Sorted(maps.Keys(found)); !slices.Equal(got, x.want) {
+			t.Errorf("spent %v after %q: heads %q", x.spent, x.start, slices.Sorted(maps.Keys(found)))
+		}
+	}
+	r := k.newMuseReply(&chat{})
+	for _, id := range k.markup(nil, " to=self<|message|>a<|eom|>") {
+		r.add(id)
+	}
+	for id := range 1 + slices.Max(slices.Collect(maps.Keys(k.names))) {
+		if r.allows(id, true, false) != (id == k.special[museStart]) {
+			t.Errorf("after a thought, token %d (%q): allowed %v", id, k.piece(id), r.allows(id, true, false))
+		}
+	}
+	// With no more thoughts but no grammar, a tool may be called, even one whose name begins like "self".
+	for text, want := range map[string]bool{" to=self": false, " to=user": true, " to=commentary": true, " to=look": true, " to=": false, " to=s": false, "": true} {
+		r := k.newMuseReply(&chat{})
+		allowed := true
+		for _, id := range append(k.text(nil, text), k.special[museMessage]) {
+			allowed = allowed && r.allows(id, true, false)
+			r.add(id)
+		}
+		if allowed != want {
+			t.Errorf("a head %q: allowed %v", text, allowed)
+		}
+	}
+}
+
+// testReplies asks for each reply, whole and as a stream.
+func testReplies(t *testing.T, server func(t *testing.T, says string) (*httptest.Server, *lines), all []spoken) {
+	for _, x := range all {
 		t.Run(x.name, func(t *testing.T) {
-			h, _, _, out := testServer(t, x.says)
+			h, out := server(t, x.says)
 			status, body := post(t, h, "{"+hello+x.ask+"}")
 			var c completion
 			if err := json.Unmarshal([]byte(body), &c); err != nil || status != 200 || len(c.Choices) != 1 || c.Usage == nil {
