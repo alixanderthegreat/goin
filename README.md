@@ -77,9 +77,17 @@ There are two chat models. goin serves one of them at a time, and callers don't 
 | Thinking | can be turned off | always some, if only 20 to 60 tokens |
 | `reasoning_effort` | `low`, `high`, `xhigh` | also `medium` |
 
-**Take Qwen4 for speed or for long prompts, and Muse Glimmer for the smaller download.** Which answers better, we haven't measured.
-Meta's [model card](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) puts its own ahead at coding and agent work. Ask both
-what you would ask, and see.
+**Take Muse Glimmer for coding and agents, and Qwen4 for long prompts and quick prose.** We had both work 23 of our own finished Go
+tickets again, once each, with the repos' tests as the judge:
+
+| | Qwen4-35B-A3B | Muse Glimmer 1.5 30B |
+|---|---|---|
+| Passed | 15 of 23 | 18 of 23 |
+| Tokens written, on average | 26,500 | 6,800 |
+| Time for all 23 | 90 minutes | 65 minutes |
+
+So Muse Glimmer is done sooner, though it writes prose at less than half the speed. That it passes more could still be luck: there
+were five that only it passed, and two that only Qwen4 did. We haven't compared them at chat or at pictures.
 
 ### Get Qwen4 and serve it
 
