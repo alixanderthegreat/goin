@@ -119,10 +119,10 @@ slower. On two RTX 5060 Ti goin reads about 2,200 tokens a second and writes, by
 
 | | tokens a second |
 |---|---|
-| prose | 42 |
-| an explanation | 47 |
-| a code edit | 123 |
-| JSON | 239 |
+| prose | 41 |
+| an explanation | 46 |
+| a code edit | 235 |
+| JSON | 228 |
 | anything, with no guessing (`-draft 0`) | 23 to 26 |
 
 It sees pictures and [video](#send-a-video) too. A picture of 1400x420 is 750 tokens, and the first word about it comes after 1
