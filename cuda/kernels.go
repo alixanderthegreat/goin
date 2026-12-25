@@ -6,7 +6,7 @@ import (
 	"maps"
 )
 
-// kernels come from our fork of goinfer, but for vision.cu, speech.cu, check.cu, mix.cu, long.cu, muse.cu and dflash.cu, which are goin's own, and
+// kernels come from our fork of goinfer, but for vision.cu, speech.cu, check.cu, mix.cu, long.cu, muse.cu, dflash.cu and tower.cu, which are goin's own, and
 // encoder.cu, which is in part. The .ptx files are what the driver compiles, the .cu files their source.
 // NOTICE says who wrote which. See LICENSE-goinfer.
 //
@@ -82,9 +82,9 @@ func (d *Device) Vision() (map[string]Func, error) {
 // MuseVision loads those of Muse Glimmer's.
 func (d *Device) MuseVision() (map[string]Func, error) {
 	return d.some(map[string][]string{
-		"vision":         {"vision_norm", "vision_gelu", "vision_rope", "vision_unpack", "vision_fold"},
-		"gemm_f16_tc80":  {"gemm_f16f32_tc80"},
-		"attn_fused_vit": {"attn_vit_hd96_bm128"},
+		"vision":        {"vision_norm", "vision_gelu", "vision_unpack", "vision_fold"},
+		"gemm_f16_tc80": {"gemm_f16f32_tc80"},
+		"tower":         {"tower_mul", "tower_norm", "tower_heads", "tower_attend"},
 	})
 }
 
