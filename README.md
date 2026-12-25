@@ -122,10 +122,10 @@ slower. On two RTX 5060 Ti goin reads about 2,200 tokens a second and writes, by
 
 | | tokens a second |
 |---|---|
-| prose | 41 |
-| an explanation | 46 |
-| a code edit | 235 |
-| JSON | 228 |
+| prose | 46 |
+| an explanation | 50 |
+| a code edit | 220 |
+| JSON | 144 |
 | anything, with no guessing (`-draft 0`) | 23 to 26 |
 
 Left to itself it thinks a lot, a thousand tokens even about a small question. `-effort low` or `-effort medium` makes that less for
