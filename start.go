@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -38,7 +39,7 @@ type options struct {
 
 // chatOptions is the chat model's part. There is none without a dir.
 type chatOptions struct {
-	dir, drafter, name, split               string
+	dir, drafter, name, effort, split       string
 	also                                    []string // other names it answers to
 	talks, size, pool, batch, draft, pixels int
 }
@@ -142,6 +143,7 @@ func readOptions(args []string, out io.Writer) (o options, err error) {
 	f.IntVar(&c.pixels, "pixels", 1<<21, "the most `pixels` in a picture or a video's frame: a larger one is shrunk. A token is 1024 of them, or 784 for Muse Glimmer. 0 is for no pictures, and leaves 1.2 GB of the first card free, or 2.2 GB")
 	f.StringVar(&c.name, "model", "", "the model's `name` (default the folder's)")
 	also := f.String("also", "", "other `names` to answer to, such as a,b: those of a model that this one replaces. Replies have the name of -model")
+	f.StringVar(&c.effort, "effort", "", "how hard to think for a request that has no reasoning_effort: low, medium, high or xhigh (default the model's own, which is the most)")
 	o.small = make([]smallOptions, len(smallKinds))
 	for i, kind := range smallKinds {
 		x := &o.small[i]
@@ -298,6 +300,10 @@ func (s *server) loadChat(o chatOptions) error {
 		k.drafts = drafts
 	}
 	s.also = o.also
+	s.effort = o.effort
+	if _, _, err := s.format.prompt(&chat{Effort: o.effort, Messages: []message{{Role: "user", Content: json.RawMessage(`"hi"`)}}}); err != nil {
+		return fmt.Errorf("-effort: %w", err)
+	}
 	s.origins[s.name] = origin{o.dir, cards}
 	return nil
 }

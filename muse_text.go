@@ -540,6 +540,7 @@ func museTools(all []json.RawMessage) (tools, recipients string, err error) {
 type museReply struct {
 	t      *tokenizer
 	tools  []json.RawMessage
+	names  []string        // of the tools as a head has them, or "space.*" for all in a namespace
 	in     byte            // 'h' for the head of a message, 'b' for its body, or 0 for neither
 	head   strings.Builder // who speaks, and to whom
 	to     string
@@ -552,17 +553,34 @@ type museReply struct {
 }
 
 func (t *tokenizer) newMuseReply(c *chat) *museReply {
-	return &museReply{t: t, tools: c.Tools, in: 'h', spoke: map[bool]bool{}, callID: "call_"}
+	return &museReply{t: t, tools: c.Tools, names: museNames(c.Tools), in: 'h', spoke: map[bool]bool{}, callID: "call_"}
 }
 
-// museFormat is that of Muse Glimmer, sampled as its generation_config.json has it.
+// museNames gives the names that heads may have for tools that museTools took.
+func museNames(tools []json.RawMessage) (names []string) {
+	for _, raw := range tools {
+		v, err := parseValue(raw)
+		if err != nil {
+			continue
+		}
+		if v.fields["type"].text == "namespace" {
+			names = append(names, museHead(v.fields["name"].text)+".*")
+		} else {
+			names = append(names, museHead(v.function().fields["name"].text))
+		}
+	}
+	return names
+}
+
+// museFormat is that of Muse Glimmer, sampled as its generation_config.json has it. Kept from thinking at all, it repeats the
+// question or makes up what it could have looked up. Told to think the least, it takes 20 to 140 tokens, and then answers well.
 func museFormat(t *tokenizer) format {
 	return format{func(c *chat) ([]int, int, error) { return t.musePrompt(c, time.Now().Format(time.DateOnly)) },
 		func(c *chat, callID string) replyReader {
 			r := t.newMuseReply(c)
 			r.callID = callID
 			return r
-		}, sampler{temperature: 1, topK: 64, topP: 0.95}}
+		}, sampler{temperature: 1, topK: 64, topP: 0.95}, 256}
 }
 
 func (r *museReply) ended() bool     { return r.done }
@@ -577,14 +595,14 @@ func (r *museReply) must(spent bool) int {
 	return -1
 }
 
-// allows holds a head to what may follow: no thought once they are spent, and with a grammar nothing but thoughts and the answer.
+// allows holds a head to those a message may be for: the user, a tool that was offered or, before and between calls, commentary;
+// and itself, until thoughts are spent. Anybody else the model names gets its plans, which would then be read as the answer.
+// With a grammar there are only thoughts and the answer.
 func (r *museReply) allows(id int, spent, held bool) bool {
 	name, special := r.t.names[id]
 	switch {
-	case !spent && !held:
-		return true
 	case r.in == 0:
-		return special && name == museStart
+		return !spent && !held || special && name == museStart
 	case r.in == 'b':
 		return !held || !r.t.ending(id)
 	case special && name != museMessage:
@@ -595,29 +613,32 @@ func (r *museReply) allows(id int, spent, held bool) bool {
 		name = r.t.piece(id)
 	}
 	head := r.head.String() + name
-	if held {
-		heads := []string{" to=user", "assistant to=user", " to=self", "assistant to=self"}
-		if spent {
-			heads = heads[:2]
-		}
-		if special { // that is all of the head, and one that names nobody is for the user
-			return head == "" || slices.Contains(heads, head)
-		}
-		return slices.ContainsFunc(heads, func(s string) bool { return strings.HasPrefix(s, head) })
+	if held && special && head == "" { // one that names nobody is for the user
+		return true
 	}
-	// Kept from to=self halfway, the model would end the head there or write around it, and think aloud in the answer.
-	before, to, addressed := strings.Cut(head, "to=")
-	if !addressed {
-		return !special && (strings.HasPrefix(" to=", head) || strings.HasPrefix("assistant to=", head))
-	}
-	if before != " " && before != "assistant " {
+	fits := func(to string) bool {
+		for _, start := range []string{" to=", "assistant to="} {
+			if special && head == start+to || !special && strings.HasPrefix(start+to, head) {
+				return true
+			}
+		}
 		return false
 	}
-	to = strings.TrimSpace(to)
-	if special {
-		return to != ""
+	if fits("user") || !spent && fits("self") {
+		return true
 	}
-	return to == "" || !strings.HasPrefix("self", to) && !strings.HasPrefix(to, "self")
+	if held || len(r.names) == 0 {
+		return false
+	}
+	return fits("commentary") || slices.ContainsFunc(r.names, func(name string) bool {
+		if !strings.HasSuffix(name, ".*") {
+			return fits(name)
+		}
+		// Any function of a namespace, as some are only found with a search.
+		_, to, _ := strings.Cut(head, "to=")
+		space := strings.TrimSuffix(name, "*")
+		return fits(space) && !special || strings.HasPrefix(to, space) && (len(to) > len(space) || !special) && !strings.ContainsAny(to, " \r\n")
+	})
 }
 
 func (r *museReply) calling() bool {

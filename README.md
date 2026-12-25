@@ -128,6 +128,10 @@ slower. On two RTX 5060 Ti goin reads about 2,200 tokens a second and writes, by
 | JSON | 228 |
 | anything, with no guessing (`-draft 0`) | 23 to 26 |
 
+Left to itself it thinks a lot, a thousand tokens even about a small question. `-effort low` or `-effort medium` makes that less for
+requests that have no `reasoning_effort` of their own. It can't do without: a request with `enable_thinking: false` gets up to 256
+tokens of thought, and mostly 20 to 60. A `thinking_token_budget` of 0 stops that too, but then it answers badly.
+
 It sees pictures and [video](#send-a-video) too. A picture of 1400x420 is 750 tokens, and the first word about it comes after 1
 second. One of 2 megapixels, the most unless you raise `-pixels`, is 2,600 tokens and takes about 3 seconds.
 

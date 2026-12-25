@@ -30,6 +30,7 @@ type server struct {
 	key      string            // a caller must send it; "" for none
 	t        *tokenizer
 	format   format
+	effort   string // the reasoning_effort of a request that names none; "" for the model's own
 	talks    *talks
 	eyes     eyes       // nil if it takes no pictures
 	failed   chan error // the engine's first error: what it holds after that can't be trusted
@@ -210,6 +211,9 @@ func (s *server) prepare(body io.Reader) (*order, error) {
 	if q.Effort == "" {
 		q.Effort = q.Template.Effort
 	}
+	if q.Effort == "" && !q.silent() {
+		q.Effort = s.effort
+	}
 	q.sampler = s.format.sampler
 	for _, step := range []func() error{q.supported, q.readGrammar, q.readStops, q.readSampler} {
 		if err := step(); err != nil {
@@ -221,7 +225,7 @@ func (s *server) prepare(body io.Reader) (*order, error) {
 	if q.ids, q.system, err = s.format.prompt(&q.chat); err != nil {
 		return nil, badRequest("%v", err)
 	}
-	if err := q.limit(s.talks.size); err != nil {
+	if err := q.limit(s.talks.size, s.format.least); err != nil {
 		return nil, err
 	}
 	return q, nil
@@ -314,7 +318,7 @@ func (q *order) readSampler() error {
 }
 
 // limit sets how many tokens to make, in a context of size.
-func (q *order) limit(size int) error {
+func (q *order) limit(size, least int) error {
 	if len(q.ids) >= size {
 		return badRequest("the prompt has %d tokens, and the context holds %d", len(q.ids), size)
 	}
@@ -336,7 +340,7 @@ func (q *order) limit(size int) error {
 		q.think = min(q.think, *n)
 	}
 	if q.silent() {
-		q.think = 0
+		q.think = min(q.think, q.most/4, least)
 	}
 	return nil
 }
@@ -505,7 +509,7 @@ func (p *replier) pick(logits []float32) (int, error) {
 	switch {
 	case p.held != nil && p.r.answering():
 		allow = p.held.allows
-	case p.held != nil || spent && !p.r.answering() && !p.r.reasoning():
+	case p.held != nil || !p.r.answering() && !p.r.reasoning():
 		allow = func(id int) bool { return p.r.allows(id, spent, p.held != nil) }
 	}
 	id := p.q.sampler.pick(logits, allow)
