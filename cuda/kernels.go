@@ -6,7 +6,7 @@ import (
 	"maps"
 )
 
-// kernels come from our fork of goinfer, but for vision.cu, speech.cu, check.cu, mix.cu and long.cu, which are goin's own, and
+// kernels come from our fork of goinfer, but for vision.cu, speech.cu, check.cu, mix.cu, long.cu and muse.cu, which are goin's own, and
 // encoder.cu, which is in part. The .ptx files are what the driver compiles, the .cu files their source.
 // NOTICE says who wrote which. See LICENSE-goinfer.
 //
@@ -55,6 +55,13 @@ func (d *Device) TensorCores() (map[string]Func, error) {
 			"gemm_w4a8_tc80_grouped_bm32", "gemm_w4a8_tc80_grouped_bm64"},
 		"mix":  {"mix_pre", "mix_down", "mix_act", "mix_up", "mul_plain"},
 		"long": {"index_scores", "recall", "conv_rows", "out_norm"},
+	})
+}
+
+// Muse loads Muse Glimmer's kernels.
+func (d *Device) Muse() (map[string]Func, error) {
+	return d.some(map[string][]string{
+		"muse": {"muse_norm", "muse_quant", "muse_mul", "muse_mul_rows", "muse_mul_exact", "muse_glu", "muse_heads", "muse_scores", "muse_softmax", "muse_gather", "muse_gate", "muse_cap"},
 	})
 }
 

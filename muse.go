@@ -22,7 +22,8 @@ type muse struct {
 	freq     []float32
 	cos, sin []float32
 	ones     []float32
-	now      int // the next token's position
+	now      int  // the next token's position
+	rounds   bool // products take inputs rounded to int8, and the cache is f16, as on the cards
 
 	x, out     []float32
 	in         *vec
@@ -251,9 +252,11 @@ func (m *muse) step(id int, want bool) ([]float32, error) {
 		axpy(m.x, m.out, 1)
 
 		rmsNorm(m.in.f, m.x, y.beforeInner, c.Eps)
+		m.round(m.in.f)
 		mulAll(prod{&y.open, m.in, m.open}, prod{&y.up, m.in, m.wide})
 		silu(m.open)
 		mul(m.inner.f, m.open, m.wide, 1)
+		m.round(m.inner.f)
 		y.down.mul(m.inner, m.out)
 		rmsNorm(m.out, m.out, y.afterDown, c.PostEps)
 		axpy(m.x, m.out, 1)
@@ -262,6 +265,7 @@ func (m *muse) step(id int, want bool) ([]float32, error) {
 		return nil, nil
 	}
 	rmsNorm(m.in.f, m.x, m.norm, c.Eps)
+	m.round(m.in.f)
 	m.head.mul(m.in, m.logits)
 	for i, v := range m.logits {
 		m.logits[i] = float32(c.SoftCap * math.Tanh(float64(v)*c.OutScale/c.SoftCap))
@@ -273,12 +277,18 @@ func (m *muse) step(id int, want bool) ([]float32, error) {
 func (m *muse) attend(y *museLayer) {
 	c, d := m.c, m.c.HeadDim
 	key, value := y.keys.add(), y.values.add()
+	m.round(m.in.f)
 	mulAll(prod{&y.q, m.in, m.q}, prod{&y.k, m.in, key}, prod{&y.v, m.in, value}, prod{&y.gate, m.in, m.gate})
 	one := m.ones[:d]
 	for i := 0; i < len(key); i += d {
 		rmsNorm(key[i:i+d], key[i:i+d], one, c.Eps)
 		if y.turns {
 			rotate(key[i:i+d], m.cos, m.sin)
+		}
+	}
+	if m.rounds {
+		for i := range key {
+			key[i], value[i] = fromF16(toF16(key[i])), fromF16(toF16(value[i]))
 		}
 	}
 	first := 0
@@ -309,5 +319,21 @@ func (m *muse) attend(y *museLayer) {
 		sigmoid(gate)
 		mul(out, out, gate, 1)
 	})
+	m.round(m.attn.f)
 	y.o.mul(m.attn, m.out)
+}
+
+// round gives x the values it has as int8 with one scale, if m rounds.
+func (m *muse) round(x []float32) {
+	if !m.rounds {
+		return
+	}
+	var most float32
+	for _, v := range x {
+		most = max(most, v, -v)
+	}
+	scale := fromF16(toF16(max(most/127, 1.0/(1<<24))))
+	for i, v := range x {
+		x[i] = float32(max(-127, min(127, math.RoundToEven(float64(v/scale))))) * scale
+	}
 }

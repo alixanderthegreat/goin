@@ -88,6 +88,7 @@ type mat struct {
 	f          []float32
 
 	f4, scales, offsets []byte
+	fine                bool // an f4 matrix's weights are not rounded to bf16, as on the cards
 }
 
 // f4Group is how many weights share a scale and an offset in a matrix of Meta's: a weight is (code + offset) * scale, as a bf16.
@@ -103,7 +104,9 @@ func (m *mat) f4Row(i int, dst []float32) {
 		scale, offset := fromF16(binary.LittleEndian.Uint16(m.scales[at:])), fromF16(binary.LittleEndian.Uint16(m.offsets[at:]))
 		var value [16]float32
 		for q := range value {
-			value[q] = roundBF16((float32(q) + offset) * scale)
+			if value[q] = (float32(q) + offset) * scale; !m.fine {
+				value[q] = roundBF16(value[q])
+			}
 		}
 		look16(&dst[g*f4Group:][:f4Group][0], &codes[g*f4Group/2:][:f4Group/2][0], &value, f4Group/2)
 	}
@@ -111,7 +114,7 @@ func (m *mat) f4Row(i int, dst []float32) {
 
 // part is the n rows of m from first on.
 func (m *mat) part(first, n int) mat {
-	p := mat{rows: n, cols: m.cols}
+	p := mat{rows: n, cols: m.cols, fine: m.fine}
 	switch {
 	case m.q4 != nil:
 		p.q4 = m.q4[first*q4RowBytes(m.cols):][:n*q4RowBytes(m.cols)]
