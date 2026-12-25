@@ -15,7 +15,7 @@ func TestOptions(t *testing.T) {
 	want := options{
 		addr: "127.0.0.1:11435",
 		chat: chatOptions{dir: "/models/chat", name: "a/b", split: "20,20", talks: 3, size: 131072, pool: 196608, batch: 1024,
-			draft: mostDrafts, pixels: 1 << 21},
+			draft: mostChecked, pixels: 1 << 21},
 		small: []smallOptions{{}, {dir: "/models/near", name: "near", card: 1}, {}},
 	}
 	if err != nil || !reflect.DeepEqual(o, want) {

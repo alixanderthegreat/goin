@@ -11,9 +11,11 @@ import (
 
 // museCards is Muse Glimmer on one or more cards, each with its own run of layers. muse_seq.go has its sequences.
 type museCards struct {
-	parts []*museCard
-	rows  int // the most tokens in a batch
-	paces paces
+	parts  []*museCard
+	rows   int // the most tokens in a batch
+	checks int // and in a check
+	paces  paces
+	draft  *draftCards // nil without a drafter
 }
 
 // museCard is one card's part. The kernels multiply Meta's int4 weights by inputs in int8, as the model was trained to have them.
@@ -41,6 +43,9 @@ type museCard struct {
 	scores            cuda.Buf // only with exact set
 	logits            cuda.Buf
 	last              bool // whether it has the head
+
+	draft  *draftCards // nil without a drafter
+	tapped bool        // whether a card before has layers that the drafter reads
 }
 
 // museMat is a matrix on a card: the codes as stored, and for each 256 a word with the scale and the offset.
@@ -61,6 +66,7 @@ type museCardLayer struct {
 	in, out, pair, down                   museMat // in makes queries, gates, keys and values, and pair both sides of the SwiGLU
 	before, after, beforeInner, afterDown cuda.Buf
 	keys, values                          cuda.Buf
+	tap                                   museMat // the part of the drafter's fc for what this layer makes, if it reads that
 }
 
 const (
@@ -68,7 +74,7 @@ const (
 	museParts   = 1 << 14 // the most stretches, over all tokens of a batch
 	museStretch = 16      // pages, as in muse.cu
 	museRows    = 256     // the most tokens in a batch
-	museFew     = 8       // from so many tokens on, products go to the tensor cores
+	museFew     = 16      // the most tokens that muse_mul_few takes at once
 )
 
 // newMuseCards copies m to the cards, layers[i] of its layers to cards[i], for sequences of up to size
@@ -234,12 +240,12 @@ func (g *museCard) quantize(v museVec, n int) {
 
 // mul sets y to w times each of n quantized vectors.
 func (g *museCard) mul(w museMat, x museVec, y cuda.Buf, n int) {
-	grid := cuda.Grid{X: (w.rows + 7) / 8, Y: n, Block: 256}
 	switch {
 	case g.exact:
-		g.s.Launch(g.k["muse_mul_exact"], grid, w.codes, w.scales, x.f, y, w.rows, w.cols)
-	case n < museFew:
-		g.s.Launch(g.k["muse_mul"], grid, w.codes, w.scales, x.q, x.s, x.sums, y, w.rows, w.cols)
+		g.s.Launch(g.k["muse_mul_exact"], cuda.Grid{X: (w.rows + 7) / 8, Y: n, Block: 256}, w.codes, w.scales, x.f, y, w.rows, w.cols)
+	case n <= museFew:
+		g.s.Launch(g.k["muse_mul_few"], cuda.Grid{X: (w.rows + 63) / 64, Y: 1, Block: 128},
+			w.codes, w.scales, x.q, x.s, x.sums, y, w.rows, w.cols, n)
 	default:
 		g.s.Launch(g.k["muse_mul_rows"], cuda.Grid{X: (w.rows + 63) / 64, Y: (n + 63) / 64, Block: 128},
 			w.codes, w.scales, x.q, x.s, x.sums, y, w.rows, w.cols, n)
@@ -274,8 +280,9 @@ func (g *museCard) layer(l *museCardLayer, pos, n int) {
 // attend sets attn to what the tokens' queries find, times their gates.
 func (g *museCard) attend(l *museCardLayer, pos, n int) {
 	c, s, d, half := g.m.c, g.s, g.m.c.HeadDim, btoi(!g.exact)
+	none, stride := cuda.Buf(0), 2*(c.Heads+c.KVHeads)*d
 	s.Launch(g.k["muse_heads"], cuda.Grid{X: c.Heads + c.KVHeads, Y: n, Block: d}, g.heads, l.keys, l.values, g.table, g.freq,
-		c.Heads, c.KVHeads, d, pos, float32(c.Eps), float32(c.QueryScale), btoi(l.turns), half)
+		none, none, c.Heads, c.Heads, c.KVHeads, d, pos, float32(c.Eps), float32(c.QueryScale), btoi(l.turns), half)
 	first, scale := 0, float32(1/math.Sqrt(float64(d)))
 	if l.window > 0 {
 		first = max(0, pos-l.window+1) / pageTokens
@@ -285,8 +292,8 @@ func (g *museCard) attend(l *museCardLayer, pos, n int) {
 		first = first / museStretch * museStretch // the same stretches in any batch
 		stretches := stretchesOf(pages - first)
 		s.Launch(g.k["muse_attend"], cuda.Grid{X: stretches, Y: (n + 3) / 4, Z: c.KVHeads, Block: 128}, g.heads, l.keys, l.values, g.table,
-			g.parts, g.ends, c.Heads, c.KVHeads, d, pos, n, first, l.window, scale)
-		s.Launch(g.k["muse_join"], cuda.Over(n*c.Heads*d, 256), g.parts, g.ends, g.heads, g.attn.f, stretches, c.Heads, c.KVHeads, d, n)
+			g.parts, g.ends, c.Heads, c.KVHeads, d, stride, pos, n, first, l.window, 0, 0, scale)
+		s.Launch(g.k["muse_join"], cuda.Over(n*c.Heads*d, 256), g.parts, g.ends, g.heads, g.attn.f, stretches, c.Heads, d, stride, n)
 		return
 	}
 	first &^= 3 // as muse_softmax wants it

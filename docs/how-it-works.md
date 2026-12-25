@@ -42,11 +42,22 @@ offset for every 256. `tools/muse_fixtures.py` made its test models.
 The model keeps nothing of a token but its keys and values. So a conversation can go back to any token without a mark, and a request
 reads only from the first token that differs. All layers keep all keys and values, 53 KB a token, though three in four look back
 only 2,048 tokens: that is what makes going back free.
+Its guesses come from a second model, Meta's DFlash-2 drafter: `dflash.go` on the CPU, held to its authors' own code
+(`tools/dflash_fixtures.py`), and `dflash_gpu.go` on the cards. It reads what five of the big model's layers made of each token, and
+from that and the last token guesses 15 more in one pass, all at once and not one by one. Then it picks a path: for each place the
+one of its best 16 that suits the token before it. It sits beside the head, which both use, on the last card. Every card
+makes its layers' part of what the drafter reads and passes on the sum, so that this costs no more than the state itself. It takes its
+inputs in int8, though it was made for f16: that costs it about 2% of its right guesses, and spares a kernel. Its keys and values are in a ring of
+4,160 tokens a conversation. After a longer way back it guesses worse for a while, and nothing else changes.
+On the 30B a check of 15 tokens takes 41 ms, where one alone takes 38, and a guess takes 10. 2 to 15 tokens come of each.
+What limits a product of a few rows is only how fast the card reads the weights, if the kernel reads whole cache lines of 128 bytes
+and fetches the next while it works: with half lines, it took 1.6 times as long.
 `muse_text.go` is its tokenizer and chat format, both ways, compared with what the tokenizer.json and chat_template.jinja that Meta
 ships give for the same texts and chats (`tools/muse_text_fixtures.py`).
 The server knows a model's way of writing as a `format`: how to write a prompt, how to read a reply, and what may come next where a
 reply isn't answering.
-`TestMuseReal` has the real model answer chats, and `tools/muse_check.py` compares every logit with the reference, a layer at a time.
+`TestDraftReal` has the real model answer chats with the drafter and without, and expects the same replies.
+`TestMuseReal` has it answer chats, and `tools/muse_check.py` compares every logit with the reference, a layer at a time.
 
 **The GPU engine** (`gpus.go`, `gpu.go`, `batch.go`, `upload.go`) is there to be fast. Its tests make random models and compare with the CPU
 engine. So a wrong kernel is caught without the 35B, on any card.

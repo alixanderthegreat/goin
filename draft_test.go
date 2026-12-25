@@ -113,71 +113,85 @@ func TestCopier(t *testing.T) {
 	}
 }
 
-// TestCheck compares checks of guesses, right and wrong ones, with single steps, by the bits of every logit. Two
-// sequences take turns, so that what one keeps outlives the other's checks.
+// TestCheck checks with models of several layers on one card or more.
 func TestCheck(t *testing.T) {
 	index := card(t)
 	for seed, layers := range [][]int{{5}, {2, 3}, {1, 3, 1}} {
-		r := rand.New(rand.NewPCG(uint64(seed), 9))
 		dir := makeModel(t, uint64(seed))
 		cards := slices.Repeat([]int{index}, len(layers))
 		one := mustGPUs(t, mustLoad(t, dir), cards, layers, 640, false, 0, false)
 		a := mustDrafts(t, mustLoad(t, dir), cards, layers, 640, 9, 2)
-		const total = 400
-		var ids [2][]int
-		var want [2][][]float32
-		for s := range ids {
-			ids[s] = testIDs(one.parts[0].c, total+10, uint64(seed+10*s))
-			if err := one.reset(); err != nil {
+		testCheck(t, one, []stepChecker{a.seqs[0], a.seqs[1]}, 9, func(s, n int) []int { return testIDs(one.parts[0].c, n, uint64(seed+10*s)) })
+	}
+}
+
+type stepChecker interface {
+	stepper
+	checker
+}
+
+// testCheck compares checks of up to rows guesses, right and wrong ones, with single steps, by the bits of every logit. Two sequences
+// take turns, so that what one keeps outlives the other's checks.
+func testCheck(t *testing.T, one stepper, seqs []stepChecker, rows int, idsOf func(s, n int) []int) {
+	t.Helper()
+	const total = 400
+	r := rand.New(rand.NewPCG(uint64(rows), 9))
+	var ids [2][]int
+	var want [2][][]float32
+	for s := range ids {
+		ids[s] = idsOf(s, total+rows+1)
+		if err := one.reset(); err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range ids[s] {
+			want[s] = append(want[s], slices.Clone(must(one.step(id, true))(t)))
+		}
+	}
+	same := func(what string, s, at int, got []float32) {
+		t.Helper()
+		if !slices.Equal(got, want[s][at]) {
+			t.Fatalf("sequence %d, %s: other logits after token %d", s, what, at)
+		}
+	}
+	var at, open, kept [2]int // tokens settled, and rows of a check that isn't yet, and how many of them are right
+	for at[0] < total || at[1] < total {
+		s := r.IntN(2)
+		q := seqs[s]
+		if open[s] > 0 {
+			if err := q.keep(kept[s]); err != nil {
 				t.Fatal(err)
 			}
-			for _, id := range ids[s] {
-				want[s] = append(want[s], slices.Clone(must(one.step(id, true))(t)))
-			}
+			at[s], open[s] = at[s]+kept[s], 0
 		}
-		same := func(what string, s, at int, got []float32) {
-			t.Helper()
-			if !slices.Equal(got, want[s][at]) {
-				t.Fatalf("layers %v, sequence %d, %s: other logits after token %d", layers, s, what, at)
-			}
+		if at[s] >= total {
+			continue
 		}
-		var at, open, kept [2]int // tokens settled, and rows of a check that isn't yet, and how many of them are right
-		for at[0] < total || at[1] < total {
-			s := r.IntN(2)
-			q := a.seqs[s]
-			if open[s] > 0 {
-				if err := q.keep(kept[s]); err != nil {
-					t.Fatal(err)
-				}
-				at[s], open[s] = at[s]+kept[s], 0
+		if r.IntN(2) == 0 { // what it says isn't used, but asking must change nothing
+			must(q.guess(ids[s][at[s]], rows))(t)
+		}
+		switch r.IntN(4) {
+		case 0:
+			same("a step", s, at[s], must(q.step(ids[s][at[s]], true))(t))
+			at[s]++
+		case 1:
+			n := 2 + r.IntN(rows)
+			got := must(fed(q.feed(t.Context(), ids[s][at[s]:at[s]+n], true)))(t)
+			at[s] += n
+			same("a batch", s, at[s]-1, got)
+		default:
+			guess := slices.Clone(ids[s][at[s]:][:1+r.IntN(rows)])
+			right := 1 + r.IntN(len(guess))
+			for i := right; i < len(guess); i++ {
+				guess[i] = (guess[i] + 1 + r.IntN(60)) % 64
 			}
-			if at[s] >= total {
-				continue
+			n, err := q.check(guess)
+			if err != nil || n != len(guess) {
+				t.Fatalf("checked %d of %d, error %v", n, len(guess), err)
 			}
-			switch r.IntN(4) {
-			case 0:
-				same("a step", s, at[s], must(q.step(ids[s][at[s]], true))(t))
-				at[s]++
-			case 1:
-				n := 2 + r.IntN(9)
-				got := must(fed(q.feed(t.Context(), ids[s][at[s]:at[s]+n], true)))(t)
-				at[s] += n
-				same("a batch", s, at[s]-1, got)
-			default:
-				guess := slices.Clone(ids[s][at[s]:][:1+r.IntN(9)])
-				right := 1 + r.IntN(len(guess))
-				for i := right; i < len(guess); i++ {
-					guess[i] = (guess[i] + 1 + r.IntN(90)) % 95
-				}
-				n, err := q.check(guess)
-				if err != nil || n != len(guess) {
-					t.Fatalf("checked %d of %d, error %v", n, len(guess), err)
-				}
-				for i := range right {
-					same("a check", s, at[s]+i, must(q.after(i))(t))
-				}
-				open[s], kept[s] = n, right
+			for i := range right {
+				same("a check", s, at[s]+i, must(q.after(i))(t))
 			}
+			open[s], kept[s] = n, right
 		}
 	}
 }

@@ -152,11 +152,12 @@ type copier struct {
 }
 
 const (
-	mostDrafts = 9
-	mostOwn    = 5 // of the model's own guesses
-	sureCopy   = 5 // a copy of this length is better than the model's guess
-	copyMatch  = 3
-	copyBits   = 17
+	mostChecked = 15 // guesses at once, as many as Muse Glimmer's drafter makes
+	mostDrafts  = 9  // of Qwen4's, and of a copy
+	mostOwn     = 5  // of the model's own guesses
+	sureCopy    = 5  // a copy of this length is better than the model's guess
+	copyMatch   = 3
+	copyBits    = 17
 )
 
 func copyHash(ids []int) int {

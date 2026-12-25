@@ -248,7 +248,7 @@ func TestTogether(t *testing.T) {
 			engines = append(engines, q)
 		}
 		t.Logf("layers %v", layers)
-		testTogether(t, alone, engines, 640, 768, func(who int) []int { return testIDs(alone.parts[0].c, 600, uint64(10*seed+who)) })
+		testTogether(t, alone, engines, 640, 768, 0, func(who int) []int { return testIDs(alone.parts[0].c, 600, uint64(10*seed+who)) })
 	}
 }
 
@@ -261,12 +261,15 @@ func TestMuseTogether(t *testing.T) {
 		cards := slices.Repeat([]int{index}, len(layers))
 		alone := mustMuseSeq(t, m, cards, layers, 640, 1, false)
 		a := mustMuseCards(t, m, cards, layers, 640, 768, 64, false)
+		if err := a.assist(mustDrafter(t, m), false); err != nil {
+			t.Fatal(err)
+		}
 		var engines []engine
 		for range 2 {
 			engines = append(engines, must(a.open())(t))
 		}
 		t.Logf("layers %v", layers)
-		testTogether(t, alone, engines, 640, 768, func(who int) (ids []int) {
+		testTogether(t, alone, engines, 640, 768, 5, func(who int) (ids []int) {
 			r := rand.New(rand.NewPCG(uint64(who), 3))
 			for range 600 {
 				ids = append(ids, r.IntN(m.c.Vocab))
@@ -276,10 +279,13 @@ func TestMuseTogether(t *testing.T) {
 	}
 }
 
-func testTogether(t *testing.T, alone stepper, engines []engine, size, pool int, idsOf func(who int) []int) {
+func testTogether(t *testing.T, alone stepper, engines []engine, size, pool, drafts int, idsOf func(who int) []int) {
 	a, err := newTalks(engines, size, pool)
 	if err != nil {
 		t.Fatal(err)
+	}
+	for _, k := range a.all {
+		k.drafts = drafts
 	}
 	type request struct {
 		ids  []int
