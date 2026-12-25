@@ -42,75 +42,58 @@ type pipe struct {
 	run     func(card int, ids []int, want bool, in, out []float32) error
 }
 
+// pass is a batch, with what the card before made of it.
+type pass struct {
+	ids  []int
+	want bool
+	made []float32
+}
+
+// link is between two cards: batches go one way, and their buffers come back.
+type link struct {
+	full  chan pass
+	empty chan []float32
+}
+
+func newLink(buffers [][]float32) *link {
+	l := &link{make(chan pass, len(buffers)), make(chan []float32, len(buffers))}
+	for _, b := range buffers {
+		l.empty <- b
+	}
+	return l
+}
+
 // feed gives how many of ids were taken. Only the first card heeds ctx: the others finish what it began, so all end at the
 // same token.
 func (p *pipe) feed(ctx context.Context, ids []int, want bool) (taken int, err error) {
-	type pass struct {
-		ids     []int
-		want    bool
-		streams []float32
-	}
 	errs := make([]error, p.cards)
 	stop := make(chan struct{}) // closed at the first error
 	var once sync.Once
 	var all sync.WaitGroup
-	var in, back chan pass // from the card before, and its buffers back to it
-	for i := range p.cards {
-		var out, free chan pass
-		if i+1 < p.cards {
-			out, free = make(chan pass, 2), make(chan pass, 2)
-			for j := range 2 {
-				free <- pass{streams: p.streams[i*2+j]}
-			}
+	take := func() (x pass, ok bool) {
+		if taken == len(ids) || ctx.Err() != nil {
+			return x, false
 		}
-		from, done := in, back
+		x.ids = ids[taken:min(taken+p.next(taken), len(ids))]
+		x.want = want && taken+len(x.ids) == len(ids)
+		return x, true
+	}
+	done := func(x pass) { taken += len(x.ids) }
+	for i := range p.cards {
+		var out *link
+		if i+1 < p.cards {
+			out = newLink(p.streams[2*i:][:2])
+		}
+		from, back := take, done
 		all.Go(func() {
-			if out != nil {
-				defer close(out)
-			}
-			for {
-				var x, y pass
-				if from != nil {
-					var more bool
-					select {
-					case x, more = <-from:
-					case <-stop:
-					}
-					if !more {
-						return
-					}
-				} else {
-					if taken == len(ids) || ctx.Err() != nil {
-						return
-					}
-					x.ids = ids[taken:min(taken+p.next(taken), len(ids))]
-					x.want = want && taken+len(x.ids) == len(ids)
-				}
-				if free != nil {
-					select {
-					case y = <-free:
-					case <-stop:
-						return
-					}
-				}
-				err := p.run(i, x.ids, x.want, x.streams, y.streams)
-				if err != nil {
-					errs[i] = err
-					once.Do(func() { close(stop) })
-					return
-				}
-				if done != nil {
-					done <- x
-				} else {
-					taken += len(x.ids)
-				}
-				if out != nil {
-					y.ids, y.want = x.ids, x.want
-					out <- y
-				}
+			if errs[i] = p.work(i, from, back, out, stop); errs[i] != nil {
+				once.Do(func() { close(stop) })
 			}
 		})
-		in, back = out, free
+		if out != nil {
+			take = func() (pass, bool) { return receive(out.full, stop) }
+			done = func(x pass) { out.empty <- x.made }
+		}
 	}
 	all.Wait()
 	if err := errors.Join(errs...); err != nil {
@@ -120,4 +103,39 @@ func (p *pipe) feed(ctx context.Context, ids []int, want bool) (taken int, err e
 		return taken, ctx.Err()
 	}
 	return taken, nil
+}
+
+// work runs a card's part of every batch that take gives, and passes on what it made to out, if there is a card after it.
+func (p *pipe) work(card int, take func() (pass, bool), done func(pass), out *link, stop <-chan struct{}) error {
+	if out != nil {
+		defer close(out.full)
+	}
+	for {
+		x, ok := take()
+		if !ok {
+			return nil
+		}
+		y := pass{ids: x.ids, want: x.want}
+		if out != nil {
+			if y.made, ok = receive(out.empty, stop); !ok {
+				return nil
+			}
+		}
+		if err := p.run(card, x.ids, x.want, x.made, y.made); err != nil {
+			return err
+		}
+		done(x)
+		if out != nil {
+			out.full <- y
+		}
+	}
+}
+
+// receive waits for the next of c, and gives false if there is none, or when stop is closed.
+func receive[T any](c <-chan T, stop <-chan struct{}) (x T, ok bool) {
+	select {
+	case x, ok = <-c:
+	case <-stop:
+	}
+	return x, ok
 }
