@@ -52,8 +52,10 @@ inputs in int8, though it was made for f16: that costs it about 2% of its right 
 On the 30B a check of 15 tokens takes 41 ms, where one alone takes 38, and a guess takes 10. 2 to 15 tokens come of each.
 What limits a product of a few rows is only how fast the card reads the weights, if the kernel reads whole cache lines of 128 bytes
 and fetches the next while it works: with half lines, it took 1.6 times as long.
-`muse_text.go` is its tokenizer and chat format, both ways, compared with what the tokenizer.json and chat_template.jinja that Meta
-ships give for the same texts and chats (`tools/muse_text_fixtures.py`).
+Its words are in four files: `muse_token.go` cuts text into tokens, `muse_prompt.go` writes a chat as Meta's template does,
+`muse_tools.go` has what the template says of tools and reads the calls, and `muse_reply.go` takes the model's messages apart. They
+are compared with what the tokenizer.json and chat_template.jinja that Meta ships give for the same texts and chats
+(`tools/muse_text_fixtures.py`).
 Its pictures go through a tower of its own on the first card, `muse_vision.go`, 50 layers that see patches of 14x14 pixels. In most
 of them a patch looks only at its window of 32x32 patches. The weights stay there in Meta's int4 and int8, 1.7 GB, and
 each product unpacks its own to f16 just before, which takes a tenth of a millisecond. 10,560 patches take 1.4 seconds, near what
