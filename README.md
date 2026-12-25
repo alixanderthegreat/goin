@@ -101,7 +101,7 @@ curl http://127.0.0.1:11435/v1/chat/completions -d '{
 }'
 ```
 
-If the cards run out of memory, give it less to hold: `-pixels 0` does without pictures and saves 1.2 GB on the first card (2.4 GB with Muse Glimmer);
+If the cards run out of memory, give it less to hold: `-pixels 0` does without pictures and saves 1.2 GB on the first card (2.2 GB with Muse Glimmer);
 `-talks 1` holds one conversation, not two; and `-size 32768` makes the longest one shorter. `goin serve -h` lists every flag.
 
 ### Or Muse Glimmer 1.5
@@ -125,8 +125,8 @@ slower. On two RTX 5060 Ti goin reads about 2,200 tokens a second and writes, by
 | JSON | 239 |
 | anything, with no guessing (`-draft 0`) | 23 to 26 |
 
-It sees pictures and [video](#send-a-video) too. A picture of 1400x420 is 750 tokens, and the first word about it comes after 1.2
-seconds. One of 2 megapixels, the most unless you raise `-pixels`, is 2,600 tokens and takes about 4 seconds.
+It sees pictures and [video](#send-a-video) too. A picture of 1400x420 is 750 tokens, and the first word about it comes after 1
+second. One of 2 megapixels, the most unless you raise `-pixels`, is 2,600 tokens and takes about 3 seconds.
 
 It takes 28 GB of the cards; `-pool` and `-size` make that less, at 53 KB a token.
 

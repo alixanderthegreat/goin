@@ -42,7 +42,7 @@ type museVisionConfig struct {
 }
 
 const (
-	museHeadDim    = 96   // values in a head: the attention kernel's
+	museHeadDim    = 96   // values in a head: the attention kernel's HEAD
 	museTokens     = 4096 // the most in a picture
 	museFrame      = 256  // and in two frames of a video
 	museFrames     = 600  // the most frames
@@ -371,7 +371,7 @@ type museTower struct {
 	blocks                     []museTowerBlock
 	first, second, last        towerMat
 	pixels, cos, sin, folds    cuda.Buf
-	x, normed, seen, q, k, val cuda.Buf // val follows k, and k q
+	x, normed, seen, q, k, val cuda.Buf // val follows k, and k q, all f16
 	wide, open                 cuda.Buf // wide is in q's place, and open is for the weights of one product
 }
 
@@ -441,8 +441,9 @@ func newMuseTower(d *cuda.Device, s *cuda.Stream, v *museVision, most int) (*mus
 	t.pixels, t.cos, t.sin = g.alloc(most*each), g.alloc(most*museHeadDim/2), g.alloc(most*museHeadDim/2)
 	t.folds = g.alloc(most)
 	t.x, t.normed, t.seen = g.alloc(most*c.Hidden), g.alloc(most*c.Hidden), g.alloc(most*c.Hidden)
-	t.q = g.alloc(most * max(3*c.Hidden, c.Inner, (v.text.Hidden+3)/4))
-	t.k, t.val, t.wide = t.q+cuda.Buf(4*most*c.Hidden), t.q+cuda.Buf(8*most*c.Hidden), t.q
+	half := cuda.Buf(2 * most * c.Hidden)
+	t.q = g.alloc(most * max(3*c.Hidden/2, (c.Inner+1)/2, (v.text.Hidden+3)/4))
+	t.k, t.val, t.wide = t.q+half, t.q+2*half, t.q
 	return t, g.err
 }
 
@@ -524,40 +525,52 @@ func (t *museTower) see(p *picture, on func(func() error) error) error {
 	return nil
 }
 
-// block runs one layer on n patches. They look at each other in runs, which end at ends.
+// block runs one layer on n patches. They look at each other in runs, which end at ends. What goes into a product is f16.
 func (t *museTower) block(b *museTowerBlock, n int, ends []int) {
 	g, c := t.g, t.v.c.Tower
-	g.normalize(&b.norm1, t.x, t.normed, n, c.Hidden, c.Eps)
-	t.mul(&b.q, t.normed, t.q, n, false)
-	t.mul(&b.k, t.normed, t.k, n, false)
-	t.mul(&b.val, t.normed, t.val, n, false)
-	pairs := n * c.Hidden / 2
-	for _, x := range []cuda.Buf{t.q, t.k} {
-		g.s.Launch(g.k["vision_rope"], cuda.Over(pairs, 256), x, t.cos, t.sin, c.Heads, museHeadDim/2, pairs)
+	norm := func(w *towerNorm) {
+		g.s.Launch(g.k["tower_norm"], cuda.Grid{X: n, Block: 256}, t.x, w.w, w.b, t.normed, c.Hidden, c.Eps)
 	}
-	const tile, shared = 128, 2 * (64*(museHeadDim+8) + museHeadDim*(64+8)) // of the kernel's keys and values, padded
+	norm(&b.norm1)
+	pairs := n * c.Hidden / 2
+	for i, w := range []*packedMat{&b.q, &b.k, &b.val} {
+		cos, sin := t.cos, t.sin
+		if i == 2 { // values don't turn
+			cos, sin = 0, 0
+		}
+		t.mul(w, t.normed, t.seen, n, mulSets)
+		g.s.Launch(g.k["tower_heads"], cuda.Over(pairs, 256), t.seen, cos, sin, []cuda.Buf{t.q, t.k, t.val}[i], c.Heads, museHeadDim/2, n)
+	}
+	const tile = 128 // queries of a block
 	from := 0
 	for _, end := range ends {
-		at := cuda.Buf(4 * from * c.Hidden)
-		g.s.Launch(g.k["attn_vit_hd96_bm128"], cuda.Grid{X: c.Heads, Y: (end - from + tile - 1) / tile, Block: 256, Shared: shared},
-			t.q+at, t.k+at, t.val+at, c.Heads, c.Heads, float32(1/math.Sqrt(museHeadDim)), end-from, t.seen+at)
+		at := cuda.Buf(2 * from * museHeadDim)
+		g.s.Launch(g.k["tower_attend"], cuda.Grid{X: (end - from + tile - 1) / tile, Y: c.Heads, Block: 256},
+			t.q+at, t.k+at, t.val+at, t.seen+cuda.Buf(2*from*c.Hidden), c.Heads, n, end-from, float32(1/math.Sqrt(museHeadDim)))
 		from = end
 	}
-	t.mul(&b.o, t.seen, t.x, n, true)
-	g.normalize(&b.norm2, t.x, t.normed, n, c.Hidden, c.Eps)
-	t.mul(&b.up, t.normed, t.wide, n, false)
-	g.gelu(t.wide, n*c.Inner, 1)
-	t.mul(&b.down, t.wide, t.x, n, true)
+	t.mul(&b.o, t.seen, t.x, n, mulAdds)
+	norm(&b.norm2)
+	t.mul(&b.up, t.normed, t.wide, n, mulGELU)
+	t.mul(&b.down, t.wide, t.x, n, mulAdds)
 }
 
-// mul is gemm for a matrix as stored.
-func (t *museTower) mul(w *packedMat, x, y cuda.Buf, rows int, add bool) {
-	m := w.towerMat
+// What tower_mul does with a product.
+const (
+	mulSets = iota
+	mulAdds
+	mulGELU // and it is f16
+)
+
+func (t *museTower) mul(w *packedMat, x, y cuda.Buf, rows, how int) {
+	from := w.w
 	if w.codes != 0 {
 		t.unpack(w)
-		m.w = t.open
+		from = t.open
 	}
-	t.g.gemm(&m, x, y, rows, add)
+	const side = 128
+	t.g.s.Launch(t.g.k["tower_mul"], cuda.Grid{X: (w.out + side - 1) / side, Y: (rows + side - 1) / side, Block: 256},
+		from, x, w.b, y, w.out, w.in, rows, how)
 }
 
 func (t *museTower) unpack(w *packedMat) {
