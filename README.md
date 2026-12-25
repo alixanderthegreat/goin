@@ -77,17 +77,19 @@ There are two chat models. goin serves one of them at a time, and callers don't 
 | Thinking | can be turned off | always some, if only 20 to 60 tokens |
 | `reasoning_effort` | `low`, `high`, `xhigh` | also `medium` |
 
-**Take Muse Glimmer for coding and agents, and Qwen4 for long prompts and quick prose.** We had both work 23 of our own finished Go
-tickets again, once each, with the repos' tests as the judge:
+**Take Muse Glimmer for coding and agents, and Qwen4 for long prompts and quick prose.** The first half rests on the
+[Local LLM Leaderboard](https://huggingface.co/spaces/OpenEvals/local-llm-leaderboard), which has both work as agents on the same tasks and
+runs the tasks' own tests. On 2026-12-25 it had, with their 95% intervals:
 
-| | Qwen4-35B-A3B | Muse Glimmer 1.5 30B |
+| Solved, of 100, at 4 bits (UD-Q4_K_XL) | Qwen4-35B-A3B | Muse Glimmer 1.5 30B |
 |---|---|---|
-| Passed | 15 of 23 | 18 of 23 |
-| Tokens written, on average | 26,500 | 6,800 |
-| Time for all 23 | 90 minutes | 65 minutes |
+| Both of the next two, on average | 59 (52 to 66) | 71 (66 to 77) |
+| DeepSWE: changes to real repositories | 56 | 68 |
+| Terminal-Bench 2.1: work in a terminal | 63 | 75 |
+| Terminal-Bench 4.1, 50 harder tasks | 10 (2 to 18) | 29 (18 to 40) |
 
-So Muse Glimmer is done sooner, though it writes prose at less than half the speed. That it passes more could still be luck: there
-were five that only it passed, and two that only Qwen4 did. We haven't compared them at chat or at pictures.
+It ran them in llama.cpp, from other 4-bit files than goin's, and with as much thinking as each does by default. We haven't run these
+tests on goin, nor with `-effort low`. Neither says anything about chat or pictures.
 
 ### Get Qwen4 and serve it
 
