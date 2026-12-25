@@ -130,7 +130,7 @@ slower. On two RTX 5060 Ti goin reads about 2,200 tokens a second and writes, by
 
 Left to itself it thinks a lot, a thousand tokens even about a small question. `-effort low` or `-effort medium` makes that less for
 requests that have no `reasoning_effort` of their own. It can't do without: a request with `enable_thinking: false` gets up to 256
-tokens of thought, and mostly 20 to 60. A `thinking_token_budget` of 0 stops that too, but then it answers badly.
+tokens of thought, on top of its `max_tokens`, and mostly 20 to 60. A `thinking_token_budget` of 0 stops that too, but then it answers badly.
 
 It sees pictures and [video](#send-a-video) too. A picture of 1400x420 is 750 tokens, and the first word about it comes after 1
 second. One of 2 megapixels, the most unless you raise `-pixels`, is 2,600 tokens and takes about 3 seconds.
@@ -214,7 +214,8 @@ It calls a case faster or slower only when no run of the one is among the other'
 ## What it doesn't do
 
 - **Chat:** no `response_format`, forced tool, log probabilities or penalties; it answers those with an error, not by ignoring
-  them. To hold an answer to a form, send a `grammar` in llama.cpp's GBNF.
+  them. To hold an answer to a form, send a `grammar` in llama.cpp's GBNF. Tell the
+  model the form as well, and allow a space after the colons of JSON: Muse Glimmer writes one, and fills in nonsense if it can't.
 - **Pictures:** PNG, JPEG and GIF, in a `data:` URL. It fetches nothing from the web.
 - **Video:** no files and no sound, only [frames](#send-a-video).
 - **Speech:** 16 kHz WAV only; no streaming, translation or subtitles.
