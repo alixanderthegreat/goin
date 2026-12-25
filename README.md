@@ -8,7 +8,7 @@ It runs a few models, not any model:
 | For | Model | Endpoint |
 |---|---|---|
 | chat, tools, pictures and video | [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) | `/v1/chat/completions` |
-| chat and tools, new | [Muse-Glimmer-1.5-30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4), in Meta's int4 | `/v1/chat/completions` |
+| chat, tools, pictures and video, new | [Muse-Glimmer-1.5-30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4), in Meta's int4 | `/v1/chat/completions` |
 | speech to text | [Whisper](https://huggingface.co/openai/whisper-small), the multilingual ones | `/v1/audio/transcriptions` |
 | embeddings | [EmbeddingGemma 2](https://huggingface.co/google/embeddinggemma-2) | `/v1/embeddings` |
 | reranking | [Qwen3-Reranker-0.6B](https://huggingface.co/Qwen/Qwen3-Reranker-0.6B) | `/v1/systemone` |
@@ -101,7 +101,7 @@ curl http://127.0.0.1:11435/v1/chat/completions -d '{
 }'
 ```
 
-If the cards run out of memory, give it less to hold: `-pixels 0` does without pictures and saves 1.2 GB on the first card;
+If the cards run out of memory, give it less to hold: `-pixels 0` does without pictures and saves 1.2 GB on the first card (2.4 GB with Muse Glimmer);
 `-talks 1` holds one conversation, not two; and `-size 32768` makes the longest one shorter. `goin serve -h` lists every flag.
 
 ### Or Muse Glimmer 1.5
@@ -125,8 +125,10 @@ slower. On two RTX 5060 Ti goin reads about 2,200 tokens a second and writes, by
 | JSON | 239 |
 | anything, with no guessing (`-draft 0`) | 23 to 26 |
 
-This is new, and text and tools only so far: no pictures. It takes 26 GB of the cards; `-pool` and `-size` make that less, at 53 KB a
-token.
+It sees pictures and [video](#send-a-video) too. A picture of 1400x420 is 750 tokens, and the first word about it comes after 1.2
+seconds. One of 2 megapixels, the most unless you raise `-pixels`, is 2,600 tokens and takes about 4 seconds.
+
+It takes 28 GB of the cards; `-pool` and `-size` make that less, at 53 KB a token.
 
 ### Send a video
 
@@ -146,7 +148,8 @@ print(json.load(urllib.request.urlopen(request))["choices"][0]["message"]["conte
 ```
 
 2 to 768 frames of one size, in a request of at most 64 MB. Frames are shrunk so that a clip is about 12,000 tokens at most. 86
-frames of 640x360 are 9,900, and the first word comes after about 4 seconds.
+frames of 640x360 are 9,900, and the first word comes after about 4 seconds. Muse Glimmer takes 2 to 600 frames, at up to 256 tokens
+for each two.
 
 ## With Gordi
 

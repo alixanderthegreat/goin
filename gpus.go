@@ -214,23 +214,12 @@ func (q *seq) show(p pictures) { q.seen = p }
 
 // look has the tower see the pictures among ids, if it hasn't yet.
 func (q *seq) look(ctx context.Context, ids []int) error {
-	for _, id := range ids {
-		p, _ := q.seen.of(id)
-		if p == nil || p.vectors != nil {
-			continue
-		}
+	return q.seen.look(ctx, ids, func(p *picture) error {
 		if q.tower == nil {
 			return errors.New("nothing here can see a picture")
 		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		err := q.tower.see(p, func(f func() error) error { return q.on(0, func(*gpu) error { return f() }) })
-		if err != nil {
-			return err
-		}
-	}
-	return nil
+		return q.tower.see(p, func(f func() error) error { return q.on(0, func(*gpu) error { return f() }) })
+	})
 }
 
 // lay finds the spots of the next tokens.

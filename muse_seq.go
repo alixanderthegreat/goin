@@ -27,6 +27,7 @@ type museSeq struct {
 	learned   draftOwn // what the drafter knows of it
 	guesses   []int32  // and what it said last
 	gates     []float32
+	seen      pictures // what the tokens to come may be of
 	pace
 }
 
@@ -106,8 +107,23 @@ func (q *museSeq) use(i int) error {
 	return nil
 }
 
-// show is for pictures, which it can't see yet. The prompt has refused them.
-func (q *museSeq) show(pictures) {}
+// show gives the sequence the pictures that the tokens it is fed next may be of.
+func (q *museSeq) show(p pictures) { q.seen = p }
+
+// look has the tower see the pictures among ids, if it hasn't yet.
+func (q *museSeq) look(ctx context.Context, ids []int) error {
+	return q.seen.look(ctx, ids, func(p *picture) error {
+		if q.tower == nil {
+			return errors.New("nothing here can see a picture")
+		}
+		g := q.parts[0]
+		return q.tower.see(p, func(f func() error) error {
+			g.line.lock(len(ids))
+			defer g.line.unlock()
+			return g.d.Do(f)
+		})
+	})
+}
 
 func (q *museSeq) reset() error { return q.restore(&mark{}) }
 
@@ -141,9 +157,12 @@ func (q *museSeq) feed(ctx context.Context, ids []int, want bool) (logits []floa
 		return nil, 0, errors.New("no tokens")
 	}
 	for _, id := range ids {
-		if id < 0 || id >= g.m.c.Vocab {
+		if p, at := q.seen.of(id); (id < 0 || id >= g.m.c.Vocab) && (p == nil || at >= p.rows*p.cols) {
 			return nil, 0, fmt.Errorf("token %d is outside the vocabulary of %d", id, g.m.c.Vocab)
 		}
+	}
+	if err := q.look(ctx, ids); err != nil {
+		return nil, 0, err
 	}
 	alone := len(ids) == 1
 	if alone {
@@ -178,6 +197,10 @@ func (q *museSeq) pass(i int, ids []int, rows int, after cuda.Buf, in, out []flo
 		in = q.host
 		par(n, func(j int) {
 			row := in[j*c.Hidden:][:c.Hidden]
+			if p, at := q.seen.of(ids[j]); p != nil {
+				copy(row, p.vectors[at*c.Hidden:])
+				return
+			}
 			g.m.embed.row(ids[j], row)
 			rmsNorm(row, row, g.m.ones[:c.Hidden], c.Eps)
 		})

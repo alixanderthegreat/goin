@@ -31,7 +31,7 @@ type chat struct {
 	Thinking *bool             `json:"enable_thinking"`
 	Effort   string            `json:"reasoning_effort"`
 
-	pixels   int      // the most a picture may have, or 0 if there can be none
+	eyes     eyes     // nil if there can be no pictures
 	pictures pictures // what prompt found
 }
 
@@ -106,7 +106,7 @@ func (t *tokenizer) prompt(c *chat) (ids []int, system int, err error) {
 		if leading = leading && m.Role == "system"; !leading && system == 0 {
 			system = len(p.ids)
 		}
-		if err := p.message(i, &m, c.pixels); err != nil {
+		if err := p.message(i, &m, c.eyes); err != nil {
 			return nil, 0, err
 		}
 	}
@@ -185,9 +185,9 @@ func (p *prompter) tools(all []json.RawMessage) error {
 	return nil
 }
 
-// message writes the chat's message i. Its pictures may have up to so many pixels.
-func (p *prompter) message(i int, m *message, pixels int) error {
-	content, err := parts(m.Content, pixels)
+// message writes the chat's message i.
+func (p *prompter) message(i int, m *message, e eyes) error {
+	content, err := parts(m.Content, e)
 	if err != nil {
 		return fmt.Errorf("message %d: %w", i, err)
 	}
@@ -263,8 +263,8 @@ func trimParts(all []part) []part {
 	return all
 }
 
-// parts gives what a message says. Its pictures may have up to so many pixels.
-func parts(raw json.RawMessage, pixels int) (all []part, err error) {
+// parts gives what a message says, with the pictures that e makes of it. Without e it can have none.
+func parts(raw json.RawMessage, e eyes) (all []part, err error) {
 	if raw == nil {
 		return nil, nil
 	}
@@ -284,20 +284,20 @@ func parts(raw json.RawMessage, pixels int) (all []part, err error) {
 				all = append(all, part{text: x.text})
 			case kind == "text":
 				all = append(all, part{text: x.fields["text"].text})
-			case (kind == "image_url" || kind == "video") && pixels == 0:
+			case (kind == "image_url" || kind == "video") && e == nil:
 				return nil, errors.New("this server takes no pictures")
 			case kind == "image_url":
 				url := x.fields["image_url"]
 				if url.kind == '{' {
 					url = url.fields["url"]
 				}
-				p, err := readPicture(url.text, pixels)
+				p, err := e.picture(url.text)
 				if err != nil {
 					return nil, fmt.Errorf("a picture: %w", err)
 				}
 				all = append(all, part{picture: p})
 			case kind == "video":
-				v, err := videoPart(x, pixels)
+				v, err := videoPart(x, e)
 				if err != nil {
 					return nil, fmt.Errorf("a video: %w", err)
 				}
@@ -312,7 +312,7 @@ func parts(raw json.RawMessage, pixels int) (all []part, err error) {
 }
 
 // videoPart reads {"type": "video", "video": [the frames' URLs], "fps": how many of them there are to a second}.
-func videoPart(x value, pixels int) (*video, error) {
+func videoPart(x value, e eyes) (*video, error) {
 	frames, rate := x.fields["video"], float64(usualRate)
 	if frames.kind != '[' {
 		return nil, errors.New("want its frames, as a list of data: URLs")
@@ -327,7 +327,7 @@ func videoPart(x value, pixels int) (*video, error) {
 			return nil, errors.New("fps isn't a number")
 		}
 	}
-	return readVideo(urls, rate, pixels)
+	return e.video(urls, rate)
 }
 
 func reasoningText(raw json.RawMessage) (string, error) {

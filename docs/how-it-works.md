@@ -54,6 +54,12 @@ What limits a product of a few rows is only how fast the card reads the weights,
 and fetches the next while it works: with half lines, it took 1.6 times as long.
 `muse_text.go` is its tokenizer and chat format, both ways, compared with what the tokenizer.json and chat_template.jinja that Meta
 ships give for the same texts and chats (`tools/muse_text_fixtures.py`).
+Its pictures go through a tower of its own on the first card, `muse_vision.go`, 50 layers that see patches of 14x14 pixels. In most
+of them a patch looks only at its window of 32x32 patches. The weights stay there in Meta's int4 and int8, 1.7 GB, and
+each product unpacks its own to f16 just before. transformers 5.26 follows Muse Glimmer 1.0 here, and ignores two keys of 1.5's config.json:
+where a patch reads the table of places, and that a video's patches are averaged 2x2 first. Without them the
+places in a picture that isn't square are mixed up, and a video's tokens aren't those the model was trained on. Meta's own code for ExecuTorch has both, so `tools/muse_vision_fixtures.py`
+adds them to the reference. `TestMuseTowerReal` compares the real tower with it (`tools/muse_vision_check.py`): the cosine is 0.99999.
 The server knows a model's way of writing as a `format`: how to write a prompt, how to read a reply, and what may come next where a
 reply isn't answering.
 `TestDraftReal` has the real model answer chats with the drafter and without, and expects the same replies.
