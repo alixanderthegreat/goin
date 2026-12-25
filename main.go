@@ -79,7 +79,7 @@ func run(dir, count string, words []string, split string) error {
 		}
 		size := max(1, len(ids)+n)
 		if u != nil {
-			a, err := newMuseCards(u, cards, layers, size, false)
+			a, err := newMuseCards(u, cards, layers, size, 1, false)
 			if err != nil {
 				return err
 			}
