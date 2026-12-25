@@ -111,7 +111,7 @@ func TestMuseMul(t *testing.T) {
 	g := a.parts[0]
 	w := f4Matrix(137, 9*f4Group)
 	r := rand.New(rand.NewPCG(7, 8))
-	for _, rows := range []int{1, 7, 8, 64, 70} {
+	for _, rows := range []int{1, 2, 7, 16, 17, 32, 64, 70} {
 		x, got := make([]float32, rows*w.cols), make([]float32, rows*w.rows)
 		for i := range x {
 			x[i] = float32(r.NormFloat64()) * float32(1+i/w.cols)

@@ -96,5 +96,6 @@ def make(name, spec, out):
           f"{len(set(logits.argmax(-1).tolist()))} different picks")
 
 
-for name, spec in MODELS.items():
-    make(name, spec, sys.argv[1])
+if __name__ == "__main__":
+    for name, spec in MODELS.items():
+        make(name, spec, sys.argv[1])

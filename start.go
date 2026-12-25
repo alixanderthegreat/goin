@@ -38,7 +38,7 @@ type options struct {
 
 // chatOptions is the chat model's part. There is none without a dir.
 type chatOptions struct {
-	dir, name, split                        string
+	dir, drafter, name, split               string
 	talks, size, pool, batch, draft, pixels int
 }
 
@@ -136,7 +136,8 @@ func readOptions(args []string, out io.Writer) (o options, err error) {
 	f.IntVar(&c.pool, "pool", 0, "`tokens` of room for all conversations together (default half as much again as -size, or the same for one)")
 	f.IntVar(&c.size, "size", 131072, "`tokens` a conversation may have")
 	f.IntVar(&c.batch, "batch", 1024, "`tokens` of a prompt to read at once")
-	f.IntVar(&c.draft, "draft", mostDrafts, "how many `tokens` of a reply to guess at most, and check at once, by copying and with the model's own guesser: the reply is the same without, but slower. 0 is for none")
+	f.IntVar(&c.draft, "draft", mostChecked, "how many `tokens` of a reply to guess at most, and check at once, by copying and with the model's own guesser or the one of -drafter: the reply is the same without, but slower. 0 is for none")
+	f.StringVar(&c.drafter, "drafter", "", "the `folder` of a DFlash-2 drafter for the model, which guesses for Muse Glimmer")
 	f.IntVar(&c.pixels, "pixels", 1<<21, "the most `pixels` in a picture or a video's frame: a larger one is shrunk. A token is 1024 of them. 0 is for no pictures, and leaves 1.2 GB of the first card free")
 	f.StringVar(&c.name, "model", "", "the model's `name` (default the folder's)")
 	o.small = make([]smallOptions, len(smallKinds))
@@ -193,7 +194,7 @@ func (c *chatOptions) check() error {
 			c.pool += c.size / 2
 		}
 	}
-	if c.draft < 0 || c.draft > mostDrafts {
+	if c.draft < 0 || c.draft > mostChecked {
 		return errors.New("-draft is out of range")
 	}
 	if c.pixels != 0 && (c.pixels < 1<<18 || c.pixels > mostPixels) {
@@ -263,10 +264,13 @@ func (s *server) loadChat(o chatOptions) error {
 	if err != nil {
 		return err
 	}
+	if o.drafter != "" && kind != museType {
+		return errors.New("-drafter is only for Muse Glimmer")
+	}
 	var engines []engine
 	drafts := 0
 	if kind == museType {
-		engines, err = s.loadMuse(o, cards, layers)
+		engines, drafts, err = s.loadMuse(o, cards, layers)
 	} else {
 		engines, drafts, err = s.loadQwen(o, cards, layers)
 	}
@@ -283,29 +287,39 @@ func (s *server) loadChat(o chatOptions) error {
 	return nil
 }
 
-// loadMuse gives a sequence for every conversation. Muse Glimmer has no pictures and no guesses yet.
-func (s *server) loadMuse(o chatOptions, cards, layers []int) ([]engine, error) {
+// loadMuse gives a sequence for every conversation, and how many tokens they can guess at once. Muse Glimmer has no pictures yet.
+func (s *server) loadMuse(o chatOptions, cards, layers []int) ([]engine, int, error) {
 	t, err := loadMuseTokenizer(o.dir)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	s.t, s.format = t, museFormat(t)
 	m, err := loadMuse(o.dir)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	a, err := newMuseCards(m, cards, layers, o.size, o.pool, min(o.batch, o.size, museRows), false)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	s.closers = append(s.closers, a.close)
+	a.checked(o.draft + 1)
+	if o.drafter != "" && o.draft > 0 {
+		d, err := loadDrafter(o.drafter, m.c)
+		if err == nil {
+			err = a.assist(d, false)
+		}
+		if err != nil {
+			return nil, 0, err
+		}
+	}
 	engines := make([]engine, o.talks)
 	for i := range engines {
 		if engines[i], err = a.open(); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 	}
-	return engines, nil
+	return engines, min(o.draft, a.checks-1), nil
 }
 
 // loadQwen does so for Qwen4, and gives how many tokens it can guess at once.

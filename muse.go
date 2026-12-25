@@ -34,6 +34,9 @@ type muse struct {
 	inner      *vec
 	weights    []float32
 	logits     []float32
+
+	taps   []int     // the layers a drafter reads
+	tapped []float32 // what they made of the last token
 }
 
 type museLayer struct {
@@ -243,6 +246,7 @@ func (m *muse) step(id int, want bool) ([]float32, error) {
 		m.sin[i], m.cos[i] = float32(s), float32(co)
 	}
 	m.now++
+	m.tapped = m.tapped[:0]
 	m.embed.row(id, m.x)
 	rmsNorm(m.x, m.x, m.ones[:c.Hidden], c.Eps)
 	for i := range m.layers {
@@ -261,6 +265,9 @@ func (m *muse) step(id int, want bool) ([]float32, error) {
 		y.down.mul(m.inner, m.out)
 		rmsNorm(m.out, m.out, y.afterDown, c.PostEps)
 		axpy(m.x, m.out, 1)
+		if slices.Contains(m.taps, i) {
+			m.tapped = append(m.tapped, m.x...)
+		}
 	}
 	if !want {
 		return nil, nil
@@ -358,11 +365,14 @@ func roundedSoftmax(x []float32, first int) {
 	}
 }
 
-// round gives x the values it has as int8 with one scale, if m rounds.
 func (m *muse) round(x []float32) {
-	if !m.rounds {
-		return
+	if m.rounds {
+		roundInt8(x)
 	}
+}
+
+// roundInt8 gives x the values it has as int8 with one scale.
+func roundInt8(x []float32) {
 	var most float32
 	for _, v := range x {
 		most = max(most, v, -v)

@@ -18,12 +18,15 @@ their lines there:
   alixanderthegreat's.
 
 They are unchanged but for qwen4_rows.cu, where one thread takes each double division. vision.cu, speech.cu, check.cu, mix.cu,
-long.cu and muse.cu were written for goin; mix.cu and long.cu do in another way what kernels of qwen4_rows.cu, qsa.cu and deltanet.cu do. So was
+long.cu, muse.cu and dflash.cu were written for goin; mix.cu and long.cu do in another way what kernels of qwen4_rows.cu, qsa.cu and deltanet.cu do. So was
 encoder.cu but for its attention, which is the fork's tower_attn_seg.cu, changed: mostly alixanderthegreat's, in part Francis
 Townsend-Merino's.
 
 gpu.go, gpus.go and upload.go follow the fork's Qwen4 engine for CUDA, and the check for silence in sound.go follows
 goinfer's. Both are mostly alixanderthegreat's, and build on goinfer. whisper.go follows goinfer's Whisper engine, by both.
+
+dflash.go follows dflash/model.py of github.com/z-lab/dflash, Copyright (c) 2026 Z Lab, MIT License, which also made the answers in testdata/muse-draft
+(tools/dflash_fixtures.py).
 
 chat.go and token.go follow encoding_qwen4.py and tokenization_qwen4.py of the Qwen4-35B-A3B checkpoint, by the Qwen Team,
 Apache License 2.0. testdata/text was made with them by tools/text_fixtures.py, and holds the first 3000 tokens of the

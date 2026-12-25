@@ -110,33 +110,9 @@ __global__ void muse_quant(const float* __restrict__ x, int n, unsigned int* q, 
     }
 }
 
-// y[row][i] = row i of the weights times a quantized x. A warp takes one i, and blockIdx.y is the row. Each group's sum is a whole
-// number, and then they are added up in order, as muse_mul_rows does it.
-__global__ void muse_mul(const unsigned int* __restrict__ codes, const unsigned int* __restrict__ scales, const int2* __restrict__ q,
-                         const float* __restrict__ qscale, const int* __restrict__ sums, float* __restrict__ y, int count, int cols) {
-    const int lane = threadIdx.x & 31, i = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), row = blockIdx.y;
-    if (i >= count) return;
-    const int groups = cols >> 8;
-    codes += (long)i * (cols >> 3) + lane;
-    scales += (long)i * groups;
-    q += (long)row * (cols >> 3) + lane;
-    sums += (long)row * groups;
-    float sum = 0.f;
-    for (int g = 0; g < groups; g++) {
-        const unsigned int w = codes[g * GROUP_WORDS];
-        const int2 v = q[g * GROUP_WORDS];
-        const int dot = warp_sum_int(__dp4a((int)(w >> 4 & 0x0f0f0f0fu), v.y, __dp4a((int)(w & 0x0f0f0f0fu), v.x, 0)));
-        sum = fmaf(fmaf(half_at(scales[g] >> 16), (float)sums[g], (float)dot), half_at(scales[g]), sum);
-    }
-    if (lane == 0) y[(long)row * count + i] = sum * qscale[row];
-}
-
-// muse_mul for many rows, on the int8 tensor cores of an Ampere card or a newer one: the same whole sums, folded a group at a time. A
-// block takes 64 rows of the weights by 64 of x, a warp 16 by 64. Both sides are staged 128 columns at a time as bytes in the order that
-// q has. Grid: (ceil(count / 64), ceil(rows / 64)), 128 threads.
-#define TILE 64
-#define STAGE 128
-#define STRIDE (STAGE + 16) // spreads the loads over the banks
+// y[row][i] = row i of the weights times row of a quantized x, on the int8 tensor cores of an Ampere card or a newer one. Each group's sum
+// is a whole number, and then they are added up in order. A block takes W rows of the weights by M of x, a warp 16 by M. Both sides are staged STAGE columns at a time as bytes in the order that
+// q has. Grid: (ceil(count / W), ceil(rows / M)), 2 W threads.
 
 __device__ __forceinline__ unsigned int shared_at(const void* p) { return static_cast<unsigned int>(__cvta_generic_to_shared(p)); }
 
@@ -150,53 +126,70 @@ __device__ __forceinline__ void mma(int (&c)[4], const unsigned int (&a)[4], uns
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
-__global__ void __launch_bounds__(128) muse_mul_rows(const unsigned int* __restrict__ codes, const unsigned int* __restrict__ scales,
+}
+template <int W, int M, int STAGE>
+__device__ __forceinline__ void mul_rows(const unsigned int* __restrict__ codes, const unsigned int* __restrict__ scales,
                                                    const unsigned int* __restrict__ q, const float* __restrict__ qscale,
                                                    const int* __restrict__ sums, float* __restrict__ y, int count, int cols, int rows) {
-    __shared__ __align__(16) unsigned char sw[TILE * STRIDE], sx[TILE * STRIDE];
-    __shared__ float scale[TILE], offset[TILE], sum[TILE];
+    constexpr int STRIDE = STAGE + 16, CW = STAGE / 32, CX = STAGE / 16; // spreads the loads over the banks; how many threads load a row
+    constexpr int WS = CW / 2, XS = (M * CX + 2 * W - 1) / (2 * W);
+    __shared__ __align__(16) unsigned char sw[W * STRIDE], sx[M * STRIDE];
+    __shared__ float scale[W], offset[W], sum[M];
     const int id = threadIdx.x, warp = id >> 5, lane = id & 31, r = lane >> 2, t = lane & 3;
-    const int i0 = blockIdx.x * TILE, m0 = blockIdx.y * TILE, groups = cols >> 8;
+    const int i0 = blockIdx.x * W, m0 = blockIdx.y * M, groups = cols >> 8;
     const unsigned int w0 = shared_at(sw), x0 = shared_at(sx);
-    int c[TILE / 8][4];
-    float acc[TILE / 8][4];
+    int c[M / 8][4];
+    float acc[M / 8][4];
 #pragma unroll
-    for (int j = 0; j < TILE / 8; j++)
+    for (int j = 0; j < M / 8; j++)
 #pragma unroll
         for (int e = 0; e < 4; e++) c[j][e] = 0, acc[j][e] = 0.f;
+    uint4 nw[WS], nx[XS]; // the next stage's, which are on their way while this one is worked on
+    auto fetch = [&](int k0) {
+#pragma unroll
+        for (int n = 0; n < WS; n++) {
+            const int e = n * 2 * W + id, i = i0 + e / CW;
+            nw[n] = make_uint4(0, 0, 0, 0);
+            if (i < count) nw[n] = *reinterpret_cast<const uint4*>(codes + (long)i * (cols >> 3) + (k0 >> 3) + e % CW * 4);
+        }
+#pragma unroll
+        for (int n = 0; n < XS; n++) {
+            const int e = n * 2 * W + id, m = m0 + e / CX;
+            nx[n] = make_uint4(0, 0, 0, 0);
+            if (e < M * CX && m < rows) nx[n] = *reinterpret_cast<const uint4*>(q + (long)m * (cols >> 2) + (k0 >> 2) + e % CX * 4);
+        }
+    };
+    fetch(0);
     for (int k0 = 0; k0 < cols; k0 += STAGE) {
 #pragma unroll
-        for (int n = id; n < TILE * 4; n += 128) { // 32 codes each
-            const int i = n >> 2, at = n & 3;
-            uint4 v = make_uint4(0, 0, 0, 0);
-            if (i0 + i < count) v = *reinterpret_cast<const uint4*>(codes + (long)(i0 + i) * (cols >> 3) + (k0 >> 3) + at * 4);
+        for (int n = 0; n < WS; n++) { // 32 codes each
+            const int e = n * 2 * W + id, i = e / CW, at = e % CW;
             uint4* to = reinterpret_cast<uint4*>(sw + i * STRIDE + at * 32);
             const unsigned int low = 0x0f0f0f0fu;
+            const uint4 v = nw[n];
             to[0] = make_uint4(v.x & low, v.x >> 4 & low, v.y & low, v.y >> 4 & low);
             to[1] = make_uint4(v.z & low, v.z >> 4 & low, v.w & low, v.w >> 4 & low);
         }
 #pragma unroll
-        for (int n = id; n < TILE * 8; n += 128) { // 16 inputs each
-            const int m = n >> 3, at = n & 7;
-            uint4 v = make_uint4(0, 0, 0, 0);
-            if (m0 + m < rows) v = *reinterpret_cast<const uint4*>(q + (long)(m0 + m) * (cols >> 2) + (k0 >> 2) + at * 4);
-            *reinterpret_cast<uint4*>(sx + m * STRIDE + at * 16) = v;
+        for (int n = 0; n < XS; n++) { // 16 inputs each
+            const int e = n * 2 * W + id;
+            if (e < M * CX) *reinterpret_cast<uint4*>(sx + e / CX * STRIDE + e % CX * 16) = nx[n];
         }
-        const bool whole = k0 & STAGE; // this ends a group
-        if (whole && id < TILE) {
-            const int g = k0 >> 8;
-            const unsigned int v = i0 + id < count ? scales[(long)(i0 + id) * groups + g] : 0;
+        const bool whole = (k0 + STAGE) % 256 == 0; // this ends a group
+        if (whole && id < W) {
+            const unsigned int v = i0 + id < count ? scales[(long)(i0 + id) * groups + (k0 >> 8)] : 0;
             scale[id] = half_at(v);
             offset[id] = half_at(v >> 16);
-            sum[id] = m0 + id < rows ? (float)sums[(long)(m0 + id) * groups + g] : 0.f;
         }
+        if (whole && id < M) sum[id] = m0 + id < rows ? (float)sums[(long)(m0 + id) * groups + (k0 >> 8)] : 0.f;
+        if (k0 + STAGE < cols) fetch(k0 + STAGE);
         __syncthreads();
 #pragma unroll
         for (int k = 0; k < STAGE; k += 32) {
             unsigned int a[4];
             load4(a, w0 + (warp * 16 + (lane & 15)) * STRIDE + k + (lane >> 4) * 16);
 #pragma unroll
-            for (int j = 0; j < TILE / 8; j += 2) {
+            for (int j = 0; j < M / 8; j += 2) {
                 unsigned int b[4];
                 load4(b, x0 + ((j + (lane >> 4)) * 8 + (lane & 7)) * STRIDE + k + (lane >> 3 & 1) * 16);
                 mma(c[j], a, b[0], b[1]);
@@ -205,7 +198,7 @@ __global__ void __launch_bounds__(128) muse_mul_rows(const unsigned int* __restr
         }
         if (whole) {
 #pragma unroll
-            for (int j = 0; j < TILE / 8; j++)
+            for (int j = 0; j < M / 8; j++)
 #pragma unroll
                 for (int e = 0; e < 4; e++) {
                     const int i = warp * 16 + r + (e >> 1) * 8, m = j * 8 + 2 * t + (e & 1);
@@ -216,12 +209,26 @@ __global__ void __launch_bounds__(128) muse_mul_rows(const unsigned int* __restr
         __syncthreads();
     }
 #pragma unroll
-    for (int j = 0; j < TILE / 8; j++)
+    for (int j = 0; j < M / 8; j++)
 #pragma unroll
         for (int e = 0; e < 4; e++) {
             const int i = i0 + warp * 16 + r + (e >> 1) * 8, m = m0 + j * 8 + 2 * t + (e & 1);
             if (i < count && m < rows) y[(long)m * count + i] = acc[j][e] * qscale[m];
         }
+}
+
+extern "C" {
+__global__ void __launch_bounds__(128) muse_mul_rows(const unsigned int* __restrict__ codes, const unsigned int* __restrict__ scales,
+                                                   const unsigned int* __restrict__ q, const float* __restrict__ qscale,
+                                                   const int* __restrict__ sums, float* __restrict__ y, int count, int cols, int rows) {
+    mul_rows<64, 64, 256>(codes, scales, q, qscale, sums, y, count, cols, rows);
+}
+
+// For a few rows: they take no longer than one, which is as long as it takes to read the weights.
+__global__ void __launch_bounds__(128) muse_mul_few(const unsigned int* __restrict__ codes, const unsigned int* __restrict__ scales,
+                                                   const unsigned int* __restrict__ q, const float* __restrict__ qscale,
+                                                   const int* __restrict__ sums, float* __restrict__ y, int count, int cols, int rows) {
+    mul_rows<64, 16, 256>(codes, scales, q, qscale, sums, y, count, cols, rows);
 }
 
 // The same with x as it is, and the weights rounded to bf16, as the reference has them.
@@ -255,20 +262,28 @@ __global__ void muse_glu(const float* __restrict__ pairs, float* __restrict__ y,
     y[i] = v / (1.f + expf(-v)) * pairs[at + n];
 }
 
-// in is what the attention's matrix makes for a row: queries and gates of every head, then keys and values. A block of dim threads
-// takes one head of blockIdx.y's token: it norms and turns a query in place, or a key on its way to the cache, with its value.
-__global__ void muse_heads(float* in, void* keys, void* values, const int* __restrict__ table, const float* __restrict__ freq, int heads, int kv,
-                           int dim, int pos, float eps, float scale, int turns, int half) {
+// in is what the attention's matrix makes for a row: queries of every head, their gates if there are any, then keys and values. A block of
+// dim threads takes one head of blockIdx.y's token: it norms and turns a query in place, or a key on its way to the cache, with its value.
+// The norms' weights may be none.
+__global__ void muse_heads(float* in, void* keys, void* values, const int* __restrict__ table, const float* __restrict__ freq,
+                           const float* __restrict__ wq, const float* __restrict__ wk, int heads, int gates, int kv, int dim, int pos, float eps,
+                           float scale, int turns, int half) {
     __shared__ float shared[MAX_DIM];
     const int id = threadIdx.x, h = blockIdx.x, row = blockIdx.y, n = dim >> 1;
     pos += row;
-    in += (long)row * 2 * (heads + kv) * dim;
-    float* x = in + (h < heads ? h : heads + h) * dim; // the gates are between the queries and the keys
+    in += (long)row * (heads + gates + 2 * kv) * dim;
+    float* x = in + (h < heads ? h : gates + h) * dim; // the gates are between the queries and the keys
     shared[id] = x[id];
     __syncthreads();
     float sum = 0.f;
     for (int i = 0; i < dim; i++) sum = fmaf(shared[i], shared[i], sum);
     const float k = (h < heads ? scale : 1.f) / sqrtf(sum / (float)dim + eps);
+    const float* w = h < heads ? wq : wk;
+    if (w) {
+        __syncthreads();
+        shared[id] *= w[id];
+        __syncthreads();
+    }
     float v = shared[id];
     if (turns) {
         float s, c;
@@ -283,14 +298,15 @@ __global__ void muse_heads(float* in, void* keys, void* values, const int* __res
     }
     const long at = ((long)table[pos >> 6] * PAGE + (pos & 63)) * kv * dim + (h - heads) * dim + id;
     cache(keys, at, v, half);
-    cache(values, at, in[(2 * heads + h - heads + kv) * dim + id], half);
+    cache(values, at, in[(gates + h + kv) * dim + id], half);
 }
 
 // What tokens find in the cache, on the f16 tensor cores of an Ampere card or a newer one. A block takes STRETCH pages of the cache
 // (blockIdx.x, from page first on, a multiple of STRETCH), 4 tokens (blockIdx.y) and one head of keys (blockIdx.z) with the queries that
 // share it, a token a warp. It goes page by page, and keeps for each query the highest score so far, and by that the sum of the weights
 // and the weighted sum of the values, which go to ends[stretch][row][head] and parts[stretch][row][head]. A page that a token must not
-// see changes nothing, so its bits don't depend on the batch.
+// see changes nothing, so its bits don't depend on the batch. It sees none before token low, and with ahead set those of the batch after it.
+// in has stride values a row, the queries first.
 // Grid: (stretches, ceil(rows / 4), kv), 128 threads.
 #define STRETCH 16
 #define QUERIES 64                // of 4 tokens
@@ -326,17 +342,18 @@ __device__ __forceinline__ void stage_page(__half* to, const __half* from, int k
 
 __global__ void __launch_bounds__(128) muse_attend(const float* __restrict__ in, const __half* __restrict__ keys, const __half* __restrict__ values,
                                                    const int* __restrict__ table, float* __restrict__ parts, float2* __restrict__ ends, int heads,
-                                                   int kv, int dim, int pos, int rows, int first, int window, float scale) {
+                                                   int kv, int dim, int stride, int pos, int rows, int first, int window, int low, int ahead,
+                                                   float scale) {
     __shared__ __align__(16) __half sq[QUERIES * HALVES], sc[PAGE * HALVES];
     const int id = threadIdx.x, warp = id >> 5, lane = id & 31, r = lane >> 2, t = lane & 3, group = heads / kv;
-    const int row0 = blockIdx.y * 4, row = row0 + warp, now = pos + row, there = pos + rows;
+    const int row0 = blockIdx.y * 4, row = row0 + warp, now = pos + row, there = pos + rows, last = ahead ? there - 1 : now;
     const bool real = row < rows;
 #pragma unroll
     for (int n = id; n < QUERIES * MAX_DIM / 4; n += 128) {
         const int q = n / (MAX_DIM / 4), d = n % (MAX_DIM / 4) * 4, m = row0 + q / MAX_GROUP, h = q % MAX_GROUP;
         if (d >= dim) continue;
         float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-        if (m < rows && h < group) v = *reinterpret_cast<const float4*>(in + ((long)m * 2 * (heads + kv) + blockIdx.z * group + h) * dim + d);
+        if (m < rows && h < group) v = *reinterpret_cast<const float4*>(in + (long)m * stride + (blockIdx.z * group + h) * dim + d);
         *reinterpret_cast<uint2*>(sq + q * HALVES + d) = make_uint2(two_halves(v.x, v.y), two_halves(v.z, v.w));
     }
     float most[2] = {LOWEST, LOWEST}, total[2] = {0.f, 0.f}, sum[MAX_DIM / 8][4]; // of rows r and r + 8
@@ -348,7 +365,7 @@ __global__ void __launch_bounds__(128) muse_attend(const float* __restrict__ in,
     const unsigned int k0 = shared_at(sc + ((lane >> 4) * 8 + (lane & 7)) * HALVES + (lane >> 3 & 1) * 8);
     const unsigned int v0 = shared_at(sc + (lane & 15) * HALVES + (lane >> 4) * 8);
     int from = first + blockIdx.x * STRETCH;
-    const int to = min(from + STRETCH, ((min(row0 + 4, rows) - 1 + pos) >> 6) + 1);
+    const int to = min(from + STRETCH, (((ahead ? rows : min(row0 + 4, rows)) - 1 + pos) >> 6) + 1);
     if (window) from = max(from, max(0, pos + row0 - window + 1) >> 6);
     for (int page = from; page < to; page++) {
         const long at = (long)table[page] * PAGE * kv * dim + blockIdx.z * dim;
@@ -385,7 +402,7 @@ __global__ void __launch_bounds__(128) muse_attend(const float* __restrict__ in,
 #pragma unroll
             for (int e = 0; e < 4; e++) {
                 const int key = start + j * 8 + 2 * t + (e & 1);
-                c[j][e] = key <= now && (window == 0 || key > now - window) ? c[j][e] * scale : NOTHING;
+                c[j][e] = key <= last && key >= low && (window == 0 || key > now - window) ? c[j][e] * scale : NOTHING;
                 high[e >> 1] = fmaxf(high[e >> 1], c[j][e]);
             }
 #pragma unroll
@@ -435,9 +452,9 @@ __global__ void __launch_bounds__(128) muse_attend(const float* __restrict__ in,
     }
 }
 
-// The stretches together, times the sigmoid of the gate.
+// The stretches together, times the sigmoid of the gate if in is there, with stride values a row.
 __global__ void muse_join(const float* __restrict__ parts, const float2* __restrict__ ends, const float* __restrict__ in, float* __restrict__ y,
-                          int stretches, int heads, int kv, int dim, int rows) {
+                          int stretches, int heads, int dim, int stride, int rows) {
     const int n = heads * dim;
     const long i = (long)blockIdx.x * blockDim.x + threadIdx.x, all = (long)n * rows;
     if (i >= all) return;
@@ -449,7 +466,7 @@ __global__ void muse_join(const float* __restrict__ parts, const float2* __restr
         total = fmaf(end.y, by, total);
         sum = fmaf(parts[s * all + i], by, sum);
     }
-    y[i] = sum / total / (1.f + expf(-in[i / n * 2 * (heads + kv) * dim + n + i % n]));
+    y[i] = sum / total / (in ? 1.f + expf(-in[i / n * stride + n + i % n]) : 1.f);
 }
 
 // The next three do the same in f32, with a cache in f32, to compare with the CPU. A block takes one page of keys (blockIdx.x, from page

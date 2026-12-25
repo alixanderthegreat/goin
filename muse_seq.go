@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -20,6 +21,12 @@ type museSeq struct {
 	host    []float32   // a batch's embeddings
 	streams [][]float32 // and what the cards pass on: two buffers for every card but the last
 	logits  []float32
+
+	start     int      // where the last check began
+	rowsAfter cuda.Buf // the logits after its rows, on the last card
+	learned   draftOwn // what the drafter knows of it
+	guesses   []int32  // and what it said last
+	gates     []float32
 	pace
 }
 
@@ -27,7 +34,8 @@ type museSeq struct {
 // may have the card between two.
 type museOwn struct {
 	table, x cuda.Buf
-	placed   int // how much of the table is on the card
+	sums     cuda.Buf // for the drafter, of what the layers so far made
+	placed   int      // how much of the table is on the card
 }
 
 // open makes a sequence. It has no pages of the pool yet.
@@ -35,12 +43,29 @@ func (a *museCards) open() (*museSeq, error) {
 	c, n := a.parts[0].m.c, len(a.parts)
 	q := &museSeq{museCards: a, at: make([]int, n), own: make([]museOwn, n), table: make([]int32, a.parts[0].size/pageTokens),
 		host: make([]float32, a.rows*c.Hidden), logits: make([]float32, c.Vocab)}
+	width := c.Hidden
+	if a.draft != nil {
+		width *= 2
+		q.guesses, q.gates = make([]int32, a.checks*2*(1+draftRoom)), make([]float32, a.checks*a.draft.d.c.Draft.Rank)
+	}
 	for range 2 * (n - 1) {
-		q.streams = append(q.streams, make([]float32, a.rows*c.Hidden))
+		q.streams = append(q.streams, make([]float32, a.rows*width))
 	}
 	for i, g := range a.parts {
 		err := g.d.Do(func() error {
 			q.own[i] = museOwn{table: g.alloc(len(q.table)), x: g.alloc(a.rows * c.Hidden)}
+			if a.draft != nil {
+				q.own[i].sums = g.alloc(a.rows * c.Hidden)
+			}
+			if g.last && a.checks > 0 {
+				q.rowsAfter = g.alloc(a.checks * c.Vocab)
+			}
+			if g.last && a.draft != nil {
+				room := a.draft.ring * a.draft.d.c.KVHeads * a.draft.d.c.HeadDim / 2 // f16
+				for range a.draft.layers {
+					q.learned.keys, q.learned.values = append(q.learned.keys, g.alloc(room)), append(q.learned.values, g.alloc(room))
+				}
+			}
 			return g.err
 		})
 		if err != nil {
@@ -92,6 +117,7 @@ func (q *museSeq) restore(k *mark) error {
 	for i := range q.at {
 		q.at[i] = k.pos
 	}
+	q.learned.to = min(q.learned.to, k.pos)
 	return nil
 }
 
@@ -141,6 +167,11 @@ func (q *museSeq) feed(ctx context.Context, ids []int, want bool) (logits []floa
 // run takes a batch through one card's layers. A reply or a shorter prompt that waits for the card meanwhile has it between two
 // layers; a longer prompt has to wait for the batch.
 func (q *museSeq) run(i int, ids []int, want bool, in, out []float32) error {
+	return q.pass(i, ids, btoi(want), 0, in, out)
+}
+
+// pass is run with the logits after the last rows tokens, which stay on the card in after. Without that the last ones go to q.logits.
+func (q *museSeq) pass(i int, ids []int, rows int, after cuda.Buf, in, out []float32) error {
 	g, n, left := q.parts[i], len(ids), int(q.left.Load())
 	c := g.m.c
 	if i == 0 {
@@ -159,6 +190,10 @@ func (q *museSeq) run(i int, ids []int, want bool, in, out []float32) error {
 		}
 		s := g.s
 		s.Upload(g.x, in[:n*c.Hidden])
+		sums, some := q.own[i].sums, g.tapped
+		if some {
+			s.Upload(sums, in[n*c.Hidden:][:n*c.Hidden])
+		}
 		for j := range g.layers {
 			if j > 0 && left > 0 && len(q.paces) > 1 {
 				if err := s.Sync(); err != nil { // or all layers would be under way before anyone could ask
@@ -171,9 +206,16 @@ func (q *museSeq) run(i int, ids []int, want bool, in, out []float32) error {
 				}
 			}
 			g.layer(&g.layers[j], q.at[i], n)
+			if g.layers[j].tap.rows > 0 {
+				g.tap(&g.layers[j], sums, some, n)
+				some = true
+			}
 		}
-		if g.last && want {
-			g.answer(n - 1)
+		if g.last && rows > 0 {
+			g.answer(n-rows, rows, cmp.Or(after, g.logits))
+		}
+		if g.last && g.draft != nil {
+			g.draft.learn(g, &q.learned, sums, q.at[i], n)
 		}
 		if err := s.Sync(); err != nil {
 			return err
@@ -181,19 +223,24 @@ func (q *museSeq) run(i int, ids []int, want bool, in, out []float32) error {
 		q.at[i] += n
 		switch {
 		case !g.last:
+			if some {
+				if err := cuda.Download(out[n*c.Hidden:][:n*c.Hidden], sums); err != nil {
+					return err
+				}
+			}
 			return cuda.Download(out[:n*c.Hidden], g.x)
-		case want:
+		case rows > 0 && after == 0:
 			return cuda.Download(q.logits, g.logits)
 		}
 		return nil
 	})
 }
 
-// answer makes the logits after a batch's row.
-func (g *museCard) answer(row int) {
+// answer makes the logits after n of a batch's rows.
+func (g *museCard) answer(row, n int, to cuda.Buf) {
 	c := g.m.c
-	g.normed(g.x+cuda.Buf(4*row*c.Hidden), g.norm, g.in.f, c.Eps, false, 1)
-	g.quantize(g.in, 1)
-	g.mul(g.head, g.in, g.logits, 1)
-	g.s.Launch(g.k["muse_cap"], cuda.Over(c.Vocab, 256), g.logits, c.Vocab, float32(c.OutScale), float32(c.SoftCap))
+	g.normed(g.x+cuda.Buf(4*row*c.Hidden), g.norm, g.in.f, c.Eps, false, n)
+	g.quantize(g.in, n)
+	g.mul(g.head, g.in, to, n)
+	g.s.Launch(g.k["muse_cap"], cuda.Over(n*c.Vocab, 256), to, n*c.Vocab, float32(c.OutScale), float32(c.SoftCap))
 }

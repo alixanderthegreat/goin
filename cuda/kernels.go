@@ -6,7 +6,7 @@ import (
 	"maps"
 )
 
-// kernels come from our fork of goinfer, but for vision.cu, speech.cu, check.cu, mix.cu, long.cu and muse.cu, which are goin's own, and
+// kernels come from our fork of goinfer, but for vision.cu, speech.cu, check.cu, mix.cu, long.cu, muse.cu and dflash.cu, which are goin's own, and
 // encoder.cu, which is in part. The .ptx files are what the driver compiles, the .cu files their source.
 // NOTICE says who wrote which. See LICENSE-goinfer.
 //
@@ -61,8 +61,13 @@ func (d *Device) TensorCores() (map[string]Func, error) {
 // Muse loads Muse Glimmer's kernels.
 func (d *Device) Muse() (map[string]Func, error) {
 	return d.some(map[string][]string{
-		"muse": {"muse_norm", "muse_quant", "muse_mul", "muse_mul_rows", "muse_mul_exact", "muse_glu", "muse_heads", "muse_attend", "muse_join", "muse_scores", "muse_softmax", "muse_gather", "muse_cap"},
+		"muse": {"muse_norm", "muse_quant", "muse_mul_few", "muse_mul_rows", "muse_mul_exact", "muse_glu", "muse_heads", "muse_attend", "muse_join", "muse_scores", "muse_softmax", "muse_gather", "muse_cap"},
 	})
+}
+
+// Draft loads what a drafter needs besides.
+func (d *Device) Draft() (map[string]Func, error) {
+	return d.some(map[string][]string{"dflash": {"dflash_add", "dflash_mix", "dflash_best"}, "gemm_f16_tc80": {"gemm_f16f32_tc80"}})
 }
 
 // Vision loads the kernels of the picture tower, which need the tensor cores too.

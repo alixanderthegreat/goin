@@ -152,7 +152,7 @@ func (t *talk) guess(e checker, id int) ([]int, error) {
 	if len(guess) >= sureCopy {
 		return guess, nil
 	}
-	own, err := e.guess(id, min(t.drafts, mostOwn))
+	own, err := e.guess(id, t.drafts)
 	if err != nil || len(own) > 0 {
 		return own, err
 	}
