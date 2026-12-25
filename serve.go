@@ -187,6 +187,7 @@ type order struct {
 	system  int
 	most    int // tokens to make
 	think   int // of which reasoning
+	extra   int // that it may make on top, for what isn't the answer: who asked for no reasoning gets all of most for that
 	stops   []string
 	sampler sampler
 	grammar *grammar
@@ -317,7 +318,10 @@ func (q *order) readSampler() error {
 	return nil
 }
 
-// limit sets how many tokens to make, in a context of size.
+// mostHeads is room for saying whom a short thought and the answer are for.
+const mostHeads = 64
+
+// limit sets how many tokens to make, in a context of size. least is what a model has to think, asked to or not.
 func (q *order) limit(size, least int) error {
 	if len(q.ids) >= size {
 		return badRequest("the prompt has %d tokens, and the context holds %d", len(q.ids), size)
@@ -340,7 +344,13 @@ func (q *order) limit(size, least int) error {
 		q.think = min(q.think, *n)
 	}
 	if q.silent() {
-		q.think = min(q.think, q.most/4, least)
+		q.think = least
+		if n := q.ThinkingBudget; n != nil {
+			q.think = min(q.think, *n)
+		}
+		if least > 0 {
+			q.extra = q.think + mostHeads
+		}
 	}
 	return nil
 }
@@ -353,6 +363,7 @@ type answer struct {
 	calls                    []*toolCall
 	finish                   string
 	made, thought, reused    int
+	aside                    int       // of made, what isn't the answer's: reasoning, and heads of messages
 	guessed, right           int       // tokens
 	begin, started, answered time.Time // the request, its turn, its first token
 }
@@ -486,7 +497,7 @@ func (p *replier) make(ctx context.Context, k *talk, logits []float32) error {
 			a.finish = "stop"
 			return nil
 		}
-		if a.made == p.q.most {
+		if a.made-min(a.aside, p.q.extra) >= p.q.most {
 			a.finish = "length"
 			return nil
 		}
@@ -532,6 +543,9 @@ func (p *replier) add(id int) (ends bool) {
 		a.answered = time.Now()
 	}
 	answering := r.answering()
+	if !answering {
+		a.aside++
+	}
 	d := r.add(id)
 	p.say(d, r.ended())
 	if r.reasoning() {

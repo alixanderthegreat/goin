@@ -211,6 +211,9 @@ func TestServeMuse(t *testing.T) {
 		// What it says goes on where the server ended the thought: with the message to the user.
 		{name: "a budget", says: " to=self<|message|>!!!!!!!!!!!!!!!!!!!!!!!!", ask: `,"temperature":0,"thinking_token_budget":3,"max_tokens":12`, finish: "length", made: 12, thought: 3},
 		{name: "no thinking", says: " to=user<|message|>Hi<|eot|>", ask: off, content: "Hi", finish: "stop"},
+		// The limit is for the answer alone, here four tokens, whatever stands before it.
+		{name: "no thinking and a limit", says: " to=self<|message|>one two three" + next + " to=user<|message|>7777777777<|eot|>", ask: off + `,"max_tokens":4`,
+			reasoning: "one two three", content: "7777", finish: "length"},
 		{name: "a grammar", says: " to=user<|message|>0<|eot|>", ask: off + `,"grammar":"root ::= [0-9] \"!\""`, content: "0!", finish: "stop"},
 		{name: "a grammar after thought", says: " to=self<|message|>hm" + next + " to=user<|message|>0<|eot|>", ask: `,"temperature":0,"grammar":"root ::= [0-9] \"!\"?"`,
 			reasoning: "hm", content: "0", finish: "stop"},
@@ -227,7 +230,7 @@ func TestServeMuse(t *testing.T) {
 		`,"max_tokens":1200`: {900, "medium"}, `,"max_tokens":1200,"reasoning_effort":"low"`: {900, "low"},
 		`,"max_tokens":1200,"chat_template_kwargs":{"reasoning_effort":"high"}`: {900, "high"},
 		`,"max_tokens":1200,"reasoning_effort":"off"`:                           {256, "off"}, `,"max_tokens":1200,"enable_thinking":false`: {256, ""},
-		`,"max_tokens":40,"enable_thinking":false`: {10, ""}, `,"max_tokens":1200,"enable_thinking":false,"thinking_token_budget":0`: {0, ""},
+		`,"max_tokens":8,"enable_thinking":false`: {256, ""}, `,"max_tokens":1200,"enable_thinking":false,"thinking_token_budget":0`: {0, ""},
 	} {
 		q, err := s.prepare(strings.NewReader("{" + hello + ask + "}"))
 		if err != nil || q.think != want.think || q.Effort != want.effort || q.sampler.topK != 64 {
