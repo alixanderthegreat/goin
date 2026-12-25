@@ -8,21 +8,22 @@ It runs a few models, not any model:
 | For | Model | Endpoint |
 |---|---|---|
 | chat, tools, pictures and video | [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) | `/v1/chat/completions` |
-| chat, tools, pictures and video, new | [Muse-Glimmer-1.5-30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4), in Meta's int4 | `/v1/chat/completions` |
+| the same | [Muse-Glimmer-1.5-30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4), in Meta's int4 | `/v1/chat/completions` |
 | speech to text | [Whisper](https://huggingface.co/openai/whisper-small), the multilingual ones | `/v1/audio/transcriptions` |
 | embeddings | [EmbeddingGemma 2](https://huggingface.co/google/embeddinggemma-2) | `/v1/embeddings` |
 | reranking | [Qwen3-Reranker-0.6B](https://huggingface.co/Qwen/Qwen3-Reranker-0.6B) | `/v1/systemone` |
 
 It reads the original checkpoints from Hugging Face, not GGUF files. If you want another chat model,
-[llama.cpp](https://github.com/ggml-org/llama.cpp) runs far more of them.
+[llama.cpp](https://github.com/ggml-org/llama.cpp) runs far more of them, and
+[Adding a chat model](docs/adding-a-model.md) says what it takes to teach goin a third.
 
 ## What you need
 
 - **Linux on x86-64**, with NVIDIA's driver. That is all goin has been run on. It was made with driver 620.
 - **An RTX 30 series card or newer** (Ampere). Pictures, video and Whisper need its tensor cores.
-- **For chat, about 27 GB on the cards**, or 22 GB with `-pixels 0 -talks 1 -size 32768`. It has been run on two 16 GB cards.
-  One 24 GB card may do with those smaller settings, but nobody has tried.
-- **For chat, 66 GB of disk** with the model already packed, or 140 GB to pack it yourself.
+- **For chat, 27 to 28 GB on the cards.** Both models have been run on two 16 GB cards. Qwen4 takes 22 GB with
+  `-pixels 0 -talks 1 -size 32768`, so one 24 GB card may do, but nobody has tried.
+- **For chat, disk:** 18 GB for Muse Glimmer, or 66 GB for Qwen4.
 - **Go 1.27**, if you build it yourself. An older Go, from 1.21 on, fetches that by itself.
 
 Whisper, the embedder and the reranker are small: all three together take 3.4 GB of a card, with Whisper large-v3-turbo.
@@ -66,76 +67,87 @@ curl http://127.0.0.1:11435/v1/audio/transcriptions -F model=whisper-small -F fi
 
 ## Chat
 
-**1. Get the model**, already packed into the 4-bit form that goes on the cards (24 GB), and the 11 of Qwen's own files that hold a
-large table goin reads from there (42 GB):
+There are two chat models. goin serves one of them at a time, and callers don't have to know which:
+
+| | Qwen4-35B-A3B | Muse Glimmer 1.5 30B |
+|---|---|---|
+| Download | 66 GB, 42 of it a table that is read from the disk | 18 GB |
+| On the cards, as below | 27 GB | 28 GB |
+| [Speed](#how-fast) | faster at reading, and at writing prose | as fast at editing code |
+| Thinking | can be turned off | always some, if only 20 to 60 tokens |
+| `reasoning_effort` | `low`, `high`, `xhigh` | also `medium` |
+
+**Take Qwen4 for speed or for long prompts, and Muse Glimmer for the smaller download.** Which answers better, we haven't measured.
+Meta's [model card](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) puts its own ahead at coding and agent work. Ask both
+what you would ask, and see.
+
+### Get Qwen4 and serve it
+
+Get the model already packed into the 4-bit form that goes on the cards (24 GB), and the 11 of Qwen's own files that hold a large
+table goin reads from there (42 GB). Keep the two folders side by side, with these names:
 
 ```sh
 hf download alixanderthegreat/Qwen4-35B-A3B-goin --local-dir Qwen4-35B-A3B.goin
 hf download Qwen/Qwen4-35B-A3B --include "model-0000?-of-00033.safetensors" --include "model-0001[01]-of-00033.safetensors" --local-dir Qwen4-35B-A3B
 ```
 
-Keep the two folders side by side, with these names.
+It has 40 layers, and `-gpus` says how many go on each card:
 
-Or pack it yourself, from the whole of Qwen's checkpoint (114 GB). It takes a few minutes, and no card:
+```sh
+goin serve -gpus 20,20 -model chat Qwen4-35B-A3B.goin
+```
+
+You can also pack it yourself, from the whole of Qwen's checkpoint. That takes 140 GB of disk, a few minutes, and no card:
 
 ```sh
 hf download Qwen/Qwen4-35B-A3B --local-dir Qwen4-35B-A3B
 goin pack Qwen4-35B-A3B Qwen4-35B-A3B.goin
 ```
 
-**2. Serve it.** The model has 40 layers, and `-gpus` says how many go on each card:
+### Or get Muse Glimmer and serve it
 
-```sh
-goin serve -gpus 20,20 -model qwen4 Qwen4-35B-A3B.goin
-```
-
-It is ready when it says `goin serving on 127.0.0.1:11435`. That line ends with the version or commit it was
-built from, and `/v1/models` gives it as `build`, with each model's folder (`path`) and `cards`.
-
-**3. Ask it something:**
-
-```sh
-curl http://127.0.0.1:11435/v1/chat/completions -d '{
-  "model": "qwen4",
-  "messages": [{"role": "user", "content": "Say hello."}]
-}'
-```
-
-To put one model in another's place without changing its callers, let it answer to the old name too: `-also qwen4`.
-Better still, give callers a name that isn't a model's, such as `chat`.
-
-If the cards run out of memory, give it less to hold: `-pixels 0` does without pictures and saves 1.2 GB on the first card (2.2 GB with Muse Glimmer);
-`-talks 1` holds one conversation, not two; and `-size 32768` makes the longest one shorter. `goin serve -h` lists every flag.
-
-### Or Muse Glimmer 1.5
-
-Meta's int4 checkpoint is served as it is, 16 GB with nothing to pack. It has 52 layers:
+Meta's int4 checkpoint is served as it is, with nothing to pack. It has 52 layers:
 
 ```sh
 hf download meta-models/Muse-Glimmer-1.5-30B-INT4 --local-dir Muse-Glimmer-1.5-30B-INT4
 hf download meta-models/Muse-Glimmer-1.5-30B-INT4-assistant --local-dir Muse-Glimmer-1.5-30B-INT4-assistant
-goin serve -gpus 26,26 -model muse -drafter Muse-Glimmer-1.5-30B-INT4-assistant Muse-Glimmer-1.5-30B-INT4
+goin serve -gpus 26,26 -model chat -effort low -drafter Muse-Glimmer-1.5-30B-INT4-assistant Muse-Glimmer-1.5-30B-INT4
 ```
 
-The drafter (1.8 GB) guesses up to 15 tokens at once, and the model checks them in one pass. The reply is the same without it, but
-slower. On two RTX 5060 Ti goin reads about 2,200 tokens a second and writes, by `goin bench`:
+The second is Meta's drafter (1.8 GB). It guesses up to 15 tokens at once, and the model checks them in one pass. Without it the
+replies are the same, but new text comes at 23 to 26 tokens a second. `-effort low` is there because the model, left to itself, thinks for a
+thousand tokens even about a small question.
 
-| | tokens a second |
-|---|---|
-| prose | 46 |
-| an explanation | 50 |
-| a code edit | 220 |
-| JSON | 144 |
-| anything, with no guessing (`-draft 0`) | 23 to 26 |
+### Ask it something
 
-Left to itself it thinks a lot, a thousand tokens even about a small question. `-effort low` or `-effort medium` makes that less for
-requests that have no `reasoning_effort` of their own. It can't do without: a request with `enable_thinking: false` gets up to 256
-tokens of thought, on top of its `max_tokens`, and mostly 20 to 60. A `thinking_token_budget` of 0 stops that too, but then it answers badly.
+The server is ready when it says `goin serving on 127.0.0.1:11435`. Then, from another terminal:
 
-It sees pictures and [video](#send-a-video) too. A picture of 1400x420 is 750 tokens, and the first word about it comes after 1
-second. One of 2 megapixels, the most unless you raise `-pixels`, is 2,600 tokens and takes about 3 seconds.
+```sh
+curl http://127.0.0.1:11435/v1/chat/completions -d '{
+  "model": "chat",
+  "messages": [{"role": "user", "content": "Say hello."}]
+}'
+```
 
-It takes 28 GB of the cards; `-pool` and `-size` make that less, at 53 KB a token.
+`-model chat` is why the model is called that here. With a name that isn't a model's own, you can change models later and leave
+the callers alone. If they already use some other name, `-also that-name` answers to it too. `/v1/models` says what is really
+behind a name: each model's folder (`path`), its `cards`, and the version of goin (`build`).
+
+### How much it thinks
+
+A request can say so with `reasoning_effort`, and `-effort` is for the requests that don't. This asks for no thinking:
+`"chat_template_kwargs": {"enable_thinking": false}`. Muse Glimmer can't do without, so it then gets up to 256 tokens of thought, on top
+of the request's `max_tokens`. A `thinking_token_budget` of 0 stops that too, but then it answers badly.
+
+### If the cards run out of memory
+
+Give it less to hold:
+
+- `-pixels 0` does without pictures, and saves 1.2 GB on the first card, or 2.2 GB with Muse Glimmer.
+- `-talks 1` holds one conversation, not two.
+- `-size 32768` makes the longest conversation shorter.
+
+`goin serve -h` lists every flag.
 
 ### Send a video
 
@@ -146,7 +158,7 @@ files, so cut the clip first, for example `ffmpeg -i clip.mp4 -vf fps=2,scale=64
 import base64, glob, json, urllib.request
 
 frames = ["data:image/jpeg;base64," + base64.b64encode(open(f, "rb").read()).decode() for f in sorted(glob.glob("*.jpg"))]
-body = {"model": "qwen4", "messages": [{"role": "user", "content": [
+body = {"model": "chat", "messages": [{"role": "user", "content": [
     {"type": "video", "video": frames, "fps": 2},
     {"type": "text", "text": "What happens, and when?"},
 ]}]}
@@ -154,9 +166,9 @@ request = urllib.request.Request("http://127.0.0.1:11435/v1/chat/completions", j
 print(json.load(urllib.request.urlopen(request))["choices"][0]["message"]["content"])
 ```
 
-2 to 768 frames of one size, in a request of at most 64 MB. Frames are shrunk so that a clip is about 12,000 tokens at most. 86
-frames of 640x360 are 9,900, and the first word comes after about 4 seconds. Muse Glimmer takes 2 to 600 frames, at up to 256 tokens
-for each two.
+The frames have to be of one size, and the request at most 64 MB. Qwen4 takes 2 to 768 frames, and shrinks them so that a clip is
+about 12,000 tokens at most: 86 frames of 640x360 are 9,900, and the first word comes after about 4 seconds. Muse Glimmer takes 2 to
+600 frames, at up to 256 tokens for each two.
 
 ## With Gordi
 
@@ -167,7 +179,7 @@ for each two.
 {
   "base_url": "http://127.0.0.1:11435/v1",
   "api_key": "none",
-  "model": "qwen4",
+  "model": "chat",
   "context_window": 131072
 }
 ```
@@ -182,25 +194,32 @@ token (Gordi's `api_key`):
 
 ```sh
 export GOIN_API_KEY=$(openssl rand -hex 32)
-goin serve -addr 0.0.0.0:11435 -gpus 20,20 -model qwen4 Qwen4-35B-A3B.goin
+goin serve -addr 0.0.0.0:11435 -gpus 20,20 -model chat Qwen4-35B-A3B.goin
 ```
 
 It speaks plain HTTP, so keep it on a network you trust, or behind something that does TLS.
 
 ## How fast
 
-Qwen4-35B-A3B on two RTX 5060 Ti with 16 GB each, 20 layers on each, as `goin bench` measures it (the median; build 99d558af3):
+On two RTX 5060 Ti with 16 GB each, half the layers on each, as `goin bench` measures it (the median; builds 99d558af3 and
+f25d65e80):
 
-| | |
-|---|---|
-| Reading 500 tokens of new text | first token after 0.17 s |
-| 2,000 | 0.42 s |
-| 16,000 | 2.2 s, or 7,200 tokens a second |
-| 64,000 | 8.4 s, or 7,500 a second |
-| The next turn after those 64,000 | 0.06 s: it reads only what is new |
-| A reply in prose: a story, or an explanation | 114 and 132 tokens a second |
-| A code edit, or JSON | 216 and 207: more of it can be guessed |
-| A reply while 16,000 tokens are read for someone else | 80 a second, and those take 4.1 s |
+| | Qwen4-35B-A3B | Muse Glimmer 1.5 30B |
+|---|---|---|
+| First token after 500 tokens of new text | 0.17 s | 0.27 s |
+| 2,000 | 0.42 s | 0.81 s |
+| 16,000 | 2.2 s | 6.3 s |
+| 64,000 | 8.4 s | 31 s |
+| The next turn after those 64,000, which reads only what is new | 0.06 s | 0.09 s |
+| Writing a story, tokens a second | 114 | 46 |
+| An explanation | 132 | 50 |
+| A code edit, where more can be guessed | 216 | 220 |
+| JSON, likewise | 207 | 144 |
+| A reply while 16,000 tokens are read for someone else | 80 | 33 |
+| And how long those 16,000 take then | 4.1 s | 12.5 s |
+
+Both read the same texts, which are about a tenth fewer tokens for Muse Glimmer. Its first word about a picture of 1400x420 comes
+after 1 second, and about one of 2 megapixels, the most unless you raise `-pixels`, after 3.
 
 To time your own server, or another one that speaks OpenAI's API, while nothing else uses it:
 
@@ -214,8 +233,8 @@ It calls a case faster or slower only when no run of the one is among the other'
 ## What it doesn't do
 
 - **Chat:** no `response_format`, forced tool, log probabilities or penalties; it answers those with an error, not by ignoring
-  them. To hold an answer to a form, send a `grammar` in llama.cpp's GBNF. Tell the
-  model the form as well, and allow a space after the colons of JSON: Muse Glimmer writes one, and fills in nonsense if it can't.
+  them. To hold an answer to a form, send a `grammar` in llama.cpp's GBNF. Tell the model the form as well, and allow a space
+  after the colons of JSON: Muse Glimmer writes one, and fills in nonsense if it can't.
 - **Pictures:** PNG, JPEG and GIF, in a `data:` URL. It fetches nothing from the web.
 - **Video:** no files and no sound, only [frames](#send-a-video).
 - **Speech:** 16 kHz WAV only; no streaming, translation or subtitles.
@@ -237,6 +256,7 @@ GOIN_TEST_GPU=0 go test ./...   # on card 0 too
 ```
 
 [How goin works](docs/how-it-works.md) is for whoever changes it: the parts, why they are as they are, and how to test a change.
+[Adding a chat model](docs/adding-a-model.md) goes through what a new one takes.
 
 ## Contributing
 
