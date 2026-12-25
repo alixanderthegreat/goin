@@ -16,8 +16,6 @@ type museSeq struct {
 	*museCards
 	at      []int // where each card is in it: they differ while batches are under way
 	own     []museOwn
-	table   []int32     // the page of the pool that each pageTokens tokens are in
-	pages   int         // how many of the table are set
 	host    []float32   // a batch's embeddings
 	streams [][]float32 // and what the cards pass on: two buffers for every card but the last
 	logits  []float32
@@ -28,21 +26,21 @@ type museSeq struct {
 	guesses   []int32  // and what it said last
 	gates     []float32
 	seen      pictures // what the tokens to come may be of
+	pageTable
 	pace
 }
 
 // museOwn is what a card holds of a sequence, but for the keys and values: a batch's x must outlive a layer, as another sequence
 // may have the card between two.
 type museOwn struct {
-	table, x cuda.Buf
-	sums     cuda.Buf // for the drafter, of what the layers so far made
-	placed   int      // how much of the table is on the card
+	x    cuda.Buf
+	sums cuda.Buf // for the drafter, of what the layers so far made
 }
 
 // open makes a sequence. It has no pages of the pool yet.
 func (a *museCards) open() (*museSeq, error) {
 	c, n := a.parts[0].m.c, len(a.parts)
-	q := &museSeq{museCards: a, at: make([]int, n), own: make([]museOwn, n), table: make([]int32, a.parts[0].size/pageTokens),
+	q := &museSeq{museCards: a, at: make([]int, n), own: make([]museOwn, n), pageTable: newPageTable(a.parts[0].size, n),
 		host: make([]float32, a.rows*c.Hidden), logits: make([]float32, c.Vocab)}
 	width := c.Hidden
 	if a.draft != nil {
@@ -54,7 +52,8 @@ func (a *museCards) open() (*museSeq, error) {
 	}
 	for i, g := range a.parts {
 		err := g.d.Do(func() error {
-			q.own[i] = museOwn{table: g.alloc(len(q.table)), x: g.alloc(a.rows * c.Hidden)}
+			q.copies[i].at = g.alloc(len(q.table))
+			q.own[i] = museOwn{x: g.alloc(a.rows * c.Hidden)}
 			if a.draft != nil {
 				q.own[i].sums = g.alloc(a.rows * c.Hidden)
 			}
@@ -77,34 +76,12 @@ func (a *museCards) open() (*museSeq, error) {
 	return q, nil
 }
 
-// place gives the sequence pages of the pool from the page at on, and takes those it had there.
-func (q *museSeq) place(at int, pages []int32) {
-	q.pages = at + copy(q.table[at:], pages)
-	for i := range q.own {
-		q.own[i].placed = min(q.own[i].placed, at)
-	}
-}
-
-// placeAll is for a sequence that has the pool to itself.
-func (q *museSeq) placeAll() {
-	pages := make([]int32, len(q.table))
-	for i := range pages {
-		pages[i] = int32(i)
-	}
-	q.place(0, pages)
-}
-
 // use puts the sequence in place on a card: what that runs next is its.
-func (q *museSeq) use(i int) error {
-	g, own := q.parts[i], &q.own[i]
-	g.table, g.x = own.table, own.x
-	if own.placed < q.pages {
-		if err := cuda.Upload(g.table+cuda.Buf(4*own.placed), q.table[own.placed:q.pages]); err != nil {
-			return err
-		}
-		own.placed = q.pages
-	}
-	return nil
+func (q *museSeq) use(i int) (err error) {
+	g := q.parts[i]
+	g.x = q.own[i].x
+	g.table, err = q.upload(i)
+	return err
 }
 
 // show gives the sequence the pictures that the tokens it is fed next may be of.
@@ -150,7 +127,7 @@ func (q *museSeq) step(id int, want bool) ([]float32, error) {
 // error. n is how many tokens were taken; after any other error it isn't known what the cards hold.
 func (q *museSeq) feed(ctx context.Context, ids []int, want bool) (logits []float32, n int, err error) {
 	g, start := q.parts[0], q.at[0]
-	if room := min(q.pages*pageTokens, g.size); len(ids) > room-start {
+	if room := q.holds(); len(ids) > room-start {
 		return nil, 0, fmt.Errorf("no room for more than %d tokens", room)
 	}
 	if len(ids) == 0 {

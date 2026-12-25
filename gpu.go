@@ -128,7 +128,7 @@ func newGPU(m *model, index, from, to, size, pool int, exact bool) (*gpu, error)
 func (g *gpu) newSeq() (gpuSeq, error) {
 	c := g.c
 	index := (g.size/c.Block + 1) * c.IndexDim
-	own := gpuSeq{table: g.alloc(g.size / pageTokens), all: g.alloc(g.keeps())}
+	own := gpuSeq{all: g.alloc(g.keeps())}
 	for _, l := range g.layers {
 		var blocks cuda.Buf
 		if l.lin == nil {
@@ -143,7 +143,7 @@ func (g *gpu) newSeq() (gpuSeq, error) {
 }
 
 // use puts a sequence in place: what the card runs next is its.
-func (g *gpu) use(q *seq, part int) error {
+func (g *gpu) use(q *seq, part int) (err error) {
 	own := &q.own[part]
 	g.all = own.all
 	g.kept() // sets the places
@@ -158,14 +158,9 @@ func (g *gpu) use(q *seq, part int) error {
 	if g.ple != nil {
 		g.m.ple.recent = q.recent
 	}
-	g.table, g.pos, g.answer, g.seen, g.spots = own.table, q.at[part], q.logits, q.seen, q.spots
-	if own.placed < q.pages {
-		if err := cuda.Upload(g.table+cuda.Buf(4*own.placed), q.table[own.placed:q.pages]); err != nil {
-			return err
-		}
-		own.placed = q.pages
-	}
-	return nil
+	g.pos, g.answer, g.seen, g.spots = q.at[part], q.logits, q.seen, q.spots
+	g.table, err = q.upload(part)
+	return err
 }
 
 // span is n 32-bit values on the card.

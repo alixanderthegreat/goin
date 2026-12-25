@@ -102,7 +102,7 @@ func (a *gpus) drafts(rows int) { a.checks = min(rows, a.rows, mostDrafts+1) }
 
 func (q *seq) check(ids []int) (n int, err error) {
 	at := q.at[0]
-	most := min(len(ids), q.checks, min(q.pages*pageTokens, q.parts[0].size)-at)
+	most := min(len(ids), q.checks, q.holds()-at)
 	for n = 1; n < most && ids[n] < q.parts[0].c.Vocab; n++ { // a guess isn't a picture's
 	}
 	if err := q.lay(ids[:n]); err != nil {
