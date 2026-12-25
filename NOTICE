@@ -25,7 +25,7 @@ Townsend-Merino's.
 gpu.go, gpus.go and upload.go follow the fork's Qwen4 engine for CUDA, and the check for silence in sound.go follows
 goinfer's. Both are mostly alixanderthegreat's, and build on goinfer. whisper.go follows goinfer's Whisper engine, by both.
 
-muse.go, muse_text.go and muse_vision.go follow Muse Glimmer in the same transformers release (src/transformers/models/muse_glimmer),
+muse.go, muse_token.go, muse_prompt.go, muse_tools.go, muse_reply.go and muse_vision.go follow Muse Glimmer in the same transformers release (src/transformers/models/muse_glimmer),
 Copyright 2026 the HuggingFace Team, Apache License 2.0, and what is different in 1.5,
 and the order of equally good sizes, follow examples/models/muse-glimmer of github.com/pytorch/executorch, Copyright (c) Meta Platforms, Inc.
 and affiliates, BSD License. testdata/muse, muse-int4 and muse-pictures were made with transformers by tools/muse_fixtures.py and
