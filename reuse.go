@@ -25,10 +25,10 @@ type engine interface {
 	place(at int, pages []int32)
 }
 
-// roamer is an engine that can go back to any token it has read: a mark needs only its place.
-type roamer interface{ anywhere() }
+// roamer is an engine that can often go back without a mark. back says whether it can to its first n tokens.
+type roamer interface{ back(n int) bool }
 
-// maxMarks limits a talk's marks. Each takes 66 MB of the host's memory for the 35B, however long the talk is.
+// maxMarks limits a talk's marks. Each takes 66 MB of the host's memory for Qwen4, however long the talk is, and up to 80 MB for Muse Glimmer.
 const maxMarks = 16
 
 // talk is a conversation. Each request brings all of it, and only what differs from the last one is read again.
@@ -38,7 +38,6 @@ type talk struct {
 	marks []*mark // oldest first, all within ids
 	lost  bool    // the engine failed part way, so what it holds is unknown
 	moved bool    // the engine isn't at the end of ids, and has to go back to a mark
-	roams bool    // it can go back to any token
 
 	drafts int // how many tokens to guess at most, if the engine is a checker
 	copier copier
@@ -55,8 +54,7 @@ type talk struct {
 }
 
 func newTalk(e engine) (*talk, error) {
-	_, roams := e.(roamer)
-	return &talk{e: e, roams: roams}, e.reset()
+	return &talk{e: e}, e.reset()
 }
 
 // show gives the pictures that the next request's tokens are of.
@@ -186,8 +184,8 @@ func (t *talk) rewind(ids []int) (int, error) {
 	}
 	if t.cut(n); n > 0 {
 		k := &mark{pos: n}
-		if !t.roams {
-			k = t.marks[len(t.marks)-1]
+		if i := len(t.marks) - 1; i >= 0 && t.marks[i].pos == n {
+			k = t.marks[i]
 		}
 		if err := t.e.restore(k); err != nil {
 			t.lost = true
@@ -225,9 +223,9 @@ func (t *talk) reusable(ids []int) int {
 	return t.markBefore(same)
 }
 
-// markBefore gives where the last mark up to n is, or 0. An engine that roams needs none.
+// markBefore gives where the last mark up to n is, or 0. It is n itself if the engine needs no mark for that.
 func (t *talk) markBefore(n int) int {
-	if t.roams {
+	if r, ok := t.e.(roamer); ok && r.back(n) {
 		return n
 	}
 	for i := len(t.marks) - 1; i >= 0; i-- {
