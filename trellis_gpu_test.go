@@ -10,8 +10,8 @@ import (
 	"github.com/alixanderthegreat/goin/cuda"
 )
 
-// TestTrellisMul holds the kernels to the CPU's product, rounded as they do, at every rate and for batches of every kind, and expects a row to come out
-// the same to the bit in all of them.
+// TestTrellisMul holds the kernels to the CPU's product, rounded as they do, at every rate and for batches of every kind, and expects a
+// row to come out the same to the bit in all of them.
 func TestTrellisMul(t *testing.T) {
 	index := card(t)
 	const rows, cols, most = 384, 1152, 130
@@ -108,8 +108,8 @@ func trellised(t *testing.T) *muse {
 	return m
 }
 
-// TestMuseTrellis compares Muse with trellis weights on the cards with the CPU engine, which rounds as they do, one token at a time and in batches, which have
-// to give the same to the bit.
+// TestMuseTrellis compares Muse with trellis weights on the cards with the CPU engine, which rounds as they do, one token at a time and
+// in batches, which have to give the same to the bit.
 func TestMuseTrellis(t *testing.T) {
 	index := card(t)
 	right, m := trellised(t), trellised(t)

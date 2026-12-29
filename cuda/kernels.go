@@ -6,9 +6,9 @@ import (
 	"maps"
 )
 
-// kernels come from our fork of goinfer, but for vision.cu, speech.cu, check.cu, mix.cu, long.cu, muse.cu, dflash.cu and tower.cu, which are goin's own, trellis.cu, which follows Basalt's, and
-// encoder.cu, which is in part. The .ptx files are what the driver compiles, the .cu files their source.
-// NOTICE says who wrote which. See LICENSE-goinfer.
+// kernels come from our fork of goinfer, but for vision.cu, speech.cu, check.cu, mix.cu, long.cu, muse.cu, dflash.cu and tower.cu,
+// which are goin's own, trellis.cu, which follows Basalt's, and encoder.cu, which is in part. The .ptx files are what the driver
+// compiles, the .cu files their source. NOTICE says who wrote which. See LICENSE-goinfer.
 //
 //go:embed kernels/*.ptx
 var kernels embed.FS
@@ -61,7 +61,8 @@ func (d *Device) TensorCores() (map[string]Func, error) {
 // Muse loads Muse Glimmer's kernels.
 func (d *Device) Muse() (map[string]Func, error) {
 	return d.some(map[string][]string{
-		"muse": {"muse_norm", "muse_quant", "muse_mul_few", "muse_mul_rows", "muse_mul_exact", "muse_glu", "muse_heads", "muse_attend", "muse_join", "muse_scores", "muse_softmax", "muse_gather", "muse_cap"},
+		"muse": {"muse_norm", "muse_quant", "muse_mul_few", "muse_mul_rows", "muse_mul_exact", "muse_glu",
+			"muse_heads", "muse_attend", "muse_join", "muse_scores", "muse_softmax", "muse_gather", "muse_cap"},
 	})
 }
 
