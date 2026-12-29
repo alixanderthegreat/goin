@@ -40,16 +40,18 @@ type museCard struct {
 	parts, ends       cuda.Buf // of what the tokens find, by stretches of the cache
 	scores            cuda.Buf // only with exact set
 	logits            cuda.Buf
-	last              bool // whether it has the head
+	room              trellisRoom // only with trellis weights
+	last              bool        // whether it has the head
 
 	draft  *draftCards // nil without a drafter
 	tapped bool        // whether a card before has layers that the drafter reads
 }
 
-// museMat is a matrix on a card: the codes as stored, and for each 256 a word with the scale and the offset.
+// museMat is a matrix on a card: Meta's codes as stored, and for each 256 a word with the scale and the offset.
 type museMat struct {
 	rows, cols    int
 	codes, scales cuda.Buf
+	trellises     []trellisMat // instead of codes and scales: its rows, in one or more matrices
 }
 
 // museVec is a product's input: as f32, and as int8 with its scale and the sum of each 256.
@@ -129,7 +131,11 @@ func (a *museCards) close() (err error) {
 
 func newMuseCard(m *muse, index, from, to, size, pool, rows int, exact bool) (*museCard, error) {
 	g := &museCard{m: m, exact: exact, size: size, last: to == m.c.Layers}
-	if err := g.open(index, (*cuda.Device).Muse, func() error { g.upload(from, to, pool, rows); return nil }); err != nil {
+	kernels := (*cuda.Device).Muse
+	if m.layers[from].q.t != nil {
+		kernels = (*cuda.Device).MuseTrellis
+	}
+	if err := g.open(index, kernels, func() error { g.upload(from, to, pool, rows); return nil }); err != nil {
 		return nil, err
 	}
 	return g, nil
@@ -153,6 +159,9 @@ func (g *museCard) upload(from, to, pool, rows int) {
 	}
 	if g.last {
 		g.norm, g.head, g.logits = g.floats(g.m.norm), g.matrix(g.m.head), g.alloc(c.Vocab)
+	}
+	if g.layers[0].in.trellises != nil {
+		g.room = g.trellisRoom(rows, max(c.Hidden, heads, c.Inner), max(c.Hidden, 2*(heads+shared), c.Inner))
 	}
 	g.freq = g.floats(g.m.freq)
 	g.out, g.heads, g.pairs = g.alloc(rows*c.Hidden), g.alloc(rows*2*(heads+shared)), g.alloc(rows*2*c.Inner)
@@ -186,6 +195,10 @@ func (g *museCard) matrix(parts ...mat) museMat {
 	w := museMat{cols: parts[0].cols}
 	for _, p := range parts {
 		w.rows += p.rows
+	}
+	if parts[0].t != nil {
+		w.trellises = g.trellises(parts)
+		return w
 	}
 	groups := w.cols / f4Group
 	w.codes, w.scales = g.alloc(w.rows*w.cols/8), g.alloc(w.rows*groups)
@@ -227,6 +240,21 @@ func (g *museCard) mul(w museMat, x museVec, y cuda.Buf, n int) {
 	}
 }
 
+// times sets y to w times each of n vectors that aren't quantized yet.
+func (g *museCard) times(w *museMat, x museVec, y cuda.Buf, n int) {
+	if w.trellises == nil {
+		g.quantize(x, n)
+		g.mul(*w, x, y, n)
+		return
+	}
+	first := 0
+	for i := range w.trellises {
+		t := &w.trellises[i]
+		g.trellisMul(t, &g.room, x.f, y, w.rows, first, n)
+		first += t.rows
+	}
+}
+
 // normed sets each of n rows of y to that of x scaled to a root mean square of 1 and then by w, or adds that to it.
 func (g *museCard) normed(x, w, y cuda.Buf, eps float64, add bool, n int) {
 	g.s.Launch(g.k["muse_norm"], cuda.Grid{X: n, Block: 256}, x, w, y, g.m.c.Hidden, float32(eps), btoi(add))
@@ -236,19 +264,15 @@ func (g *museCard) normed(x, w, y cuda.Buf, eps float64, add bool, n int) {
 func (g *museCard) layer(l *museCardLayer, pos, n int) {
 	c := g.m.c
 	g.normed(g.x, l.before, g.in.f, c.Eps, false, n)
-	g.quantize(g.in, n)
-	g.mul(l.in, g.in, g.heads, n)
+	g.times(&l.in, g.in, g.heads, n)
 	g.attend(l, pos, n)
-	g.quantize(g.attn, n)
-	g.mul(l.out, g.attn, g.out, n)
+	g.times(&l.out, g.attn, g.out, n)
 	g.normed(g.out, l.after, g.x, c.PostEps, true, n)
 
 	g.normed(g.x, l.beforeInner, g.in.f, c.Eps, false, n)
-	g.quantize(g.in, n)
-	g.mul(l.pair, g.in, g.pairs, n)
+	g.times(&l.pair, g.in, g.pairs, n)
 	g.s.Launch(g.k["muse_glu"], cuda.Over(n*c.Inner, 256), g.pairs, g.inner.f, c.Inner, n)
-	g.quantize(g.inner, n)
-	g.mul(l.down, g.inner, g.out, n)
+	g.times(&l.down, g.inner, g.out, n)
 	g.normed(g.out, l.afterDown, g.x, c.PostEps, true, n)
 }
 

@@ -68,7 +68,7 @@ func numbers(t *testing.T, all map[string][]byte, name string) []int {
 // model made, and writes to GOIN_TEST_MUSE_OUT what goin gives the same tokens, as score.py of Basalt's quality suite reads it:
 // for each place the logarithms of their chances, what is left for all others, and the likeliest token.
 // GOIN_TEST_MUSE names the checkpoint, GOIN_TEST_TRELLIS a pack for its layers, GOIN_TEST_MUSE_SPLIT the layers for each card, GOIN_TEST_MUSE_MOST how many
-// conversations to read, and GOIN_TEST_MUSE_EXACT leaves the inputs unrounded.
+// conversations to read, GOIN_TEST_MUSE_EVERY 20 for the suite's smoke test, every 20th that is shorter than 5000 tokens, and GOIN_TEST_MUSE_EXACT leaves the inputs unrounded.
 func TestMuseQuality(t *testing.T) {
 	dir, path, out := os.Getenv("GOIN_TEST_MUSE"), os.Getenv("GOIN_TEST_MUSE_REF"), os.Getenv("GOIN_TEST_MUSE_OUT")
 	if dir == "" || path == "" {
@@ -81,9 +81,15 @@ func TestMuseQuality(t *testing.T) {
 		fmt.Sscan(most, &n)
 		talks = talks[:min(n+1, len(talks))]
 	}
-	size := 0
-	for i := range talks[1:] {
-		size = max(size, talks[i+1]-talks[i])
+	every, size := 1, 0
+	if text := os.Getenv("GOIN_TEST_MUSE_EVERY"); text != "" {
+		fmt.Sscan(text, &every)
+	}
+	read := func(c int) bool { return every == 1 || c%every == 0 && talks[c+1]-talks[c] < 5000 }
+	for c := range talks[1:] {
+		if read(c) {
+			size = max(size, talks[c+1]-talks[c])
+		}
 	}
 	on, layers, err := parseSplit(os.Getenv("GOIN_TEST_MUSE_SPLIT"))
 	if err != nil {
@@ -100,6 +106,9 @@ func TestMuseQuality(t *testing.T) {
 	w := bufio.NewWriterSize(f, 1<<20)
 	start, scored := time.Now(), 0
 	for c := range talks[1:] {
+		if !read(c) {
+			continue
+		}
 		if err := q.reset(); err != nil {
 			t.Fatal(err)
 		}
