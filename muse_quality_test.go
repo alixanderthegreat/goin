@@ -67,7 +67,7 @@ func numbers(t *testing.T, all map[string][]byte, name string) []int {
 // TestMuseQuality has the real model on the cards read the conversations of GOIN_TEST_MUSE_REF, a reference that the unquantized
 // model made, and writes to GOIN_TEST_MUSE_OUT what goin gives the same tokens, as score.py of Basalt's quality suite reads it:
 // for each place the logarithms of their chances, what is left for all others, and the likeliest token.
-// GOIN_TEST_MUSE names the checkpoint, GOIN_TEST_MUSE_SPLIT the layers for each card, GOIN_TEST_MUSE_MOST how many
+// GOIN_TEST_MUSE names the checkpoint, GOIN_TEST_TRELLIS a pack for its layers, GOIN_TEST_MUSE_SPLIT the layers for each card, GOIN_TEST_MUSE_MOST how many
 // conversations to read, and GOIN_TEST_MUSE_EXACT leaves the inputs unrounded.
 func TestMuseQuality(t *testing.T) {
 	dir, path, out := os.Getenv("GOIN_TEST_MUSE"), os.Getenv("GOIN_TEST_MUSE_REF"), os.Getenv("GOIN_TEST_MUSE_OUT")
@@ -90,7 +90,7 @@ func TestMuseQuality(t *testing.T) {
 		t.Fatal(err)
 	}
 	const batch = museRows
-	a := mustMuseCards(t, mustLoadMuse(t, dir), on, layers, size, size, batch, os.Getenv("GOIN_TEST_MUSE_EXACT") != "")
+	a := mustMuseCards(t, realMuse(t, dir), on, layers, size, size, batch, os.Getenv("GOIN_TEST_MUSE_EXACT") != "")
 	a.checked(batch)
 	q := must(a.open())(t)
 	q.placeAll()

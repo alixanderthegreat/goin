@@ -15,7 +15,7 @@ import (
 )
 
 // TestMuseReal has the real model answer the chats of GOIN_TEST_MUSE_CHATS, a JSON list, each with a "max" of tokens to make.
-// GOIN_TEST_MUSE names the checkpoint, and GOIN_TEST_MUSE_SPLIT the layers for each card, as in 26,26, if not for the CPU. What went in and came out, and all logits, go to GOIN_TEST_MUSE_OUT, for
+// GOIN_TEST_MUSE names the checkpoint, GOIN_TEST_TRELLIS a pack for its layers, and GOIN_TEST_MUSE_SPLIT the layers for each card, as in 26,26, if not for the CPU. What went in and came out, and all logits, go to GOIN_TEST_MUSE_OUT, for
 // tools/muse_check.py to compare with the reference.
 func TestMuseReal(t *testing.T) {
 	dir, out := os.Getenv("GOIN_TEST_MUSE"), os.Getenv("GOIN_TEST_MUSE_OUT")
@@ -36,15 +36,12 @@ func TestMuseReal(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		cards = mustMuseSeq(t, mustLoadMuse(t, dir), on, layers, 4096, 256, false)
+		cards = mustMuseSeq(t, realMuse(t, dir), on, layers, 4096, 256, false)
 	}
 	for i := range chats {
 		c := &chats[i]
 		at := time.Now()
-		m, err := loadMuse(dir)
-		if err != nil {
-			t.Fatal(err)
-		}
+		m := realMuse(t, dir)
 		next := m.step
 		if cards != nil {
 			if err := cards.reset(); err != nil {
