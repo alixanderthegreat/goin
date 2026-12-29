@@ -33,8 +33,8 @@ func (g *board) trellises(parts []mat) (all []trellisMat) {
 		if w.rate < 44 {
 			rate = "low"
 		}
-		for i := range w.mul {
-			w.mul[i] = g.k[fmt.Sprintf("trellis_mul%d_%s", 8<<i, rate)]
+		for i, rows := range []int{8, 16, 64} {
+			w.mul[i] = g.k[fmt.Sprintf("trellis_mul%d_%s", rows, rate)]
 		}
 		all = append(all, w)
 	}
@@ -49,13 +49,16 @@ func (g *board) trellisRoom(rows, in, out int) trellisRoom {
 // trellisMul sets the outputs from first on, in rows of stride, to w times each of n rows of x.
 func (g *board) trellisMul(w *trellisMat, room *trellisRoom, x, y cuda.Buf, stride, first, n int) {
 	g.s.Launch(g.k["trellis_in"], cuda.Grid{X: w.cols / trellisBlock, Y: n, Block: trellisBlock}, x, w.in, room.x, room.inv, w.cols, n)
-	size := 0
-	for size < 2 && n > 8<<size {
-		size++
+	f, wide, rows := w.mul[2], trellisBlock, 64
+	switch {
+	case n <= 8:
+		f, wide, rows = w.mul[0], 32, 8
+	case n <= 16:
+		f, wide, rows = w.mul[1], 32, 16
 	}
 	c := trellisCodes[(w.rate-trellisLeast)/2]
 	second := bits.RotateLeft32(c.second, 3-c.turn) // the kernels turn by 3; the two halves that add up may change places
-	g.s.Launch(w.mul[size], cuda.Grid{X: w.rows / 32, Y: (n + 8<<size - 1) / (8 << size), Block: 128},
+	g.s.Launch(f, cuda.Grid{X: w.rows / wide, Y: (n + rows - 1) / rows, Block: 128},
 		w.codes, room.x, room.inv, room.y, w.rows, w.cols, n, w.rate, int(c.mult), int(c.first), int(second))
 	g.s.Launch(g.k["trellis_out"], cuda.Grid{X: w.rows / trellisBlock, Y: n, Block: trellisBlock}, room.y, w.out, y, w.rows, stride, first)
 }
