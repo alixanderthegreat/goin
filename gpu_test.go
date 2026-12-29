@@ -205,7 +205,7 @@ func testIDs(c *config, n int, seed uint64) []int {
 }
 
 // card gives the GPU to test on. The tests must be told which: it may be busy with something that matters.
-func card(t *testing.T) int {
+func card(t testing.TB) int {
 	t.Helper()
 	index, err := strconv.Atoi(os.Getenv("GOIN_TEST_GPU"))
 	if err != nil {

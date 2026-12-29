@@ -240,7 +240,6 @@ func (q *museSeq) pass(i int, ids []int, rows int, after cuda.Buf, in, out []flo
 func (g *museCard) answer(row, n int, to cuda.Buf) {
 	c := g.m.c
 	g.normed(g.x+cuda.Buf(4*row*c.Hidden), g.norm, g.in.f, c.Eps, false, n)
-	g.quantize(g.in, n)
-	g.mul(g.head, g.in, to, n)
+	g.times(&g.head, g.in, to, n)
 	g.s.Launch(g.k["muse_cap"], cuda.Over(n*c.Vocab, 256), to, n*c.Vocab, float32(c.OutScale), float32(c.SoftCap))
 }

@@ -6,7 +6,7 @@ import (
 	"maps"
 )
 
-// kernels come from our fork of goinfer, but for vision.cu, speech.cu, check.cu, mix.cu, long.cu, muse.cu, dflash.cu and tower.cu, which are goin's own, and
+// kernels come from our fork of goinfer, but for vision.cu, speech.cu, check.cu, mix.cu, long.cu, muse.cu, dflash.cu and tower.cu, which are goin's own, trellis.cu, which follows Basalt's, and
 // encoder.cu, which is in part. The .ptx files are what the driver compiles, the .cu files their source.
 // NOTICE says who wrote which. See LICENSE-goinfer.
 //
@@ -63,6 +63,28 @@ func (d *Device) Muse() (map[string]Func, error) {
 	return d.some(map[string][]string{
 		"muse": {"muse_norm", "muse_quant", "muse_mul_few", "muse_mul_rows", "muse_mul_exact", "muse_glu", "muse_heads", "muse_attend", "muse_join", "muse_scores", "muse_softmax", "muse_gather", "muse_cap"},
 	})
+}
+
+// Trellis loads those that multiply with trellis weights.
+func (d *Device) Trellis() (map[string]Func, error) {
+	names := []string{"trellis_in", "trellis_out"}
+	for _, rate := range []string{"low", "44", "46", "48", "50", "52", "54", "56", "58", "60", "62", "64"} {
+		for _, rows := range []string{"8", "16", "32"} {
+			names = append(names, "trellis_mul"+rows+"_"+rate)
+		}
+	}
+	return d.some(map[string][]string{"trellis": names})
+}
+
+// MuseTrellis loads both.
+func (d *Device) MuseTrellis() (map[string]Func, error) {
+	all, err := d.Muse()
+	if err != nil {
+		return nil, err
+	}
+	more, err := d.Trellis()
+	maps.Copy(all, more)
+	return all, err
 }
 
 // Draft loads what a drafter needs besides.

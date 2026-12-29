@@ -39,9 +39,9 @@ type options struct {
 
 // chatOptions is the chat model's part. There is none without a dir.
 type chatOptions struct {
-	dir, drafter, name, effort, split       string
-	also                                    []string // other names it answers to
-	talks, size, pool, batch, draft, pixels int
+	dir, drafter, trellis, name, effort, split string
+	also                                       []string // other names it answers to
+	talks, size, pool, batch, draft, pixels    int
 }
 
 // smallOptions is a small model's part. There is none without a dir.
@@ -140,6 +140,7 @@ func readOptions(args []string, out io.Writer) (o options, err error) {
 	f.IntVar(&c.batch, "batch", 1024, "`tokens` of a prompt to read at once")
 	f.IntVar(&c.draft, "draft", mostChecked, "how many `tokens` of a reply to guess at most, and check at once, by copying and with the model's own guesser or the one of -drafter: the reply is the same without, but slower. 0 is for none")
 	f.StringVar(&c.drafter, "drafter", "", "the `folder` of a DFlash-2 drafter for the model, which guesses for Muse Glimmer")
+	f.StringVar(&c.trellis, "trellis", "", "a .basalt `file` with STQ-Trellis weights for the layers of Muse Glimmer, instead of the folder's own")
 	f.IntVar(&c.pixels, "pixels", 1<<21, "the most `pixels` in a picture or a video's frame: a larger one is shrunk. A token is 1024 of them, or 784 for Muse Glimmer. 0 is for no pictures, and leaves 1.2 GB of the first card free, or 2.2 GB")
 	f.StringVar(&c.name, "model", "", "the model's `name` (default the folder's)")
 	also := f.String("also", "", "other `names` to answer to, such as a,b: those of a model that this one replaces. Replies have the name of -model")
@@ -283,6 +284,9 @@ func (s *server) loadChat(o chatOptions) error {
 	if o.drafter != "" && kind != museType {
 		return errors.New("-drafter is only for Muse Glimmer")
 	}
+	if o.trellis != "" && kind != museType {
+		return errors.New("-trellis is only for Muse Glimmer")
+	}
 	var engines []engine
 	drafts := 0
 	if kind == museType {
@@ -318,6 +322,11 @@ func (s *server) loadMuse(o chatOptions, cards, layers []int) ([]engine, int, er
 	m, err := loadMuse(o.dir)
 	if err != nil {
 		return nil, 0, err
+	}
+	if o.trellis != "" {
+		if err := m.takeTrellis(o.trellis); err != nil {
+			return nil, 0, err
+		}
 	}
 	a, err := newMuseCards(m, cards, layers, o.size, o.pool, min(o.batch, o.size, museRows), false)
 	if err != nil {

@@ -329,6 +329,9 @@ func (m *muse) takeTrellis(path string) error {
 		return x
 	}
 	heads, shared := c.Heads*c.HeadDim, c.KVHeads*c.HeadDim
+	if heads%trellisBlock != 0 || shared%trellisBlock != 0 {
+		return fmt.Errorf("%s: heads of %d and %d values can't be cut from a trellis", path, heads, shared)
+	}
 	for i := range m.layers {
 		y, at := &m.layers[i], "blk."+strconv.Itoa(i)+"."
 		in := weight(at+"attn_qgkv", 2*(heads+shared), c.Hidden)
