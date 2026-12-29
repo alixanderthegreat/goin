@@ -8,7 +8,7 @@ It runs a few models, not any model:
 | For | Model | Endpoint |
 |---|---|---|
 | chat, tools, pictures and video | [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) | `/v1/chat/completions` |
-| the same | [Muse-Glimmer-1.5-30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4), in Meta's int4 | `/v1/chat/completions` |
+| the same | [Muse-Glimmer-1.5-30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4), in Meta's int4 or in 3.5 bits | `/v1/chat/completions` |
 | speech to text | [Whisper](https://huggingface.co/openai/whisper-small), the multilingual ones | `/v1/audio/transcriptions` |
 | embeddings | [EmbeddingGemma 2](https://huggingface.co/google/embeddinggemma-2) | `/v1/embeddings` |
 | reranking | [Qwen3-Reranker-0.6B](https://huggingface.co/Qwen/Qwen3-Reranker-0.6B) | `/v1/systemone` |
@@ -21,9 +21,10 @@ It reads the original checkpoints from Hugging Face, not GGUF files. If you want
 
 - **Linux on x86-64**, with NVIDIA's driver. That is all goin has been run on. It was made with driver 620.
 - **An RTX 30 series card or newer** (Ampere). Pictures, video and Whisper need its tensor cores.
-- **For chat, 27 to 28 GB on the cards.** Both models have been run on two 16 GB cards. Qwen4 takes 22 GB with
+- **For chat, two 16 GB cards, or one for Muse Glimmer in [3.5 bits](#or-all-of-muse-glimmer-on-one-16-gb-card)** without pictures.
+  Both models have been run on two, where Qwen4 takes 27 GB as below and Muse Glimmer 22 GB. Qwen4 takes 22 GB with
   `-pixels 0 -talks 1 -size 32768`, so one 24 GB card may do, but nobody has tried.
-- **For chat, disk:** 18 GB for Muse Glimmer, or 66 GB for Qwen4.
+- **For chat, disk:** 18 GB for Muse Glimmer, or 35 GB in 3.5 bits, and 66 GB for Qwen4.
 - **Go 1.27**, if you build it yourself. An older Go, from 1.21 on, fetches that by itself.
 
 Whisper, the embedder and the reranker are small: all three together take 3.4 GB of a card, with Whisper large-v3-turbo.
@@ -72,7 +73,7 @@ There are two chat models. goin serves one of them at a time, and callers don't 
 | | Qwen4-35B-A3B | Muse Glimmer 1.5 30B |
 |---|---|---|
 | Download | 66 GB, 42 of it a table that is read from the disk | 18 GB |
-| On the cards, as below | 27 GB | 28 GB |
+| On the cards, as below | 27 GB | 22 GB |
 | [Speed](#how-fast) | faster at reading, and at writing prose | as fast at editing code |
 | Thinking | can be turned off | always some, if only 20 to 60 tokens |
 | `reasoning_effort` | `low`, `high`, `xhigh` | also `medium` |
@@ -125,6 +126,27 @@ goin serve -gpus 26,26 -model chat -effort low -drafter Muse-Glimmer-1.5-30B-INT
 The second is Meta's drafter (1.8 GB). It guesses up to 15 tokens at once, and the model checks them in one pass. Without it the
 replies are the same, but new text comes at 23 to 26 tokens a second. `-effort low` is there because the model, left to itself, thinks for a
 thousand tokens even about a small question.
+
+### Or all of Muse Glimmer on one 16 GB card
+
+[florian862-art](https://huggingface.co/florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt) has made the layers' weights smaller, from Meta's
+unquantized ones, for the engine [Basalt](https://github.com/jesdga95/basalt). goin reads the same file. In 3.5 bits a weight it is
+closer to the original than Meta's int4 is, and all 52 layers fit on one card with the drafter. Get the two folders above and this
+file (16 GB), and then:
+
+```sh
+hf download florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt Muse-Glimmer-1.5-30B-STQ-3.50bpw-Attn4.00.basalt --local-dir Muse-Glimmer-STQ
+goin serve -gpus 52 -talks 1 -size 98304 -pixels 0 -model chat -effort low \
+  -trellis Muse-Glimmer-STQ/Muse-Glimmer-1.5-30B-STQ-3.50bpw-Attn4.00.basalt \
+  -drafter Muse-Glimmer-1.5-30B-INT4-assistant Muse-Glimmer-1.5-30B-INT4
+```
+
+- **Meta's folder is still needed.** The layers come from the file, and everything else from there.
+- **It is a tight fit:** one conversation of up to 98,304 tokens, no pictures, and 0.5 GB left. If a desktop uses the card as well, make
+  `-size` smaller: each 10,000 tokens take 0.13 GB.
+- **Pictures need a smaller file or a second card.** With the 3.0-bit file, pictures and 65,536 tokens fit. We haven't measured how
+  much worse its replies are.
+- **On two cards**, give `-trellis` in the command before this one. That takes 21 GB instead of 22, and prompts are read 6 to 8% faster.
 
 ### Ask it something
 
@@ -230,6 +252,9 @@ Both read the same texts, which are about a tenth fewer tokens for Muse Glimmer.
 first whom that is for. Its first word about a picture of 1400x420 comes
 after 1 second, and about one of 2 megapixels, the most unless you raise `-pixels`, after 3.
 
+**On one of the two cards, in 3.5 bits as above,** Muse Glimmer writes about as fast as on both, as the cards take turns at a reply. Prompts take
+nearly twice as long, as two cards read them side by side: 1.3 s for 2,000, 11 s for 16,000 and 54 s for 64,000 (one run each).
+
 To time your own server, or another one that speaks OpenAI's API, while nothing else uses it:
 
 ```sh
@@ -275,4 +300,5 @@ GOIN_TEST_GPU=0 go test ./...   # on card 0 too
 
 Apache-2.0. Most of the kernels come from [our fork](https://github.com/alixanderthegreat/goinfer) of
 [goinfer](https://github.com/townsendmerino/goinfer), by Francis Townsend-Merino, under the MIT license. Those for Qwen4 are ours, and
-many of the others are his. The model code follows Hugging Face's Transformers. [NOTICE](NOTICE) has the details.
+many of the others are his. The weights in 3.5 bits and how to multiply by them are [Basalt](https://github.com/jesdga95/basalt)'s, by
+Jesús Gulfo, under the MIT license, and build on sushi and ExLlamaV3. The model code follows Hugging Face's Transformers. [NOTICE](NOTICE) has the details.

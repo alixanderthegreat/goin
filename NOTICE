@@ -40,6 +40,8 @@ License, and follows its reference, src/kernels/cpu/stq_pair_cpu.cpp, which also
 stq_pair_common.cuh, stq_dense.cu and stq_dense_ws.cu. The format and
 its codebook are sushi's (github.com/beamivalice/sushi), Copyright (c) 2026 Theinruj Toranavikrai and David Dalcu, and build on EXL3 of
 ExLlamaV3 (github.com/turboderp-org/exllamav3), Copyright (c) 2025 Turboderp, both MIT License; see LICENSE-basalt.
+goin was made to fit, and is measured, with the packs of Muse Glimmer by florian862-art
+(huggingface.co/florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt), Apache License 2.0. They are not part of goin.
 
 chat.go and token.go follow encoding_qwen4.py and tokenization_qwen4.py of the Qwen4-35B-A3B checkpoint, by the Qwen Team,
 Apache License 2.0. testdata/text was made with them by tools/text_fixtures.py, and holds the first 3000 tokens of the

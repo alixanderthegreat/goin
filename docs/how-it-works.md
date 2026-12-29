@@ -29,9 +29,9 @@ Whisper (`speech.go`, `transcribe.go`, `whisper.go`, `sound.go`), the embedder a
 | | Qwen4 | Muse Glimmer | Both |
 |---|---|---|---|
 | Text, prompts and replies | `token.go`, `chat.go` | `muse_token.go`, `muse_prompt.go`, `muse_tools.go`, `muse_reply.go` | `sample.go`, `grammar.go` |
-| The model on the CPU | `model.go`, `attention.go` | `muse.go` | `kernels.go`, `checkpoint.go` |
-| On the cards | `gpu.go`, `batch.go`, `upload.go` | `muse_gpu.go` | `board.go`: a card's memory, uploads and f16 products |
-| A conversation on the cards | `gpus.go` (`seq`) | `muse_seq.go` | `pages.go`, `pipe.go`, `line.go`, `talks.go`, `reuse.go` |
+| The model on the CPU | `model.go`, `attention.go` | `muse.go`, `basalt.go`, `trellis.go` | `kernels.go`, `checkpoint.go` |
+| On the cards | `gpu.go`, `batch.go`, `upload.go` | `muse_gpu.go`, `trellis_gpu.go` | `board.go`: a card's memory, uploads and f16 products |
+| A conversation on the cards | `gpus.go` (`seq`) | `muse_seq.go`, `muse_ring.go` | `pages.go`, `pipe.go`, `line.go`, `talks.go`, `reuse.go` |
 | Guessing | `mtp.go` | `dflash.go`, `dflash_gpu.go` | `draft.go` |
 | Pictures and video | `vision.go` | `muse_vision.go` | `picture.go`, `video.go` |
 
@@ -74,6 +74,26 @@ are marks: just before a mark's window is overwritten it is copied to the host, 
 **A token gets the same bits whatever batch it is read in.** Its attention goes over fixed stretches of 1,024 tokens, each on its
 own, which are then put together in order. What limits a product of a few rows is only how fast the card reads the weights, if the
 kernel reads whole cache lines of 128 bytes and fetches the next while it works: with half lines, it took 1.6 times as long.
+
+### Weights in 3.5 bits
+
+With `-trellis`, the layers come from one of Basalt's packs, with weights in **STQ-Trellis** form (PAIR1). `basalt.go` reads the file,
+`trellis.go` has the form, and `cuda/kernels/trellis.cu` multiplies by it.
+
+- **A tile of 16x16 weights is a ring of bits.** 128 windows of 16 bits look into it, each a few bits after the last: 7 in 3.5 bits, so
+  neighbours share 9. A window, multiplied by a constant, gives two weights. So a weight costs 3.5 bits but is chosen by 16, and whoever
+  makes the pack looks for the ring whose windows all fit best.
+- **The weights in the tiles are mixed.** A Hadamard transform of every 128 inputs, and one of every 128 outputs, spread a large weight
+  over many, which is easier to store. A product has to do the same to what goes in and comes out: `trellis_in`, `trellis_mul` and
+  `trellis_out`.
+- **Each matrix has a rate of its own**, from 1.5 to 4 bits. In the pack for 3.5 bits, attention has 4.
+- **The products are in int8** (`trellis_bytes`), on the tensor cores where there are many rows. That loses about 1% of a product, and is
+  what makes prompts faster than with Meta's int4.
+
+On a part of the conversations of `TestMuseQuality` (20,894 places), the mean KL divergence from the unquantized model is 0.0395, against 0.0932
+with Meta's int4, and the likeliest token is the same at 94.0%, against 90.8% (2026-12-29).
+
+The embeddings, the last matrix and the picture reader still come from the model's folder, and the drafter from its own.
 
 ### Messages have an address
 
