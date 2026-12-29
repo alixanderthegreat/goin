@@ -284,6 +284,9 @@ func (q *museSeq) check(ids []int) (n int, err error) {
 	}
 	for n = 1; n < most && ids[n] < vocab; n++ {
 	}
+	if err := q.spare(n); err != nil {
+		return 0, err
+	}
 	q.stepped.Store(time.Now().UnixMilli())
 	q.start = at
 	for i := range q.parts {

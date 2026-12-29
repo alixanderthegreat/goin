@@ -33,6 +33,8 @@ type museCard struct {
 	head   museMat
 
 	table, x cuda.Buf // of the sequence it is at, which museSeq.use sets
+	short    cuda.Buf // and its keys and values in the layers with a window
+	ring     museRing
 
 	freq              cuda.Buf
 	out, heads, pairs cuda.Buf
@@ -65,8 +67,8 @@ type museCardLayer struct {
 	turns                                 bool
 	in, out, pair, down                   museMat // in makes queries, gates, keys and values, and pair both sides of the SwiGLU
 	before, after, beforeInner, afterDown cuda.Buf
-	keys, values                          cuda.Buf
-	tap                                   museMat // the part of the drafter's fc for what this layer makes, if it reads that
+	keys, values                          cuda.Buf // in the pool; with a window, places in a sequence's own memory
+	tap                                   museMat  // the part of the drafter's fc for what this layer makes, if it reads that
 }
 
 const (
@@ -144,17 +146,15 @@ func newMuseCard(m *muse, index, from, to, size, pool, rows int, exact bool) (*m
 func (g *museCard) upload(from, to, pool, rows int) {
 	c := g.m.c
 	heads, shared := c.Heads*c.HeadDim, c.KVHeads*c.HeadDim
-	room := pool * shared
-	if !g.exact {
-		room = (room + 1) / 2 // f16
-	}
+	g.newRing(from, to, rows)
 	for i := from; i < to; i++ {
 		y := &g.m.layers[i]
+		keys, values := g.keep(y.window, pool)
 		g.layers = append(g.layers, museCardLayer{
 			window: y.window, turns: y.turns,
 			in: g.matrix(y.q, y.gate, y.k, y.v), out: g.matrix(y.o), pair: g.matrix(y.open, y.up), down: g.matrix(y.down),
 			before: g.floats(y.before), after: g.floats(y.after), beforeInner: g.floats(y.beforeInner), afterDown: g.floats(y.afterDown),
-			keys: g.alloc(room), values: g.alloc(room),
+			keys: keys, values: values,
 		})
 	}
 	if g.last {
@@ -280,7 +280,11 @@ func (g *museCard) layer(l *museCardLayer, pos, n int) {
 func (g *museCard) attend(l *museCardLayer, pos, n int) {
 	c, s, d, half := g.m.c, g.s, g.m.c.HeadDim, btoi(!g.exact)
 	none, stride := cuda.Buf(0), 2*(c.Heads+c.KVHeads)*d
-	s.Launch(g.k["muse_heads"], cuda.Grid{X: c.Heads + c.KVHeads, Y: n, Block: d}, g.heads, l.keys, l.values, g.table, g.freq,
+	keys, values, table := l.keys, l.values, g.table
+	if l.window > 0 {
+		keys, values, table = g.short+keys, g.short+values, g.ring.table
+	}
+	s.Launch(g.k["muse_heads"], cuda.Grid{X: c.Heads + c.KVHeads, Y: n, Block: d}, g.heads, keys, values, table, g.freq,
 		none, none, c.Heads, c.Heads, c.KVHeads, d, pos, float32(c.Eps), float32(c.QueryScale), btoi(l.turns), half)
 	first, scale := 0, float32(1/math.Sqrt(float64(d)))
 	if l.window > 0 {
@@ -290,16 +294,16 @@ func (g *museCard) attend(l *museCardLayer, pos, n int) {
 	if !g.exact {
 		first = first / museStretch * museStretch // the same stretches in any batch
 		stretches := stretchesOf(pages - first)
-		s.Launch(g.k["muse_attend"], cuda.Grid{X: stretches, Y: (n + 3) / 4, Z: c.KVHeads, Block: 128}, g.heads, l.keys, l.values, g.table,
+		s.Launch(g.k["muse_attend"], cuda.Grid{X: stretches, Y: (n + 3) / 4, Z: c.KVHeads, Block: 128}, g.heads, keys, values, table,
 			g.parts, g.ends, c.Heads, c.KVHeads, d, stride, pos, n, first, l.window, 0, 0, scale)
 		s.Launch(g.k["muse_join"], cuda.Over(n*c.Heads*d, 256), g.parts, g.ends, g.heads, g.attn.f, stretches, c.Heads, d, stride, n)
 		return
 	}
 	first &^= 3 // as muse_softmax wants it
 	pages -= first
-	s.Launch(g.k["muse_scores"], cuda.Grid{X: pages, Y: n, Z: c.KVHeads, Block: 256}, g.heads, l.keys, g.table, g.scores,
+	s.Launch(g.k["muse_scores"], cuda.Grid{X: pages, Y: n, Z: c.KVHeads, Block: 256}, g.heads, keys, table, g.scores,
 		c.Heads, c.KVHeads, d, pos, first, l.window, scale)
 	s.Launch(g.k["muse_softmax"], cuda.Grid{X: n * c.Heads, Block: 256}, g.scores, pages*pageTokens)
-	s.Launch(g.k["muse_gather"], cuda.Grid{X: c.Heads, Y: n, Block: d}, g.scores, l.values, g.table, g.heads, g.attn.f,
+	s.Launch(g.k["muse_gather"], cuda.Grid{X: c.Heads, Y: n, Block: d}, g.scores, values, table, g.heads, g.attn.f,
 		c.Heads, c.KVHeads, d, pos, first, l.window, pages)
 }

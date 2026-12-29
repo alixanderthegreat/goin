@@ -144,17 +144,18 @@ func TestTalksPool(t *testing.T) {
 
 // TestTalksRandom runs many requests at once over a pool that is too small for them, and checks every answer.
 func TestTalksRandom(t *testing.T) {
-	for _, roams := range []bool{false, true} {
-		testTalksRandom(t, roams)
+	for _, reach := range []int{-1, 0, 100} {
+		testTalksRandom(t, reach)
 	}
 }
 
-func testTalksRandom(t *testing.T, roams bool) {
+// testTalksRandom has engines that go back as loose does with that reach, or only to marks if it is -1.
+func testTalksRandom(t *testing.T, reach int) {
 	const size, pool, count = 1000, 1700, 3
 	engines := newTapes(count, pool)
 	for i, e := range engines {
-		if roams {
-			engines[i] = loose{e.(*tape)}
+		if reach >= 0 {
+			engines[i] = &loose{tape: e.(*tape), reach: reach}
 		}
 	}
 	a, err := newTalks(engines, size, pool)

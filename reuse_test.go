@@ -83,20 +83,33 @@ func (e *tape) restore(k *mark) error {
 
 func (e *tape) reset() error { e.pos = 0; return nil }
 
-// loose is a tape that can go back to any token.
-type loose struct{ *tape }
-
-func (loose) anywhere() {}
-
-func (e loose) restore(k *mark) error {
-	if len(k.recent) > 0 {
-		return errors.New("a mark was used")
-	}
-	e.pos = k.pos
-	return nil
+// loose is a tape that can go back without a mark, but not further than reach from the furthest it was, unless reach is 0.
+type loose struct {
+	*tape
+	reach, low int
 }
 
-func (e loose) save() (*mark, error) { return &mark{pos: e.pos}, nil }
+func (e *loose) back(n int) bool { return n >= e.low }
+
+func (e *loose) feed(ctx context.Context, ids []int, want bool) ([]float32, int, error) {
+	x, n, err := e.tape.feed(ctx, ids, want)
+	if e.reach > 0 {
+		e.low = max(e.low, e.pos-e.reach)
+	}
+	return x, n, err
+}
+
+func (e *loose) restore(k *mark) error {
+	if !e.back(k.pos) {
+		if len(k.recent) != k.pos {
+			return errors.New("too far back without a mark")
+		}
+		e.low = k.pos
+	}
+	return e.tape.restore(k)
+}
+
+func (e *loose) reset() error { e.low = 0; return e.tape.reset() }
 
 // talkOf is a conversation with a pool to itself.
 func talkOf(t *testing.T, e engine, size int) *talk {
@@ -225,15 +238,18 @@ func fed(x []float32, _ int, err error) ([]float32, error) { return x, err }
 
 // TestTalkRandom compares every answer with a fresh engine's, over requests that part from the last anywhere.
 func TestTalkRandom(t *testing.T) {
-	marked, roaming := testTalkRandom(t, newTape()), testTalkRandom(t, loose{newTape()})
-	if marked == 0 || roaming <= marked {
-		t.Errorf("reused %d tokens with marks, and %d without the need for any", marked, roaming)
+	marked, some := testTalkRandom(t, newTape()), testTalkRandom(t, &loose{tape: newTape(), reach: 30})
+	roaming := testTalkRandom(t, &loose{tape: newTape()})
+	if marked == 0 || some <= marked || roaming <= some {
+		t.Errorf("reused %d tokens with marks, %d with some freedom, and %d without the need for any", marked, some, roaming)
 	}
 }
 
 func testTalkRandom(t *testing.T, e engine) (saved int) {
 	r := rand.New(rand.NewPCG(1, 2))
 	k := talkOf(t, e, 1<<16)
+	l, ok := e.(*loose)
+	free := ok && l.reach == 0
 	ids := upTo(20)
 	for i := range 3000 {
 		before := ids
@@ -246,7 +262,7 @@ func testTalkRandom(t *testing.T, e engine) (saved int) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if k.roams && i > 0 && reused < same(before, ids)-1 {
+		if free && i > 0 && reused < same(before, ids)-1 {
 			t.Fatalf("request %d: reused %d of %d", i, reused, same(before, ids))
 		}
 		saved += reused

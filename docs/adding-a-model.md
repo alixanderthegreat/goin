@@ -71,7 +71,7 @@ A conversation on the cards is an `engine` (`reuse.go`):
 | `place` | says which pages of the pool are the conversation's |
 | `show` | hands over the pictures in a prompt |
 
-If it can go back to any token without a mark, give it `anywhere()` as well. `pages.go` keeps the table of pages, and `pipe.go`
+If it can often go back without a mark, give it `back(n)` as well, which says whether it can to its first n tokens. `pages.go` keeps the table of pages, and `pipe.go`
 runs batches on all cards at once.
 
 Then add a case to `loadChat` in `start.go`, which picks the engine by the config's `model_type`. From there on callers can use it.

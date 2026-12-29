@@ -10,8 +10,11 @@ import (
 	"github.com/alixanderthegreat/goin/cuda"
 )
 
+// mustMuseCards gives cards whose rings are as short as they can be.
 func mustMuseCards(t *testing.T, m *muse, cards, layers []int, size, pool, rows int, exact bool) *museCards {
 	t.Helper()
+	defer func(was int) { museShort = was }(museShort)
+	museShort = 1
 	a, err := newMuseCards(m, cards, layers, size, pool, rows, exact)
 	if err != nil {
 		t.Fatal(err)

@@ -5,13 +5,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/alixanderthegreat/goin/cuda"
 )
 
-// museSeq is a sequence of Muse Glimmer on the cards. The model keeps nothing of a token but its keys and values, in pages of the
-// pool that all sequences share: so to go back is only to count fewer tokens. Its methods must be called one at a time.
+// museSeq is a sequence of Muse Glimmer on the cards. The model keeps nothing of a token but its keys and values: in pages of the pool
+// that all sequences share, and in the sequence's own rings (muse_ring.go). So to go back is only to count fewer tokens, unless a ring
+// has lost what is needed there. Its methods must be called one at a time.
 type museSeq struct {
 	*museCards
 	at      []int // where each card is in it: they differ while batches are under way
@@ -22,6 +24,7 @@ type museSeq struct {
 
 	start     int      // where the last check began
 	rowsAfter cuda.Buf // the logits after its rows, on the last card
+	marks     []*mark  // those whose windows are still only in the rings
 	learned   draftOwn // what the drafter knows of it
 	guesses   []int32  // and what it said last
 	gates     []float32
@@ -30,11 +33,13 @@ type museSeq struct {
 	pace
 }
 
-// museOwn is what a card holds of a sequence, but for the keys and values: a batch's x must outlive a layer, as another sequence
-// may have the card between two.
+// museOwn is what a card holds of a sequence outside the pool. A batch's x must outlive a layer, as another sequence may have the card
+// between two.
 type museOwn struct {
-	x    cuda.Buf
-	sums cuda.Buf // for the drafter, of what the layers so far made
+	x     cuda.Buf
+	sums  cuda.Buf // for the drafter, of what the layers so far made
+	short cuda.Buf // the rings
+	low   int      // the first token that they still have
 }
 
 // open makes a sequence. It has no pages of the pool yet.
@@ -53,7 +58,7 @@ func (a *museCards) open() (*museSeq, error) {
 	for i, g := range a.parts {
 		err := g.d.Do(func() error {
 			q.copies[i].at = g.alloc(len(q.table))
-			q.own[i] = museOwn{x: g.alloc(a.rows * c.Hidden)}
+			q.own[i] = museOwn{x: g.alloc(a.rows * c.Hidden), short: g.alloc(g.ring.bytes / 4)}
 			if a.draft != nil {
 				q.own[i].sums = g.alloc(a.rows * c.Hidden)
 			}
@@ -79,7 +84,7 @@ func (a *museCards) open() (*museSeq, error) {
 // use puts the sequence in place on a card: what that runs next is its.
 func (q *museSeq) use(i int) (err error) {
 	g := q.parts[i]
-	g.x = q.own[i].x
+	g.x, g.short = q.own[i].x, q.own[i].short
 	g.table, err = q.upload(i)
 	return err
 }
@@ -102,20 +107,35 @@ func (q *museSeq) look(ctx context.Context, ids []int) error {
 	})
 }
 
-func (q *museSeq) reset() error { return q.restore(&mark{}) }
+func (q *museSeq) reset() error {
+	for i := range q.own {
+		q.own[i].low = 0
+	}
+	return q.restore(&mark{})
+}
 
-func (q *museSeq) save() (*mark, error) { return &mark{pos: q.at[0]}, nil }
+func (q *museSeq) save() (*mark, error) {
+	k := &mark{pos: q.at[0]}
+	q.marks = append(q.marks, k)
+	return k, nil
+}
 
 func (q *museSeq) restore(k *mark) error {
+	if !q.back(k.pos) {
+		if k.state == nil {
+			return fmt.Errorf("token %d is too far back", k.pos)
+		}
+		if err := q.unspare(k); err != nil {
+			return err
+		}
+	}
+	q.marks = slices.DeleteFunc(q.marks, func(x *mark) bool { return x.pos > k.pos })
 	for i := range q.at {
 		q.at[i] = k.pos
 	}
 	q.learned.to = min(q.learned.to, k.pos)
 	return nil
 }
-
-// anywhere says that it can go back to any token, and not only to a mark.
-func (q *museSeq) anywhere() {}
 
 // step feeds one token. It gives the next token's logits if asked to, in a slice the next step reuses.
 func (q *museSeq) step(id int, want bool) ([]float32, error) {
@@ -139,6 +159,9 @@ func (q *museSeq) feed(ctx context.Context, ids []int, want bool) (logits []floa
 		}
 	}
 	if err := q.look(ctx, ids); err != nil {
+		return nil, 0, err
+	}
+	if err := q.spare(len(ids)); err != nil {
 		return nil, 0, err
 	}
 	alone := len(ids) == 1
@@ -188,6 +211,7 @@ func (q *museSeq) pass(i int, ids []int, rows int, after cuda.Buf, in, out []flo
 		if err := q.use(i); err != nil {
 			return err
 		}
+		q.wrote(i, q.at[i]+n)
 		s := g.s
 		s.Upload(g.x, in[:n*c.Hidden])
 		sums, some := q.own[i].sums, g.tapped

@@ -63,9 +63,13 @@ It has 52 layers, each attention with a gate and then a SwiGLU. Three in four lo
 everything. goin
 reads Meta's int4 weights as they are: a code of 4 bits each, and a scale and an offset for every 256.
 
-**Going back is free.** The model keeps nothing of a token but its keys and values. So a conversation can go back to any token without
-a mark, and a request reads only from the first token that differs. For that, all layers keep all keys and values, 53 KB a token,
-though most look back only a little.
+**Going back is mostly free.** The model keeps nothing of a token but its keys and values, 1 KB in each layer. So to go back is only to
+count fewer tokens, and a request reads only from the first token that differs.
+
+**A layer with a window keeps little more than the window** (`muse_ring.go`). The 13 layers that look at everything have their keys and
+values in the pool, 13 KB a token for all of them. For the other 39, each conversation has a ring of 8,192 tokens, 320 MB in all, in
+which a new token takes the place of the oldest. So a conversation can go back about 6,000 tokens for nothing. For further back there
+are marks: just before a mark's window is overwritten it is copied to the host, up to 80 MB, and going back to the mark puts it back.
 
 **A token gets the same bits whatever batch it is read in.** Its attention goes over fixed stretches of 1,024 tokens, each on its
 own, which are then put together in order. What limits a product of a few rows is only how fast the card reads the weights, if the
