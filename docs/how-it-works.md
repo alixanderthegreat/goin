@@ -218,7 +218,9 @@ GOIN_TEST_GPU=0 go test ./...   # with a card; it is GOIN_TEST_GPU, and without 
 - **Something in Muse Glimmer:** the tests on the real model are skipped unless `GOIN_TEST_MUSE` names its folder. `TestMuseReal`
   has it answer chats, and `tools/muse_check.py` compares every logit with the reference, a layer at a time. `TestDraftReal` expects the
   same replies with the drafter and without. `TestMuseTowerReal` does the pictures, with `tools/muse_vision_check.py`: the cosine
-  was 0.99999. Each says at its top what else it wants to be told.
+  was 0.99999. `TestMuseQuality` measures how far it is from the unquantized model, on the 417 conversations of Basalt's quality
+  suite: a mean KL divergence of 0.0932, and the same likeliest token at 90.6% of 322,164 places (2026-12-28; 11 minutes). Each
+  says at its top what else it wants to be told.
 - **Something about speed:** measure on text the server hasn't seen, and that isn't one file repeated. Repetition kept the table's
   pages in memory, and hid the largest cost of reading for a day.
 - **A kernel for the fast path:** measure quality, as above.
