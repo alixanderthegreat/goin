@@ -2,7 +2,7 @@
 //
 // trellis.go has the form: w = diag(out) * H * t * H * diag(in), with H the Hadamard transform of every 128 values. So a product is
 // three kernels: trellis_in makes H * diag(in) * x, trellis_mul multiplies by t, which it decodes as it goes, and trellis_out does the
-// rest. A block of trellis_mul makes 32 outputs. Each of its 4 warps takes a quarter of the inputs.
+// rest. A block of trellis_mul makes 32 outputs, and each of its 4 warps takes a quarter of the inputs; for many rows it makes 128.
 //
 // The inputs are f16, scaled by a power of two for each 128, so that the sum over 128 of them fits f16 too: the tensor cores add those
 // in f16, and the blocks of 128 are added in f32. The order is the same whatever batch a token is in, so it gets the same bits.
@@ -190,6 +190,95 @@ __device__ __forceinline__ void mul(const unsigned* __restrict__ codes, const ui
     }
 }
 
+// mul_wide is for many rows: a block makes 128 outputs for 64 of them, 32 a warp, and all its warps share the inputs it reads. Each
+// goes over all the inputs, and keeps what every quarter of them adds up to apart, as mul does with its warps: the same bits come out.
+template <int RATE, int PAIRS>
+__device__ __forceinline__ void mul_wide(const unsigned* __restrict__ codes, const uint4* __restrict__ x, const float* __restrict__ inv,
+                                         float* __restrict__ y, int outs, int cols, int rows, int rate, unsigned mult, unsigned first,
+                                         unsigned second) {
+    constexpr int EIGHTS = 8, ROWS = 8 * EIGHTS;
+    __shared__ uint4 tiles[2][WARPS][64], in[2][4][ROWS][2]; // half a block of 128 inputs each: 4 tiles
+    const int n = RATE ? RATE : rate, id = threadIdx.x, lane = id & 31, warp = id >> 5, band = blockIdx.x * WARPS + warp;
+    const int start = blockIdx.y * ROWS, blocks = cols / HAD, two = lane >> 2, four = lane & 3;
+    const Windows<PAIRS> windows(lane, n);
+    const uint4* __restrict__ from = (const uint4*)(codes + (long)band * (cols / 16) * n);
+    float sums[2][EIGHTS][4] = {}, total[2][EIGHTS][4] = {}; // in registers, as two blocks have to fit an SM's shared memory
+
+    auto copy = [](uint4* to, const uint4* src) {
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned)__cvta_generic_to_shared(to)), "l"(src));
+    };
+    auto fetch = [&](int stage, int half) {
+        if (lane < n) copy(&tiles[stage][warp][lane], from + (long)half * n + lane);
+        if ((!RATE || RATE > 32) && lane + 32 < n) copy(&tiles[stage][warp][lane + 32], from + (long)half * n + lane + 32);
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            const int row = min(start + (id >> 1), rows - 1);
+            copy(&in[stage][i][id >> 1][id & 1], x + ((long)(4 * half + i) * rows + row) * 2 + (id & 1));
+        }
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+    };
+    fetch(0, 0);
+    int stage = 0, quarter = 0;
+#pragma unroll 1
+    for (int b = 0; b < blocks; b++) {
+        unsigned part[2][EIGHTS][2] = {};
+#pragma unroll 1
+        for (int half = 0; half < 2; half++) {
+            if (!half || b + 1 < blocks) {
+                fetch(stage ^ 1, 2 * b + half + 1);
+                asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+            } else {
+                asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+            }
+            __syncthreads();
+            const unsigned* tile = (const unsigned*)tiles[stage][warp];
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                uint2 v[EIGHTS];
+#pragma unroll
+                for (int e = 0; e < EIGHTS; e++) v[e] = ((const uint2*)in[stage][i][8 * e + two])[four];
+#pragma unroll
+                for (int o = 0; o < 2; o++) {
+                    unsigned a[4];
+                    windows.read(tile + i * n + o * (n >> 1), mult, first, second, a);
+#pragma unroll
+                    for (int e = 0; e < EIGHTS; e++) mma(part[o][e], a, v[e]);
+                }
+            }
+            __syncthreads();
+            stage ^= 1;
+        }
+#pragma unroll
+        for (int e = 0; e < EIGHTS; e++) {
+            const float s0 = inv[(long)b * rows + min(start + 8 * e + 2 * four, rows - 1)];
+            const float s1 = inv[(long)b * rows + min(start + 8 * e + 2 * four + 1, rows - 1)];
+            fold(sums[0][e], part[0][e], s0, s1);
+            fold(sums[1][e], part[1][e], s0, s1);
+        }
+        // A quarter ends before block (quarter + 1) * blocks / WARPS. With fewer than 4 blocks some have none, and add nothing.
+        for (; quarter < WARPS && b + 1 >= (quarter + 1) * blocks / WARPS; quarter++) {
+#pragma unroll
+            for (int j = 0; j < 8 * EIGHTS; j++) {
+                float &t = total[j / (4 * EIGHTS)][j / 4 % EIGHTS][j % 4], &v = sums[j / (4 * EIGHTS)][j / 4 % EIGHTS][j % 4];
+                t += v;
+                v = 0.f;
+            }
+        }
+    }
+    y += (long)band * 32 + two;
+#pragma unroll
+    for (int e = 0; e < EIGHTS; e++) {
+#pragma unroll
+        for (int k = 0; k < 2; k++) {
+            const int row = start + 8 * e + 2 * four + k;
+            if (row >= rows) continue;
+            float* to = y + (long)row * outs;
+            to[0] = total[0][e][k], to[8] = total[0][e][k + 2];
+            to[16] = total[1][e][k], to[24] = total[1][e][k + 2];
+        }
+    }
+}
+
 extern "C" {
 
 // A block takes 128 values of one row: x is [rows][cols].
@@ -215,24 +304,28 @@ __global__ void __launch_bounds__(HAD) trellis_out(const float* __restrict__ x, 
                                                            int rows, int rate, unsigned mult, unsigned first, unsigned second) {           \
         mul<EIGHTS, RATE, PAIRS>(codes, x, inv, y, outs, cols, rows, rate, mult, first, second);                                            \
     }
-// For up to 8 rows, for up to 16, and for more, 32 to a block.
-#define MULS(RATE, PAIRS)                         \
-    MUL(trellis_mul8_##RATE, 1, RATE, PAIRS, 6)   \
-    MUL(trellis_mul16_##RATE, 2, RATE, PAIRS, 4)  \
-    MUL(trellis_mul32_##RATE, 4, RATE, PAIRS, 4)
+#define WIDE(NAME, RATE, PAIRS)                                                                                                             \
+    __global__ void __launch_bounds__(32 * WARPS, 2) NAME(const unsigned* __restrict__ codes, const uint4* __restrict__ x,                  \
+                                                          const float* __restrict__ inv, float* __restrict__ y, int outs, int cols,        \
+                                                          int rows, int rate, unsigned mult, unsigned first, unsigned second) {            \
+        mul_wide<RATE, PAIRS>(codes, x, inv, y, outs, cols, rows, rate, mult, first, second);                                               \
+    }
+// For up to 8 rows, for up to 16, and for more, 64 to a block.
+#define MULS(NAME, RATE, PAIRS)                  \
+    MUL(trellis_mul8_##NAME, 1, RATE, PAIRS, 6)  \
+    MUL(trellis_mul16_##NAME, 2, RATE, PAIRS, 4) \
+    WIDE(trellis_mul64_##NAME, RATE, PAIRS)
 
-MUL(trellis_mul8_low, 1, 0, 1, 6)
-MUL(trellis_mul16_low, 2, 0, 1, 4)
-MUL(trellis_mul32_low, 4, 0, 1, 4)
-MULS(44, 2)
-MULS(46, 2)
-MULS(48, 2)
-MULS(50, 2)
-MULS(52, 2)
-MULS(54, 2)
-MULS(56, 2)
-MULS(58, 2)
-MULS(60, 2)
-MULS(62, 2)
-MULS(64, 2)
+MULS(low, 0, 1)
+MULS(44, 44, 2)
+MULS(46, 46, 2)
+MULS(48, 48, 2)
+MULS(50, 50, 2)
+MULS(52, 52, 2)
+MULS(54, 54, 2)
+MULS(56, 56, 2)
+MULS(58, 58, 2)
+MULS(60, 60, 2)
+MULS(62, 62, 2)
+MULS(64, 64, 2)
 }

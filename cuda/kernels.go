@@ -69,7 +69,7 @@ func (d *Device) Muse() (map[string]Func, error) {
 func (d *Device) Trellis() (map[string]Func, error) {
 	names := []string{"trellis_in", "trellis_out"}
 	for _, rate := range []string{"low", "44", "46", "48", "50", "52", "54", "56", "58", "60", "62", "64"} {
-		for _, rows := range []string{"8", "16", "32"} {
+		for _, rows := range []string{"8", "16", "64"} {
 			names = append(names, "trellis_mul"+rows+"_"+rate)
 		}
 	}

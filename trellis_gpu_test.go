@@ -14,7 +14,7 @@ import (
 // the same to the bit in all of them.
 func TestTrellisMul(t *testing.T) {
 	index := card(t)
-	const rows, cols, most = 384, 1152, 70
+	const rows, cols, most = 384, 1152, 130
 	g := &board{}
 	if err := g.open(index, (*cuda.Device).Trellis, func() error { return nil }); err != nil {
 		t.Fatal(err)
@@ -52,7 +52,7 @@ func TestTrellisMul(t *testing.T) {
 		}
 		first := make([]float32, rows) // of the last row, which every batch ends with
 		worst := 0.0
-		for _, n := range []int{1, 2, 7, 8, 9, 16, 17, 32, 33, 64, 70} {
+		for _, n := range []int{1, 2, 7, 8, 9, 16, 17, 32, 33, 64, 65, 130} {
 			got := make([]float32, n*(rows+128))
 			if err := g.d.Do(func() error {
 				g.s.Upload(in, x[(most-n)*cols:])
