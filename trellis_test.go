@@ -265,3 +265,31 @@ func TestTrellisReal(t *testing.T) {
 		}
 	}
 }
+
+// TestTrellisMost holds the largest weights, which the cards scale by, to what the windows really stand for.
+func TestTrellisMost(t *testing.T) {
+	for i, c := range trellisCodes {
+		var most float32
+		for _, p := range pairsOf(trellisLeast + 2*i) {
+			most = max(most, p[0], -p[0], p[1], -p[1])
+		}
+		if most != c.most {
+			t.Errorf("rate %d: %v, not %v", trellisLeast+2*i, most, c.most)
+		}
+	}
+}
+
+// TestTrellisRounds expects the rounding of the cards to cost about 1% of a product at every rate.
+func TestTrellisRounds(t *testing.T) {
+	for rate := trellisLeast; rate <= trellisMost; rate += 2 {
+		m, x := madeTrellis(t, 256, 1024, rate)
+		v, want, got := newVec(1024), make([]float32, 256), make([]float32, 256)
+		copy(v.f, x)
+		m.mul(v, want)
+		m.t.rounds = true
+		m.mul(v, got)
+		if d := apart(got, want); !(d > 0.002 && d < 0.02) {
+			t.Errorf("rate %d: %.3g of its size away", rate, d)
+		}
+	}
+}

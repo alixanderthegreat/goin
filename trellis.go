@@ -22,6 +22,7 @@ type trellis struct {
 	rate    int
 	codes   []byte
 	in, out []byte // f16, one for each column and each row
+	rounds  bool   // whether products round t and what it takes to int8, as on the cards
 }
 
 const (
@@ -38,31 +39,32 @@ type trellisCode struct {
 	turn   int
 	first  uint32
 	second uint32
+	most   float32 // the largest weight
 }
 
 // trellisCodes has a code for each rate, and is pair1-w16-v1 of Basalt's stq_pair_cpu.cpp.
 var trellisCodes = [...]trellisCode{
-	{0x58F41BF3, 3, 0x8ED78C13, 0x8EEE8C03}, // 24
-	{0x58F41BF3, 3, 0x8ED78C13, 0x8EEE8C03},
-	{0x7AA2BE15, 3, 0x8ED78C13, 0x8ECE8C03},
-	{0x7B229E11, 3, 0x8ED78C13, 0x8ECE8C03},
-	{0x3B22BE15, 3, 0x8ED78C13, 0x8ECE8C03}, // 32
-	{0x46C63E17, 19, 0x8F9A8E6E, 0x8E258FFE},
-	{0x46C63E17, 19, 0x8F9A8E6E, 0x8E258FFE},
-	{0x46C63E17, 19, 0x8E6E8F9A, 0x8E258FFE},
-	{0x46C63E17, 19, 0x8F9A8E6E, 0x8E258FFE}, // 40
-	{0xF75D60FF, 19, 0x8E6E8F9A, 0x8E258FFE},
-	{0xF75D60FF, 19, 0x8E6E8F9A, 0x8E258FFE},
-	{0xF75D60FF, 19, 0x8E6E8F9A, 0x8E258FFE},
-	{0xF75D60FF, 19, 0x8E6E8F9A, 0x8E258FFE}, // 48
-	{0xF75D60FF, 19, 0x8E6E8F9A, 0x8E258FFE},
-	{0xF75D60FF, 19, 0x8E6E8F9A, 0x8E258FFE},
-	{0xF75D60FF, 19, 0x8E6E8F9A, 0x8E258FFE},
-	{0x82439F67, 19, 0x8E6E8F9A, 0x8E258FAE}, // 56
-	{0xE2C7FC0D, 19, 0x8F408FB0, 0x8F918F89},
-	{0xE2C7FC0D, 19, 0x8F408FA0, 0x8F118FC9},
-	{0xE2C7FC0D, 19, 0x8F408FA0, 0x8F118FC9},
-	{0xE2C7FC0D, 19, 0x8F408FA0, 0x8F118FC9}, // 64
+	{0x58F41BF3, 3, 0x8ED78C13, 0x8EEE8C03, 2.734375}, // 24
+	{0x58F41BF3, 3, 0x8ED78C13, 0x8EEE8C03, 2.734375},
+	{0x7AA2BE15, 3, 0x8ED78C13, 0x8ECE8C03, 2.728515625},
+	{0x7B229E11, 3, 0x8ED78C13, 0x8ECE8C03, 2.728515625},
+	{0x3B22BE15, 3, 0x8ED78C13, 0x8ECE8C03, 2.728515625}, // 32
+	{0x46C63E17, 19, 0x8F9A8E6E, 0x8E258FFE, 3.533203125},
+	{0x46C63E17, 19, 0x8F9A8E6E, 0x8E258FFE, 3.533203125},
+	{0x46C63E17, 19, 0x8E6E8F9A, 0x8E258FFE, 3.533203125},
+	{0x46C63E17, 19, 0x8F9A8E6E, 0x8E258FFE, 3.533203125}, // 40
+	{0xF75D60FF, 19, 0x8E6E8F9A, 0x8E258FFE, 3.53515625},
+	{0xF75D60FF, 19, 0x8E6E8F9A, 0x8E258FFE, 3.53515625},
+	{0xF75D60FF, 19, 0x8E6E8F9A, 0x8E258FFE, 3.53515625},
+	{0xF75D60FF, 19, 0x8E6E8F9A, 0x8E258FFE, 3.53515625}, // 48
+	{0xF75D60FF, 19, 0x8E6E8F9A, 0x8E258FFE, 3.53515625},
+	{0xF75D60FF, 19, 0x8E6E8F9A, 0x8E258FFE, 3.53515625},
+	{0xF75D60FF, 19, 0x8E6E8F9A, 0x8E258FFE, 3.53515625},
+	{0x82439F67, 19, 0x8E6E8F9A, 0x8E258FAE, 3.5078125}, // 56
+	{0xE2C7FC0D, 19, 0x8F408FB0, 0x8F918F89, 3.775390625},
+	{0xE2C7FC0D, 19, 0x8F408FA0, 0x8F118FC9, 3.71875},
+	{0xE2C7FC0D, 19, 0x8F408FA0, 0x8F118FC9, 3.71875},
+	{0xE2C7FC0D, 19, 0x8F408FA0, 0x8F118FC9, 3.71875}, // 64
 }
 
 func (c trellisCode) pair(window uint32) [2]float32 {
@@ -104,7 +106,7 @@ func newTrellis(rows, cols, rate int, data []byte) (mat, error) {
 	if len(data) != size+2*(rows+cols) {
 		return mat{}, fmt.Errorf("%d bytes for a trellis of %dx%d at rate %d", len(data), rows, cols, rate)
 	}
-	return mat{rows: rows, cols: cols, t: &trellis{rate, data[:size], data[size:][:2*cols], data[size+2*cols:]}}, nil
+	return mat{rows: rows, cols: cols, t: &trellis{rate, data[:size], data[size:][:2*cols], data[size+2*cols:], false}}, nil
 }
 
 // part is the rows from first on, in whole blocks.
@@ -113,7 +115,7 @@ func (t *trellis) part(first, n, cols int) *trellis {
 		panic("a trellis can only be cut between its blocks")
 	}
 	row := cols / 128 * t.rate
-	return &trellis{t.rate, t.codes[first*row:][:n*row], t.in, t.out[2*first:][:2*n]}
+	return &trellis{t.rate, t.codes[first*row:][:n*row], t.in, t.out[2*first:][:2*n], t.rounds}
 }
 
 // tile sets w[i][o] to the weight of input 16*col+i for output 16*band+o.
@@ -155,7 +157,24 @@ func (t *trellis) turned(x []float32) []float32 {
 		z[i] = v * fromF16(binary.LittleEndian.Uint16(t.in[2*i:]))
 	}
 	hadamard(z)
+	if t.rounds {
+		var most float32
+		for i, v := range z {
+			z[i] = fromF16(toF16(v)) // which they are in between
+			most = max(most, z[i], -z[i])
+		}
+		if most > 0 {
+			steps(z, 127/most)
+		}
+	}
 	return z
+}
+
+// steps rounds x to whole steps, of which there are so many to one.
+func steps(x []float32, many float32) {
+	for i, v := range x {
+		x[i] = float32(math.RoundToEven(float64(v*many))) / many
+	}
 }
 
 // mulBlock sets y to the block's 128 rows of the matrix times the x that z was turned from.
@@ -167,6 +186,9 @@ func (t *trellis) mulBlock(block int, z, y []float32) {
 		for col := range len(z) / trellisTile {
 			t.tile(block*trellisBlock/trellisTile+b, col, len(z), &w)
 			for i := range w {
+				if t.rounds {
+					steps(w[i][:], fromF16(toF16(4096*31.7/trellisCodes[(t.rate-trellisLeast)/2].most))/1024)
+				}
 				v := z[col*trellisTile+i]
 				for o := range out {
 					out[o] += w[i][o] * v
