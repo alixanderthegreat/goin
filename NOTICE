@@ -35,6 +35,11 @@ checkpoint, by Meta, Apache License 2.0, by tools/muse_text_fixtures.py, and hol
 dflash.go follows dflash/model.py of github.com/z-lab/dflash, Copyright (c) 2026 Z Lab, MIT License, which also made the answers in testdata/muse-draft
 (tools/dflash_fixtures.py).
 
+trellis.go reads the packs and the STQ-Trellis (PAIR1) weights of Basalt (github.com/jesdga95/basalt), Copyright (c) 2026 Jesús Gulfo, MIT
+License, and follows its reference, src/kernels/cpu/stq_pair_cpu.cpp, which also made the answers in trellis_test.go. The format and
+its codebook are sushi's (github.com/beamivalice/sushi), Copyright (c) 2026 Theinruj Toranavikrai and David Dalcu, and build on EXL3 of
+ExLlamaV3 (github.com/turboderp-org/exllamav3), Copyright (c) 2025 Turboderp, both MIT License; see LICENSE-basalt.
+
 chat.go and token.go follow encoding_qwen4.py and tokenization_qwen4.py of the Qwen4-35B-A3B checkpoint, by the Qwen Team,
 Apache License 2.0. testdata/text was made with them by tools/text_fixtures.py, and holds the first 3000 tokens of the
 checkpoint's vocabulary.

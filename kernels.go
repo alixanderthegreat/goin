@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"math"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 )
@@ -80,12 +81,14 @@ func (v *vec) quantize() {
 	}
 }
 
-// mat is a rows*cols matrix in one of four forms, normally a view of the mapped file.
+// mat is a rows*cols matrix in one of several forms, normally a view of the mapped file.
 type mat struct {
 	rows, cols int
 	q4         []byte
 	bf         []byte
 	f          []float32
+
+	t *trellis
 
 	f4, scales, offsets []byte
 	fine                bool // an f4 matrix's weights are not rounded to bf16, as on the cards
@@ -116,6 +119,8 @@ func (m *mat) f4Row(i int, dst []float32) {
 func (m *mat) part(first, n int) mat {
 	p := mat{rows: n, cols: m.cols, fine: m.fine}
 	switch {
+	case m.t != nil:
+		p.t = m.t.part(first, n, m.cols)
 	case m.q4 != nil:
 		p.q4 = m.q4[first*q4RowBytes(m.cols):][:n*q4RowBytes(m.cols)]
 	case m.f4 != nil:
@@ -131,6 +136,10 @@ func (m *mat) part(first, n int) mat {
 
 // row writes row i of m to dst as f32.
 func (m *mat) row(i int, dst []float32) {
+	if m.t != nil {
+		m.t.row(i, dst[:m.cols])
+		return
+	}
 	r := m.part(i, 1)
 	switch {
 	case r.q4 != nil:
@@ -319,6 +328,17 @@ type prod struct {
 // mulAll does several products in one parallel run, so the workers wake once for all of them.
 // The work is one line of weights, cut in equal pieces; a row goes with the piece its start is in.
 func mulAll(ps ...prod) {
+	ps = slices.DeleteFunc(slices.Clone(ps), func(p prod) bool {
+		if p.m.t == nil {
+			return false
+		}
+		z := p.m.t.turned(p.x.f)
+		par(p.m.rows/trellisBlock, func(b int) { p.m.t.mulBlock(b, z, p.y[b*trellisBlock:][:trellisBlock]) })
+		return true
+	})
+	if len(ps) == 0 {
+		return
+	}
 	total := 0
 	for _, p := range ps {
 		total += p.m.rows * p.m.cols
