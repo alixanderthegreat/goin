@@ -54,7 +54,31 @@ func (g *board) trellisRoom(rows, in, out int) trellisRoom {
 
 // trellisMul sets the outputs from first on, in rows of stride, to w times each of n rows of x.
 func (g *board) trellisMul(w *trellisMat, room *trellisRoom, x, y cuda.Buf, stride, first, n int) {
+	g.trellisIn(w, room, x, n)
+	g.trellisTimes(w, room, room.y, n)
+	g.trellisOut(w, room.y, y, stride, first, n)
+}
+
+// trellisGLU sets each of n rows of y to down * (silu(open * x) * (up * x)). between has room for the products with open and up.
+func (g *board) trellisGLU(open, up, down *trellisMat, room *trellisRoom, x, between, y cuda.Buf, n int) {
+	second := between + cuda.Buf(4*n*open.rows)
+	g.trellisIn(open, room, x, n)
+	g.trellisTimes(open, room, between, n)
+	g.trellisIn(up, room, x, n)
+	g.trellisTimes(up, room, second, n)
+	g.s.Launch(g.k["trellis_glu"], cuda.Grid{X: down.cols / trellisBlock, Y: n, Block: trellisBlock},
+		between, open.out, second, up.out, down.in, room.x, room.inv, down.cols, n)
+	g.trellisTimes(down, room, room.y, n)
+	g.trellisOut(down, room.y, y, down.rows, 0, n)
+}
+
+// trellisIn transforms n rows of inputs for w, into room.
+func (g *board) trellisIn(w *trellisMat, room *trellisRoom, x cuda.Buf, n int) {
 	g.s.Launch(g.k["trellis_in"], cuda.Grid{X: w.cols / trellisBlock, Y: n, Block: trellisBlock}, x, w.in, room.x, room.inv, w.cols, n)
+}
+
+// trellisTimes sets y to the trellis of w times what trellisIn left in room.
+func (g *board) trellisTimes(w *trellisMat, room *trellisRoom, y cuda.Buf, n int) {
 	g.s.Launch(g.k["trellis_bytes"], cuda.Grid{X: n, Block: 256}, room.x, room.inv, room.bytes, room.scale, w.cols, n)
 	i := 0
 	for i < len(trellisMuls)-1 && n > trellisMuls[i].rows {
@@ -63,6 +87,10 @@ func (g *board) trellisMul(w *trellisMat, room *trellisRoom, x, y cuda.Buf, stri
 	k, c := trellisMuls[i], codeOf(w.rate)
 	second := bits.RotateLeft32(c.second, 3-c.turn) // the kernels turn by 3; the two halves that add up may change places
 	g.s.Launch(w.mul[i], cuda.Grid{X: w.rows / k.outs, Y: (n + k.rows - 1) / k.rows, Block: 128},
-		w.codes, room.bytes, room.scale, room.y, w.rows, w.cols, n, w.rate, int(c.mult), int(c.first), int(second), c.most)
-	g.s.Launch(g.k["trellis_out"], cuda.Grid{X: w.rows / trellisBlock, Y: n, Block: trellisBlock}, room.y, w.out, y, w.rows, stride, first)
+		w.codes, room.bytes, room.scale, y, w.rows, w.cols, n, w.rate, int(c.mult), int(c.first), int(second), c.most)
+}
+
+// trellisOut transforms back what trellisTimes made, into the outputs from first on, in rows of stride.
+func (g *board) trellisOut(w *trellisMat, x, y cuda.Buf, stride, first, n int) {
+	g.s.Launch(g.k["trellis_out"], cuda.Grid{X: w.rows / trellisBlock, Y: n, Block: trellisBlock}, x, w.out, y, w.rows, stride, first)
 }

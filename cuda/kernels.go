@@ -68,7 +68,7 @@ func (d *Device) Muse() (map[string]Func, error) {
 
 // Trellis loads those that multiply with trellis weights.
 func (d *Device) Trellis() (map[string]Func, error) {
-	names := []string{"trellis_in", "trellis_bytes", "trellis_out"}
+	names := []string{"trellis_in", "trellis_bytes", "trellis_out", "trellis_glu"}
 	for _, rate := range []string{"low", "44", "46", "48", "50", "52", "54", "56", "58", "60", "62", "64"} {
 		for _, rows := range []string{"8", "16", "128"} {
 			names = append(names, "trellis_mul"+rows+"_"+rate)

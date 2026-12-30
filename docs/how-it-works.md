@@ -89,6 +89,12 @@ With `-trellis`, the layers come from one of Basalt's packs, with weights in **S
 - **Each matrix has a rate of its own**, from 1.5 to 4 bits. In the pack for 3.5 bits, attention has 4.
 - **The products are in int8** (`trellis_bytes`), on the tensor cores where there are many rows. That loses about 1% of a product, and is
   what makes prompts faster than with Meta's int4.
+- **A SwiGLU is one kernel between its products** (`trellis_glu`), as what it reads and writes on the way went through the card's memory
+  four times. Long prompts take 5% less time.
+
+Of a batch's 100 ms, 60 are `trellis_mul`, 17 attention, and the rest small kernels. What didn't make `trellis_mul` faster on an RTX 5060 Ti
+(2026-12-30): blocks of 256 outputs or of 256 rows, weights turned to int8 beforehand (the large matrices then no longer fit the card's
+cache), and batches of 512 tokens (2%) or 1,024 (slower).
 
 On a part of the conversations of `TestMuseQuality` (20,894 places), the mean KL divergence from the unquantized model is 0.0395, against 0.0932
 with Meta's int4, and the likeliest token is the same at 94.0%, against 90.8% (2026-12-29).

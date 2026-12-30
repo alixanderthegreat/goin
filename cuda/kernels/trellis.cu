@@ -2,8 +2,8 @@
 //
 // trellis.go has the form: w = diag(out) * H * t * H * diag(in), with H the Hadamard transform of every 128 values. So a product is
 // four kernels: trellis_in makes H * diag(in) * x, trellis_bytes turns that to int8, trellis_mul multiplies by t, which it decodes as it
-// goes, and trellis_out does the rest. A block of trellis_mul makes 32 outputs, and each of its 4 warps takes a quarter of the inputs; for
-// many rows it makes 128.
+// goes, and trellis_out does the rest. trellis_glu does what is between the products of a SwiGLU. A block of trellis_mul makes 32
+// outputs, and each of its 4 warps takes a quarter of the inputs; for many rows it makes 128.
 //
 // The products are in int8: t in 127 steps up to the most it can be, and a token's transformed inputs in 127 up to the largest of them.
 // That loses about 1% of a product. The sums are whole numbers, so a token gets the same bits whatever batch it is in.
@@ -313,6 +313,20 @@ __global__ void __launch_bounds__(HAD) trellis_out(const float* __restrict__ x, 
     __shared__ float shared[HAD];
     const int id = threadIdx.x, i = blockIdx.x * HAD + id;
     y[(long)blockIdx.y * stride + first + i] = hadamard(x[(long)blockIdx.y * outs + i], shared, id) * __half2float(out[i]);
+}
+
+// trellis_glu goes from the products of two matrices to the next one's input, for the 128 values of a block and one row: trellis_out for
+// both, silu(first) * second, and trellis_in. a and b are [rows][cols]. It gives the same bits as those one after the other, without a
+// trip through the card's memory between them.
+__global__ void __launch_bounds__(HAD) trellis_glu(const float* __restrict__ a, const __half* __restrict__ out_a, const float* __restrict__ b,
+                                                   const __half* __restrict__ out_b, const __half* __restrict__ in, __half* __restrict__ y,
+                                                   float* __restrict__ inv, int cols, int rows) {
+    __shared__ float shared[HAD], most[4];
+    const int id = threadIdx.x, i = blockIdx.x * HAD + id;
+    const long at = (long)blockIdx.y * cols + i;
+    const float gate = hadamard(a[at], shared, id) * __half2float(out_a[i]), v = hadamard(b[at], shared, id) * __half2float(out_b[i]);
+    const float x = gate / (1.f + expf(-gate)) * v; // as muse_glu
+    half_store(hadamard(x * __half2float(in[i]), shared, id), most, y, inv, blockIdx.x, blockIdx.y, rows, id);
 }
 
 #define MUL(NAME, SM, ...)                                                                                                                  \
