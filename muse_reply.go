@@ -97,6 +97,51 @@ func (r *museReply) allows(id int, spent, held bool) bool {
 	})
 }
 
+// only gives what allows takes in a head, or where no thought may follow. To ask allows for every token takes 50 ms.
+func (r *museReply) only(spent, held bool) (ids []int) {
+	if r.in == 0 && (spent || held) {
+		return []int{r.t.special[museStart]}
+	}
+	if r.in != 'h' {
+		return nil
+	}
+	if id := r.t.special[museMessage]; r.allows(id, spent, held) {
+		ids = append(ids, id)
+	}
+	names := []string{"user"}
+	if !spent {
+		names = append(names, "self")
+	}
+	if !held && len(r.names) > 0 {
+		names = append(append(names, "commentary"), r.names...)
+	}
+	head := r.head.String()
+	for _, start := range []string{" to=", "assistant to="} {
+		for _, name := range names {
+			space := strings.HasSuffix(name, ".*")
+			whole := start + strings.TrimSuffix(name, "*")
+			if rest, ok := strings.CutPrefix(whole, head); ok {
+				for n := 1; n <= len(rest); n++ {
+					if id, ok := r.t.ranks[rest[:n]]; ok {
+						ids = append(ids, id)
+					}
+				}
+			}
+			if !space || !strings.HasPrefix(head, whole) && !strings.HasPrefix(whole, head) {
+				continue
+			}
+			rest := whole[min(len(head), len(whole)):] // any function of a namespace may follow this
+			for id, piece := range r.t.pieces {
+				if more, ok := strings.CutPrefix(piece, rest); ok && more != "" && !strings.ContainsAny(more, " \r\n") {
+					ids = append(ids, id)
+				}
+			}
+		}
+	}
+	slices.Sort(ids)
+	return slices.Compact(ids)
+}
+
 func (r *museReply) calling() bool {
 	return r.in == 'b' && r.to != "self" && r.to != "commentary" && r.to != "user"
 }

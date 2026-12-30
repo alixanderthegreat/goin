@@ -520,6 +520,27 @@ func TestServeFailure(t *testing.T) {
 	}
 }
 
+// TestSamplerFirst expects the same tokens from the likeliest alone as from all logits.
+func TestSamplerFirst(t *testing.T) {
+	r := rand.New(rand.NewPCG(5, 6))
+	logits := make([]float32, 3000)
+	for i := range logits {
+		logits[i] = float32(math.Round(r.NormFloat64()*20) / 10)
+	}
+	for _, s := range []sampler{{}, {temperature: 1, topK: 64, topP: 0.95}, {temperature: 0.7, topK: 20, topP: 0.5}, {temperature: 2, topK: 64, topP: 1, minP: 0.3}} {
+		a, b := s, s
+		a.random, b.random = rand.New(rand.NewPCG(7, 8)), rand.New(rand.NewPCG(7, 8))
+		for range 200 {
+			if got, want := a.first(bestOf(logits, 90)), b.pick(logits, nil); got != want || !s.few() {
+				t.Fatalf("temperature %v, top %d: token %d, want %d", s.temperature, s.topK, got, want)
+			}
+		}
+	}
+	if (&sampler{temperature: 1}).few() || (&sampler{temperature: 1, topK: mostRanked + 1}).few() {
+		t.Error("a sampler of many tokens is said to need only a few")
+	}
+}
+
 // TestSampler compares how often tokens are drawn with their shares.
 func TestSampler(t *testing.T) {
 	r := rand.New(rand.NewPCG(1, 1))

@@ -22,6 +22,39 @@ type choice struct {
 	share float64
 }
 
+// few tells whether the mostRanked likeliest tokens are all that pick needs to see.
+func (s *sampler) few() bool { return s.temperature <= 0 || s.topK > 0 && s.topK <= mostRanked }
+
+// first is pick from the likeliest tokens, the first of them first, or -1 if there are none.
+func (s *sampler) first(all []scored) int {
+	if len(all) == 0 {
+		return -1
+	}
+	if s.temperature <= 0 {
+		return all[0].id
+	}
+	s.best = s.best[:0]
+	for _, x := range all[:min(len(all), s.topK)] {
+		s.best = append(s.best, choice{id: x.id, logit: x.logit})
+	}
+	return s.draw()
+}
+
+// among is pick from only a few tokens, in order, if there are any in only.
+func (s *sampler) among(logits []float32, only []int, allow func(id int) bool) int {
+	if only == nil {
+		return s.pick(logits, allow)
+	}
+	few := make([]float32, len(only))
+	for i, id := range only {
+		few[i] = logits[id]
+	}
+	if i := s.pick(few, nil); i >= 0 {
+		return only[i]
+	}
+	return -1
+}
+
 // pick gives a token that allow takes, or -1 if there is none. A nil allow takes them all.
 func (s *sampler) pick(logits []float32, allow func(id int) bool) int {
 	if allow == nil {
@@ -63,11 +96,15 @@ func (s *sampler) pick(logits []float32, allow func(id int) bool) int {
 			best = slices.Insert(best, at, c)
 		}
 	}
-	s.best = best
-	if len(best) == 0 {
+	if s.best = best; len(best) == 0 {
 		return -1
 	}
-	sum := 0.0
+	return s.draw()
+}
+
+// draw gives one of best, which are in order.
+func (s *sampler) draw() int {
+	best, sum := s.best, 0.0
 	for i := range best {
 		best[i].share = math.Exp(float64(best[i].logit-best[0].logit) / s.temperature)
 		sum += best[i].share

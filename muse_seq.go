@@ -24,6 +24,8 @@ type museSeq struct {
 
 	start     int      // where the last check began
 	rowsAfter cuda.Buf // the logits after its rows, on the last card
+	rowsBest  cuda.Buf // and the highest of each, as dflash_best gives them
+	ranked    []int32
 	marks     []*mark  // those whose windows are still only in the rings
 	learned   draftOwn // what the drafter knows of it
 	guesses   []int32  // and what it said last
@@ -51,6 +53,7 @@ func (a *museCards) open() (*museSeq, error) {
 	if a.draft != nil {
 		width *= 2
 		q.guesses, q.gates = make([]int32, a.checks*2*(1+draftRoom)), make([]float32, a.checks*a.draft.d.c.Draft.Rank)
+		q.ranked = make([]int32, a.checks*2*(1+draftRoom))
 	}
 	for range 2 * (n - 1) {
 		q.streams = append(q.streams, make([]float32, a.rows*width))
@@ -63,7 +66,7 @@ func (a *museCards) open() (*museSeq, error) {
 				q.own[i].sums = g.alloc(a.rows * c.Hidden)
 			}
 			if g.last && a.checks > 0 {
-				q.rowsAfter = g.alloc(a.checks * c.Vocab)
+				q.rowsAfter, q.rowsBest = g.alloc(a.checks*c.Vocab), g.alloc(a.checks*2*(1+draftRoom))
 			}
 			if g.last && a.draft != nil {
 				room := a.draft.ring * a.draft.d.c.KVHeads * a.draft.d.c.HeadDim / 2 // f16
@@ -205,6 +208,7 @@ func (q *museSeq) pass(i int, ids []int, rows int, after cuda.Buf, in, out []flo
 			rmsNorm(row, row, g.m.ones[:c.Hidden], c.Eps)
 		})
 	}
+	ranks := g.last && rows > 0 && after != 0 && q.draft != nil
 	g.line.lock(left)
 	defer g.line.unlock()
 	return g.d.Do(func() error {
@@ -237,6 +241,9 @@ func (q *museSeq) pass(i int, ids []int, rows int, after cuda.Buf, in, out []flo
 		}
 		if g.last && rows > 0 {
 			g.answer(n-rows, rows, cmp.Or(after, g.logits))
+			if ranks {
+				s.Launch(g.k["dflash_best"], cuda.Grid{X: rows, Block: 256}, after, q.rowsBest, c.Vocab, min(mostRanked, c.Vocab), draftRoom)
+			}
 		}
 		if g.last && g.draft != nil {
 			g.draft.learn(g, &q.learned, sums, q.at[i], n)
@@ -253,6 +260,8 @@ func (q *museSeq) pass(i int, ids []int, rows int, after cuda.Buf, in, out []flo
 				}
 			}
 			return cuda.Download(out[:n*c.Hidden], g.x)
+		case ranks:
+			return cuda.Download(q.ranked[:rows*2*(1+draftRoom)], q.rowsBest)
 		case rows > 0 && after == 0:
 			return cuda.Download(q.logits, g.logits)
 		}

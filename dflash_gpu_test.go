@@ -124,6 +124,41 @@ func TestDraftCard(t *testing.T) {
 	}
 }
 
+// TestRank has dflash_best find the likeliest of many tokens, some of them level.
+func TestRank(t *testing.T) {
+	g := &board{}
+	if err := g.open(card(t), (*cuda.Device).Draft, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	defer g.d.Close()
+	const rows, vocab = 5, 20000
+	r := rand.New(rand.NewPCG(3, 4))
+	logits, found := make([]float32, rows*vocab), make([]int32, rows*2*(1+draftRoom))
+	for i := range logits {
+		logits[i] = float32(math.Round(r.NormFloat64()*1000) / 100)
+	}
+	if err := g.d.Do(func() error {
+		x, y := g.alloc(len(logits)), g.alloc(len(found))
+		if g.err != nil {
+			return g.err
+		}
+		g.s.Upload(x, logits)
+		g.s.Launch(g.k["dflash_best"], cuda.Grid{X: rows, Block: 256}, x, y, vocab, mostRanked, draftRoom)
+		if err := g.s.Sync(); err != nil {
+			return err
+		}
+		return cuda.Download(found, y)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for i := range rows {
+		row := found[i*2*(1+draftRoom):]
+		if n := int(row[0]); n < mostRanked || n > draftRoom || !slices.Equal(rank(row)[:mostRanked], bestOf(logits[i*vocab:][:vocab], mostRanked)) {
+			t.Errorf("row %d: other tokens, of %d found", i, n)
+		}
+	}
+}
+
 // TestMuseCheck is TestCheck with Muse Glimmer, whose drafter guesses meanwhile.
 func TestMuseCheck(t *testing.T) {
 	index := card(t)

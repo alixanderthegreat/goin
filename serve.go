@@ -489,7 +489,7 @@ func (s *server) newReplier(q *order, a *answer, out *stream) *replier {
 func (p *replier) make(ctx context.Context, k *talk, logits []float32) error {
 	a := p.a
 	for {
-		id, err := p.pick(logits)
+		id, err := p.pick(k, logits)
 		if err != nil {
 			return err
 		}
@@ -504,7 +504,7 @@ func (p *replier) make(ctx context.Context, k *talk, logits []float32) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if logits, err = k.step(ctx, id); errors.Is(err, errFull) {
+		if logits, err = k.take(ctx, id); errors.Is(err, errFull) {
 			a.finish = "length"
 			return nil
 		} else if err != nil {
@@ -513,17 +513,32 @@ func (p *replier) make(ctx context.Context, k *talk, logits []float32) error {
 	}
 }
 
-// pick chooses the next token. A grammar is for the answer: the reasoning before it is free, but can't be the end.
-func (p *replier) pick(logits []float32) (int, error) {
+// pick chooses the next token, by logits or, if there are none, by what k has of them. A grammar is for the answer: the reasoning before it is free, but can't be the end.
+func (p *replier) pick(k *talk, logits []float32) (int, error) {
 	spent := p.a.thought >= p.q.think
 	var allow func(id int) bool // any, which saves asking for each
+	var only []int
 	switch {
 	case p.held != nil && p.r.answering():
 		allow = p.held.allows
 	case p.held != nil || !p.r.answering() && !p.r.reasoning():
-		allow = func(id int) bool { return p.r.allows(id, spent, p.held != nil) }
+		if only = p.r.only(spent, p.held != nil); only == nil {
+			allow = func(id int) bool { return p.r.allows(id, spent, p.held != nil) }
+		}
 	}
-	id := p.q.sampler.pick(logits, allow)
+	id := -1
+	if logits == nil && only == nil && allow == nil && p.q.sampler.few() {
+		id = p.q.sampler.first(k.best())
+	}
+	if id < 0 {
+		if logits == nil {
+			var err error
+			if logits, err = k.answer(); err != nil {
+				return 0, err
+			}
+		}
+		id = p.q.sampler.among(logits, only, allow)
+	}
 	if p.held != nil && p.held.m.err != nil {
 		return 0, badRequest("grammar: %v", p.held.m.err)
 	}
