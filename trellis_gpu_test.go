@@ -1,10 +1,12 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"math/rand/v2"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/alixanderthegreat/goin/cuda"
@@ -75,6 +77,58 @@ func TestTrellisMul(t *testing.T) {
 		if !(worst < 1e-5) {
 			t.Errorf("rate %d: a row is %.3g of its size away", rate, worst)
 		}
+	}
+}
+
+// TestTrellisGLU expects trellisGLU to give the bits of the three products and the SwiGLU one after the other.
+func TestTrellisGLU(t *testing.T) {
+	index := card(t)
+	const hidden, inner, most = 256, 640, 130
+	g := &board{}
+	if err := g.open(index, (*cuda.Device).MuseTrellis, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	defer g.d.Close()
+	open, _ := madeTrellis(t, inner, hidden, 54)
+	up, _ := madeTrellis(t, inner, hidden, 40)
+	down, _ := madeTrellis(t, hidden, inner, 60)
+	r := rand.New(rand.NewPCG(7, 8))
+	x := make([]float32, most*hidden)
+	for i := range x {
+		x[i] = float32(r.NormFloat64()) * float32(1+i/hidden%5)
+	}
+	if err := g.d.Do(func() error {
+		var w []trellisMat
+		for _, m := range []mat{open, up, down} {
+			w = append(w, g.trellises([]mat{m})...)
+		}
+		room := g.trellisRoom(most, inner, inner)
+		in, pairs, gated, out := g.alloc(most*hidden), g.alloc(2*most*inner), g.alloc(most*inner), g.alloc(most*hidden)
+		if g.err != nil {
+			return g.err
+		}
+		g.s.Upload(in, x)
+		for _, n := range []int{1, 7, 16, 17, 128, most} {
+			want, got := make([]float32, n*hidden), make([]float32, n*hidden)
+			g.trellisMul(&w[0], &room, in, pairs, 2*inner, 0, n)
+			g.trellisMul(&w[1], &room, in, pairs, 2*inner, inner, n)
+			g.s.Launch(g.k["muse_glu"], cuda.Over(n*inner, 256), pairs, gated, inner, n)
+			g.trellisMul(&w[2], &room, gated, out, hidden, 0, n)
+			if err := errors.Join(g.s.Sync(), cuda.Download(want, out)); err != nil {
+				return err
+			}
+			g.s.Clear(out, n*hidden)
+			g.trellisGLU(&w[0], &w[1], &w[2], &room, in, pairs, out, n)
+			if err := errors.Join(g.s.Sync(), cuda.Download(got, out)); err != nil {
+				return err
+			}
+			if !slices.Equal(got, want) || want[0] == 0 {
+				t.Errorf("%d rows come out another", n)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }
 

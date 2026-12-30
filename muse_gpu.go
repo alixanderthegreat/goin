@@ -270,9 +270,13 @@ func (g *museCard) layer(l *museCardLayer, pos, n int) {
 	g.normed(g.out, l.after, g.x, c.PostEps, true, n)
 
 	g.normed(g.x, l.beforeInner, g.in.f, c.Eps, false, n)
-	g.times(&l.pair, g.in, g.pairs, n)
-	g.s.Launch(g.k["muse_glu"], cuda.Over(n*c.Inner, 256), g.pairs, g.inner.f, c.Inner, n)
-	g.times(&l.down, g.inner, g.out, n)
+	if pair, down := l.pair.trellises, l.down.trellises; len(pair) == 2 && len(down) == 1 {
+		g.trellisGLU(&pair[0], &pair[1], &down[0], &g.room, g.in.f, g.pairs, g.out, n)
+	} else {
+		g.times(&l.pair, g.in, g.pairs, n)
+		g.s.Launch(g.k["muse_glu"], cuda.Over(n*c.Inner, 256), g.pairs, g.inner.f, c.Inner, n)
+		g.times(&l.down, g.inner, g.out, n)
+	}
 	g.normed(g.out, l.afterDown, g.x, c.PostEps, true, n)
 }
 
