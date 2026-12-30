@@ -1,11 +1,13 @@
 package main
 
 import (
+	"errors"
 	"math"
 	"math/rand/v2"
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/alixanderthegreat/goin/cuda"
 )
@@ -155,6 +157,64 @@ func TestRank(t *testing.T) {
 		row := found[i*2*(1+draftRoom):]
 		if n := int(row[0]); n < mostRanked || n > draftRoom || !slices.Equal(rank(row)[:mostRanked], bestOf(logits[i*vocab:][:vocab], mostRanked)) {
 			t.Errorf("row %d: other tokens, of %d found", i, n)
+		}
+	}
+}
+
+// TestFew compares few with sums on the CPU, in the drafter's sizes, and logs its time beside gemm's.
+func TestFew(t *testing.T) {
+	g := &board{}
+	if err := g.open(card(t), (*cuda.Device).Draft, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	defer g.d.Close()
+	r := rand.New(rand.NewPCG(5, 6))
+	random := func(n int) []float32 {
+		x := make([]float32, n)
+		for i := range x {
+			x[i] = fromF16(toF16(float32(r.NormFloat64())))
+		}
+		return x
+	}
+	const in, most = 6656, 16
+	for _, outs := range []int{1664, 256} {
+		w, x := random(outs*in), random(most*in)
+		if err := g.d.Do(func() error {
+			m, a, b := halfMat{out: outs, in: in, w: g.halves(w)}, g.floats(x), g.alloc(most*outs)
+			if g.err != nil {
+				return g.err
+			}
+			for _, rows := range []int{1, 15, most} {
+				g.few(&m, a, b, rows)
+				got := make([]float32, rows*outs)
+				if err := errors.Join(g.s.Sync(), cuda.Download(got, b)); err != nil {
+					return err
+				}
+				worst := 0.0
+				for i, v := range got {
+					want := 0.0
+					for j, u := range w[i%outs*in:][:in] {
+						want += float64(u) * float64(x[i/outs*in+j])
+					}
+					worst = max(worst, math.Abs(want-float64(v)))
+				}
+				if !(worst < 1e-3) {
+					t.Errorf("%d outputs, %d rows: %.3g away", outs, rows, worst)
+				}
+			}
+			for name, run := range map[string]func(){"few": func() { g.few(&m, a, b, most) }, "gemm": func() { g.gemm(&m, a, b, most, false) }} {
+				begin := time.Now()
+				for range 200 {
+					run()
+				}
+				if err := g.s.Sync(); err != nil {
+					return err
+				}
+				t.Logf("%d outputs: %s takes %v", outs, name, time.Since(begin)/200)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
 		}
 	}
 }

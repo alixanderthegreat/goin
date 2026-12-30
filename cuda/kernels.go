@@ -90,7 +90,7 @@ func (d *Device) MuseTrellis() (map[string]Func, error) {
 
 // Draft loads what a drafter needs besides.
 func (d *Device) Draft() (map[string]Func, error) {
-	return d.some(map[string][]string{"dflash": {"dflash_add", "dflash_mix", "dflash_best"}, "gemm_f16_tc80": {"gemm_f16f32_tc80"}})
+	return d.some(map[string][]string{"dflash": {"dflash_add", "dflash_mix", "dflash_best", "dflash_few"}, "gemm_f16_tc80": {"gemm_f16f32_tc80"}})
 }
 
 // Vision loads the kernels of the picture tower, which need the tensor cores too.
