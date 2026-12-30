@@ -146,7 +146,7 @@ func (t *tokenizer) musePrompt(c *chat, date string) (ids []int, system int, err
 			system = len(p.ids)
 		}
 		more := i+1 < len(rest) && rest[i+1].Role == rest[i].Role
-		if err := p.message(&rest[i], c.Messages, more); err != nil {
+		if err := p.message(&rest[i], rest[:i], more); err != nil {
 			return nil, 0, fmt.Errorf("message %d: %w", len(c.Messages)-len(rest)+i, err)
 		}
 	}
@@ -160,8 +160,8 @@ func (t *tokenizer) musePrompt(c *chat, date string) (ids []int, system int, err
 
 func bySystem(m *message) bool { return m.Role == "system" || m.Role == "developer" }
 
-// message writes one message. more tells whether the next is by the same speaker.
-func (p *musePrompter) message(m *message, all []message, more bool) error {
+// message writes one message, which comes after those of before. more tells whether the next is by the same speaker.
+func (p *musePrompter) message(m *message, before []message, more bool) error {
 	content, err := parts(m.Content, p.eyes)
 	if err != nil {
 		return err
@@ -175,7 +175,7 @@ func (p *musePrompter) message(m *message, all []message, more bool) error {
 		name := m.Name
 		if name == "" {
 			name = m.CallID
-			for _, x := range all {
+			for _, x := range before { // the last call with the id: some callers use one again
 				for _, call := range x.Calls {
 					if m.CallID != "" && call.ID == m.CallID {
 						name = call.Function.Name
