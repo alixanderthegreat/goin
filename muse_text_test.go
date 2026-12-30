@@ -187,8 +187,8 @@ func TestMuseRoundTrip(t *testing.T) {
 // that goes on begins with the same tokens.
 func TestMuseToolIDTwice(t *testing.T) {
 	k := mustMuseTokenizer(t, museText)
-	turn := func(name string) string {
-		return `,{"role":"assistant","tool_calls":[{"id":"1","type":"function","function":{"name":"` + name + `","arguments":"{}"}}]},{"role":"tool","tool_call_id":"1","content":"x"}`
+	turn := func(name, id string) string {
+		return `,{"role":"assistant","tool_calls":[{"id":"` + id + `","type":"function","function":{"name":"` + name + `","arguments":"{}"}}]},{"role":"tool","tool_call_id":"` + id + `","content":"x"}`
 	}
 	prompt := func(messages string) string {
 		var c chat
@@ -201,11 +201,12 @@ func TestMuseToolIDTwice(t *testing.T) {
 		}
 		return fmt.Sprint(ids[:len(ids)-1]) // without the start of the reply
 	}
-	one := strings.TrimSuffix(prompt(turn("read")), "]")
-	if two := prompt(turn("read") + turn("write")); !strings.HasPrefix(two, one[:strings.LastIndex(one, " ")]) {
+	one := strings.TrimSuffix(prompt(turn("read", "1")), "]")
+	two := prompt(turn("read", "1") + turn("write", "1"))
+	if !strings.HasPrefix(two, one[:strings.LastIndex(one, " ")]) {
 		t.Errorf("a later call changed what came before it:\n%s\n%s", one, two)
 	}
-	if prompt(turn("read")+turn("write")) == prompt(turn("read")+turn("read")) {
-		t.Error("the second answer doesn't have its own call's name")
+	if two != prompt(turn("read", "1")+turn("write", "2")) {
+		t.Error("the answers don't have the names they have with an id each")
 	}
 }
