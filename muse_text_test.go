@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -179,5 +180,32 @@ func TestMuseRoundTrip(t *testing.T) {
 	}
 	if want := slices.Concat(before, made); len(after) < len(want) || !slices.Equal(after[:len(want)], want) {
 		t.Errorf("the history isn't what the model wrote:\n got %v\nwant %v", after, want)
+	}
+}
+
+// TestMuseToolIDTwice expects a tool's answer to keep the name of the call before it when a later call has the same id, so that a chat
+// that goes on begins with the same tokens.
+func TestMuseToolIDTwice(t *testing.T) {
+	k := mustMuseTokenizer(t, museText)
+	turn := func(name string) string {
+		return `,{"role":"assistant","tool_calls":[{"id":"1","type":"function","function":{"name":"` + name + `","arguments":"{}"}}]},{"role":"tool","tool_call_id":"1","content":"x"}`
+	}
+	prompt := func(messages string) string {
+		var c chat
+		if err := json.Unmarshal([]byte(`{"messages":[{"role":"user","content":"Go"}`+messages+`]}`), &c); err != nil {
+			t.Fatal(err)
+		}
+		ids, _, err := k.musePrompt(&c, "2026-12-24")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fmt.Sprint(ids[:len(ids)-1]) // without the start of the reply
+	}
+	one := strings.TrimSuffix(prompt(turn("read")), "]")
+	if two := prompt(turn("read") + turn("write")); !strings.HasPrefix(two, one[:strings.LastIndex(one, " ")]) {
+		t.Errorf("a later call changed what came before it:\n%s\n%s", one, two)
+	}
+	if prompt(turn("read")+turn("write")) == prompt(turn("read")+turn("read")) {
+		t.Error("the second answer doesn't have its own call's name")
 	}
 }
