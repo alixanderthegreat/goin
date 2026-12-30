@@ -41,8 +41,8 @@ type talk struct {
 
 	drafts int // how many tokens to guess at most, if the engine is a checker
 	copier copier
-	ahead  []int // the guesses the engine has taken, which come after ids if they are right
-	row    int   // which of its last check's tokens is the end of ids
+	ahead  fork  // the tokens of the engine's last check
+	path   []int // which of them are the end of ids, or none if there was no check since
 	tried  int   // the guesses since the last read, and how many were right
 	right  int
 
@@ -118,10 +118,12 @@ func (t *talk) take(ctx context.Context, id int) ([]float32, error) {
 	if t.lost {
 		return nil, errors.New("the conversation was lost to an earlier error")
 	}
-	if len(t.ahead) > 0 && t.ahead[0] == id { // a guess was right
-		t.ids, t.ahead, t.row = append(t.ids, id), t.ahead[1:], t.row+1
-		t.right++
-		return nil, nil
+	if len(t.path) > 0 {
+		if next := t.ahead.next(t.row(), id); next > 0 { // a guess was right
+			t.ids, t.path = append(t.ids, id), append(t.path, next)
+			t.right++
+			return nil, nil
+		}
 	}
 	if err := t.settle(); err != nil {
 		return nil, err
@@ -138,13 +140,14 @@ func (t *talk) take(ctx context.Context, id int) ([]float32, error) {
 			t.lost = true
 			return nil, err
 		}
-		if len(guess) > 0 {
-			n, err := e.check(append([]int{id}, guess...))
+		if len(guess.ids) > 1 {
+			n, err := e.check(guess)
 			if err != nil {
 				t.lost = true
 				return nil, err
 			}
-			t.ahead, t.row = guess[:n-1], 0
+			guess.cut(n)
+			t.ahead, t.path = guess, append(t.path[:0], 0)
 			t.tried += n - 1
 			return nil, nil
 		}
@@ -153,42 +156,45 @@ func (t *talk) take(ctx context.Context, id int) ([]float32, error) {
 	return t.feed(context.Background(), []int{id}, true)
 }
 
-// guess gives what may come after id, the last of ids: a copy if much is the same, or else what the model expects.
-func (t *talk) guess(e checker, id int) ([]int, error) {
-	guess := t.copier.next(t.ids, t.drafts)
-	if len(guess) >= sureCopy {
-		return guess, nil
+// row is which token of the last check is the end of ids.
+func (t *talk) row() int { return t.path[len(t.path)-1] }
+
+// guess gives id, the last of ids, and what may come after it: a copy if much is the same, or else what the model expects.
+func (t *talk) guess(e checker, id int) (fork, error) {
+	copied := t.copier.next(t.ids, t.drafts)
+	if len(copied) < sureCopy {
+		if own, err := e.guess(id, t.drafts); err != nil || len(own.ids) > 1 {
+			return own, err
+		}
 	}
-	own, err := e.guess(id, t.drafts)
-	if err != nil || len(own) > 0 {
-		return own, err
-	}
-	return guess, nil
+	return fork{ids: append([]int{id}, copied...)}, nil
 }
 
 // best gives the likeliest tokens after ids, from the last check, or nil if the engine doesn't know them.
 func (t *talk) best() []scored {
 	if e, ok := t.e.(ranker); ok {
-		return e.best(t.row)
+		return e.best(t.row())
 	}
 	return nil
 }
 
 // answer gives the logits at the end of ids, from the last check.
 func (t *talk) answer() ([]float32, error) {
-	logits, err := t.e.(checker).after(t.row)
+	logits, err := t.e.(checker).after(t.row())
 	t.lost = err != nil
 	return logits, err
 }
 
 // settle has the engine take back the guesses that weren't asked for.
 func (t *talk) settle() error {
-	if t.lost || len(t.ahead) == 0 {
+	if t.lost || len(t.path) == 0 {
 		return nil
 	}
-	t.ahead = nil
-	err := t.e.(checker).keep(t.row + 1)
-	t.lost = err != nil
+	var err error
+	if len(t.path) < len(t.ahead.ids) {
+		err = t.e.(checker).keep(t.path)
+	}
+	t.path, t.lost = t.path[:0], err != nil
 	return err
 }
 
@@ -260,7 +266,7 @@ func (t *talk) cut(n int) {
 	}
 	n = t.markBefore(n)
 	t.marks = slices.DeleteFunc(t.marks, func(k *mark) bool { return k.pos > n })
-	t.ids, t.moved, t.ahead = t.ids[:n], true, nil
+	t.ids, t.moved, t.path = t.ids[:n], true, t.path[:0]
 }
 
 func (t *talk) feed(ctx context.Context, ids []int, want bool) ([]float32, error) {

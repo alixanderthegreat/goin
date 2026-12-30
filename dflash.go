@@ -336,8 +336,8 @@ func (d *drafter) states(id int, embed *mat) [][]float32 {
 	return x[1:]
 }
 
-// path chooses the tokens that follow id: for each place the one of the drafter's best that has the highest logit and follows the
-// one before it best. gates has the selector's view of each place.
+// path is the one line that the drafter's authors choose: for each place the one of the drafter's best that has the highest logit and
+// follows the one before it best. The replies use fork instead.
 func (d *drafter) path(id int, best [][]scored, gates [][]float32) []int {
 	rank := d.c.Draft.Rank
 	a, b, path := make([]float32, rank), make([]float32, rank), []int{}
@@ -355,6 +355,53 @@ func (d *drafter) path(id int, best [][]scored, gates [][]float32) []int {
 	}
 	return path
 }
+
+// fork chooses up to most tokens that may follow id, in lines that part where the drafter isn't sure: always the likeliest of those
+// that come right after one chosen before.
+func (d *drafter) fork(id int, best [][]scored, gates [][]float32, most int) fork {
+	type leaf struct {
+		id, on, depth int
+		chance        float64 // of all its line, as a logarithm
+	}
+	rank := d.c.Draft.Rank
+	a, then := make([]float32, rank), make([][]float32, len(best))
+	f, at, open := fork{ids: []int{id}, on: []int{-1}}, leaf{id: id}, []leaf(nil)
+	for {
+		if t := at.depth; t < len(best) {
+			if then[t] == nil {
+				then[t] = make([]float32, len(best[t])*rank)
+				for i, x := range best[t] {
+					d.then.row(x.id, then[t][i*rank:][:rank])
+				}
+			}
+			d.before.row(at.id, a)
+			mul(a, a, gates[t], 1)
+			scores := make([]float32, len(best[t]))
+			for i, x := range best[t] {
+				scores[i] = draftTrust * (x.logit + dot(a, then[t][i*rank:][:rank]))
+			}
+			softmax(scores)
+			for i, x := range scores {
+				open = append(open, leaf{best[t][i].id, len(f.ids) - 1, t + 1, at.chance + math.Log(float64(x))})
+			}
+		}
+		if len(f.ids) > most || len(open) == 0 {
+			return f
+		}
+		next := 0
+		for i, x := range open {
+			if x.chance > open[next].chance {
+				next = i
+			}
+		}
+		at = open[next]
+		open = slices.Delete(open, next, next+1)
+		f.ids, f.on = append(f.ids, at.id), append(f.on, at.on)
+	}
+}
+
+// draftTrust is how far to believe the drafter's own chances, which are too high: of real replies this kept the most.
+const draftTrust = 0.6
 
 // scored is a token with its logit.
 type scored struct {

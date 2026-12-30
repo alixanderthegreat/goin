@@ -46,6 +46,7 @@ type museCard struct {
 	last              bool        // whether it has the head
 
 	draft  *draftCards // nil without a drafter
+	forks  cuda.Buf    // of the check under way
 	tapped bool        // whether a card before has layers that the drafter reads
 }
 
@@ -260,12 +261,12 @@ func (g *museCard) normed(x, w, y cuda.Buf, eps float64, add bool, n int) {
 	g.s.Launch(g.k["muse_norm"], cuda.Grid{X: n, Block: 256}, x, w, y, g.m.c.Hidden, float32(eps), btoi(add))
 }
 
-// layer runs one layer for the n tokens from pos on.
-func (g *museCard) layer(l *museCardLayer, pos, n int) {
+// layer runs one layer for the n tokens from pos on, or those of a fork, if forks has the rows that each sees.
+func (g *museCard) layer(l *museCardLayer, pos, n int, forks cuda.Buf) {
 	c := g.m.c
 	g.normed(g.x, l.before, g.in.f, c.Eps, false, n)
 	g.times(&l.in, g.in, g.heads, n)
-	g.attend(l, pos, n)
+	g.attend(l, pos, n, forks)
 	g.times(&l.out, g.attn, g.out, n)
 	g.normed(g.out, l.after, g.x, c.PostEps, true, n)
 
@@ -280,16 +281,21 @@ func (g *museCard) layer(l *museCardLayer, pos, n int) {
 	g.normed(g.out, l.afterDown, g.x, c.PostEps, true, n)
 }
 
+// cache gives where a layer keeps keys and values, for the sequence that the card is at.
+func (g *museCard) cache(l *museCardLayer) (keys, values, table cuda.Buf) {
+	if l.window > 0 {
+		return g.short + l.keys, g.short + l.values, g.ring.table
+	}
+	return l.keys, l.values, g.table
+}
+
 // attend sets attn to what the tokens' queries find, times their gates.
-func (g *museCard) attend(l *museCardLayer, pos, n int) {
+func (g *museCard) attend(l *museCardLayer, pos, n int, forks cuda.Buf) {
 	c, s, d, half := g.m.c, g.s, g.m.c.HeadDim, btoi(!g.exact)
 	none, stride := cuda.Buf(0), 2*(c.Heads+c.KVHeads)*d
-	keys, values, table := l.keys, l.values, g.table
-	if l.window > 0 {
-		keys, values, table = g.short+keys, g.short+values, g.ring.table
-	}
+	keys, values, table := g.cache(l)
 	s.Launch(g.k["muse_heads"], cuda.Grid{X: c.Heads + c.KVHeads, Y: n, Block: d}, g.heads, keys, values, table, g.freq,
-		none, none, c.Heads, c.Heads, c.KVHeads, d, pos, float32(c.Eps), float32(c.QueryScale), btoi(l.turns), half)
+		none, none, c.Heads, c.Heads, c.KVHeads, d, pos, float32(c.Eps), float32(c.QueryScale), btoi(l.turns), half, forks)
 	first, scale := 0, float32(1/math.Sqrt(float64(d)))
 	if l.window > 0 {
 		first = max(0, pos-l.window+1) / pageTokens
@@ -298,8 +304,13 @@ func (g *museCard) attend(l *museCardLayer, pos, n int) {
 	if !g.exact {
 		first = first / museStretch * museStretch // the same stretches in any batch
 		stretches := stretchesOf(pages - first)
-		s.Launch(g.k["muse_attend"], cuda.Grid{X: stretches, Y: (n + 3) / 4, Z: c.KVHeads, Block: 128}, g.heads, keys, values, table,
-			g.parts, g.ends, c.Heads, c.KVHeads, d, stride, pos, n, first, l.window, 0, 0, scale)
+		grid := cuda.Grid{X: stretches, Y: (n + 3) / 4, Z: c.KVHeads, Block: 128}
+		args := []any{g.heads, keys, values, table, g.parts, g.ends, c.Heads, c.KVHeads, d, stride, pos, n, first, l.window, 0, 0, scale}
+		if forks == 0 {
+			s.Launch(g.k["muse_attend"], grid, args...)
+		} else {
+			s.Launch(g.k["muse_attend_forks"], grid, append(args, forks)...)
+		}
 		s.Launch(g.k["muse_join"], cuda.Over(n*c.Heads*d, 256), g.parts, g.ends, g.heads, g.attn.f, stretches, c.Heads, d, stride, n)
 		return
 	}

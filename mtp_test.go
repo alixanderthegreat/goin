@@ -67,10 +67,10 @@ func TestGuess(t *testing.T) {
 		same, n, done := 0, 0, 0
 		for at := 0; at < total; {
 			if r.IntN(3) == 0 { // the other one is elsewhere
-				if _, err := other.check(ids[at%50:][:3]); err != nil {
+				if _, err := other.check(fork{ids: ids[at%50:][:3]}); err != nil {
 					t.Fatal(err)
 				}
-				if err := other.keep(1); err != nil {
+				if err := other.keep(rowsTo(1)); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -99,10 +99,10 @@ func TestGuess(t *testing.T) {
 				for i := right; i < size; i++ {
 					tokens[i] = (tokens[i] + 1) % 95
 				}
-				if _, err := q.check(tokens); err != nil {
+				if _, err := q.check(fork{ids: tokens}); err != nil {
 					t.Fatal(err)
 				}
-				if err := q.keep(right); err != nil {
+				if err := q.keep(rowsTo(right)); err != nil {
 					t.Fatal(err)
 				}
 				at += right

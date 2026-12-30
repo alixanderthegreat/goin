@@ -122,3 +122,20 @@ func TestBestOf(t *testing.T) {
 		t.Errorf("%v, want %v", got, want)
 	}
 }
+
+// TestFork has two places of two tokens. After token 1, the likelier at the first, either may come; after 2 it is sure to be 3.
+func TestFork(t *testing.T) {
+	c := &draftConfig{}
+	c.Draft.Rank = 1
+	d := &drafter{c: c, before: mat{rows: 5, cols: 1, f: []float32{0, 0, 20, 0, 0}}, then: mat{rows: 5, cols: 1, f: []float32{0, 0, 0, 1, 0}}}
+	best, gates := [][]scored{{{1, 0.3}, {2, 0}}, {{3, 0}, {4, 0}}}, [][]float32{{1}, {1}}
+	for most, want := range map[int]fork{
+		1: {[]int{0, 1}, []int{-1, 0}},
+		4: {[]int{0, 1, 2, 3, 3}, []int{-1, 0, 0, 2, 1}},
+		9: {[]int{0, 1, 2, 3, 3, 4, 4}, []int{-1, 0, 0, 2, 1, 1, 2}},
+	} {
+		if got := d.fork(0, best, gates, most); !slices.Equal(got.ids, want.ids) || !slices.Equal(got.on, want.on) {
+			t.Errorf("up to %d: %v, want %v", most, got, want)
+		}
+	}
+}

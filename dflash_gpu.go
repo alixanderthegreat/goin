@@ -35,6 +35,8 @@ type draftCards struct {
 
 const draftRoom = 255 // for so many of them
 
+const mostForked = 32 // rows of a fork: a bit for each
+
 type draftCardLayer struct {
 	in, out, pair, down museMat // in makes queries, keys and values
 	kv                  museMat // the part of in that makes keys and values
@@ -76,6 +78,7 @@ func (a *museCards) assist(d *drafter, exact bool) error {
 			for ; len(taps) > 0 && taps[0] < from+len(g.layers); taps = taps[1:] {
 				g.layers[taps[0]-from].tap = g.matrix(d.fc.columns((len(c.Draft.Taps)-len(taps))*n, n))
 			}
+			g.forks = g.alloc(mostForked)
 			if g == last {
 				x.upload(g, a.rows, block, heads, shared)
 			}
@@ -160,8 +163,8 @@ func (g *museCard) tap(l *museCardLayer, sums cuda.Buf, add bool, n int) {
 	g.s.Launch(g.k["dflash_add"], cuda.Over(n*g.m.c.Hidden, 256), g.out, sums, n*g.m.c.Hidden, btoi(add))
 }
 
-// learn has the drafter take the n tokens from pos on, by the sums of their taps.
-func (x *draftCards) learn(g *museCard, o *draftOwn, sums cuda.Buf, pos, n int) {
+// learn has the drafter take the n tokens from pos on, or those of a fork, by the sums of their taps.
+func (x *draftCards) learn(g *museCard, o *draftOwn, sums cuda.Buf, pos, n int, forks cuda.Buf) {
 	c := x.d.c
 	if pos < o.from || pos > o.to { // it went back too far, or missed some
 		o.from = pos
@@ -178,15 +181,15 @@ func (x *draftCards) learn(g *museCard, o *draftOwn, sums cuda.Buf, pos, n int) 
 		} else {
 			g.mul(l.kv, x.in, x.heads, n)
 		}
-		x.turn(g, &l, o, i, 0, pos, n)
+		x.turn(g, &l, o, i, 0, pos, n, forks)
 	}
 }
 
 // turn norms and turns the queries in heads, and keeps the keys and values.
-func (x *draftCards) turn(g *museCard, l *draftCardLayer, o *draftOwn, i, heads, pos, n int) {
+func (x *draftCards) turn(g *museCard, l *draftCardLayer, o *draftOwn, i, heads, pos, n int, forks cuda.Buf) {
 	c := x.d.c
 	g.s.Launch(g.k["muse_heads"], cuda.Grid{X: heads + c.KVHeads, Y: n, Block: c.HeadDim}, x.heads, o.keys[i], o.values[i], x.table, x.freq,
-		l.normQ, l.normK, heads, 0, c.KVHeads, c.HeadDim, pos, float32(c.Eps), float32(1), 1, 1)
+		l.normQ, l.normK, heads, 0, c.KVHeads, c.HeadDim, pos, float32(c.Eps), float32(1), 1, 1, forks)
 }
 
 // mix convolves n rows of from by a mix's weights for the way in, or for the way out, by which it adds to what is there.
@@ -221,7 +224,7 @@ func (x *draftCards) block(g *museCard, o *draftOwn, pos, n int) {
 		g.few(&l.attnMix.own, x.in.f, x.own, n)
 		x.mix(g, &l.attnMix, x.in.f, x.mixed, 0, n)
 		x.times(g, l.in, in, x.heads, n)
-		x.turn(g, l, o, i, c.Heads, pos, n)
+		x.turn(g, l, o, i, c.Heads, pos, n, 0)
 		s.Launch(g.k["muse_attend"], cuda.Grid{X: stretches, Y: (n + 3) / 4, Z: c.KVHeads, Block: 128}, x.heads, o.keys[i], o.values[i], x.table,
 			x.parts, x.ends, c.Heads, c.KVHeads, dim, heads+2*c.KVHeads*dim, pos, n, first, c.Window, low, 1, float32(1/math.Sqrt(float64(dim))))
 		s.Launch(g.k["muse_join"], cuda.Over(n*heads, 256), x.parts, x.ends, cuda.Buf(0), x.attn.f, stretches, c.Heads, dim, 0, n)
@@ -243,11 +246,11 @@ func (x *draftCards) block(g *museCard, o *draftOwn, pos, n int) {
 }
 
 // guess gives up to most tokens that the drafter expects after id, which comes next.
-func (q *museSeq) guess(id, most int) ([]int, error) {
+func (q *museSeq) guess(id, most int) (fork, error) {
 	x, at := q.draft, q.at[0]
 	most = min(most, q.holds()-at)
 	if x == nil || at == 0 || most <= 0 || id >= x.d.c.Vocab {
-		return nil, nil
+		return fork{}, nil
 	}
 	c, last := x.d.c, len(q.parts)-1
 	g, n := q.parts[last], min(most+1, c.Draft.Block)
@@ -270,20 +273,29 @@ func (q *museSeq) guess(id, most int) ([]int, error) {
 		return cuda.Download(q.gates[:(n-1)*c.Draft.Rank], x.gates)
 	})
 	if err != nil {
-		return nil, err
+		return fork{}, err
 	}
-	best, gates := make([][]scored, n-1), make([][]float32, n-1)
-	for i := range best {
-		best[i] = rank(q.guesses[i*2*(1+draftRoom):])
-		best[i], gates[i] = best[i][:min(len(best[i]), c.Draft.Top)], q.gates[i*c.Draft.Rank:][:c.Draft.Rank]
+	best, gates := q.found(n - 1)
+	return x.d.fork(id, best, gates, most), nil
+}
+
+// found gives the best tokens for each of n places, and the selector's view of it, as the last guess left them.
+func (q *museSeq) found(n int) (best [][]scored, gates [][]float32) {
+	c := q.draft.d.c
+	for i := range n {
+		all := rank(q.guesses[i*2*(1+draftRoom):])
+		best, gates = append(best, all[:min(len(all), c.Draft.Top)]), append(gates, q.gates[i*c.Draft.Rank:][:c.Draft.Rank])
 	}
-	return x.d.path(id, best, gates), nil
+	return best, gates
 }
 
 // check takes tokens with the logits after each, which are on the last card until the next check.
-func (q *museSeq) check(ids []int) (n int, err error) {
-	at, vocab := q.at[0], q.parts[0].m.c.Vocab
+func (q *museSeq) check(f fork) (n int, err error) {
+	ids, at, vocab := f.ids, q.at[0], q.parts[0].m.c.Vocab
 	most := min(len(ids), q.checks, q.holds()-at)
+	if f.on != nil {
+		most = min(most, mostForked)
+	}
 	if most < 1 || ids[0] < 0 || ids[0] >= vocab {
 		return 0, fmt.Errorf("no room for a token, or none that is in the vocabulary: %d", ids[0])
 	}
@@ -294,6 +306,13 @@ func (q *museSeq) check(ids []int) (n int, err error) {
 	}
 	q.stepped.Store(time.Now().UnixMilli())
 	q.start = at
+	if f.on != nil {
+		q.forks = []uint32{1}
+		for i, on := range f.on[1:n] {
+			q.forks = append(q.forks, q.forks[on]|2<<i)
+		}
+		defer func() { q.forks = nil }()
+	}
 	for i := range q.parts {
 		var in, out []float32
 		if i > 0 {
@@ -334,4 +353,39 @@ func (q *museSeq) after(i int) ([]float32, error) {
 	return q.logits, g.d.Do(func() error { return cuda.Download(q.logits, q.rowsAfter+cuda.Buf(4*i*len(q.logits))) })
 }
 
-func (q *museSeq) keep(n int) error { return q.restore(&mark{pos: q.start + n}) }
+func (q *museSeq) keep(rows []int) error {
+	n := len(rows)
+	if rows[n-1] >= n { // some between them go
+		kept := 0
+		for _, row := range rows {
+			kept |= 1 << row
+		}
+		for i, g := range q.parts {
+			g.line.lock(0)
+			err := g.d.Do(func() error {
+				if err := q.use(i); err != nil {
+					return err
+				}
+				words := g.tokenBytes() / 4
+				keep := func(keys, values, table cuda.Buf, words int) {
+					g.s.Launch(g.k["muse_keep"], cuda.Over(words, 256), keys, values, table, words, q.start, kept)
+				}
+				for j := range g.layers {
+					keys, values, table := g.cache(&g.layers[j])
+					keep(keys, values, table, words)
+				}
+				if g.last && g.draft != nil {
+					for j := range g.draft.layers {
+						keep(q.learned.keys[j], q.learned.values[j], g.draft.table, g.draft.d.c.KVHeads*g.draft.d.c.HeadDim/2)
+					}
+				}
+				return g.s.Err()
+			})
+			g.line.unlock()
+			if err != nil {
+				return err
+			}
+		}
+	}
+	return q.restore(&mark{pos: q.start + n})
+}

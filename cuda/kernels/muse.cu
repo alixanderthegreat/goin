@@ -264,13 +264,13 @@ __global__ void muse_glu(const float* __restrict__ pairs, float* __restrict__ y,
 
 // in is what the attention's matrix makes for a row: queries of every head, their gates if there are any, then keys and values. A block of
 // dim threads takes one head of blockIdx.y's token: it norms and turns a query in place, or a key on its way to the cache, with its value.
-// The norms' weights may be none.
+// The norms' weights may be none. forks is for the tokens of a fork (stage_path), or none.
 __global__ void muse_heads(float* in, void* keys, void* values, const int* __restrict__ table, const float* __restrict__ freq,
                            const float* __restrict__ wq, const float* __restrict__ wk, int heads, int gates, int kv, int dim, int pos, float eps,
-                           float scale, int turns, int half) {
+                           float scale, int turns, int half, const unsigned int* __restrict__ forks) {
     __shared__ float shared[MAX_DIM];
-    const int id = threadIdx.x, h = blockIdx.x, row = blockIdx.y, n = dim >> 1;
-    pos += row;
+    const int id = threadIdx.x, h = blockIdx.x, row = blockIdx.y, n = dim >> 1, cell = pos + row;
+    pos += forks ? __popc(forks[row]) - 1 : row;
     in += (long)row * (heads + gates + 2 * kv) * dim;
     float* x = in + (h < heads ? h : gates + h) * dim; // the gates are between the queries and the keys
     shared[id] = x[id];
@@ -296,7 +296,7 @@ __global__ void muse_heads(float* in, void* keys, void* values, const int* __res
         x[id] = v;
         return;
     }
-    const long at = ((long)table[pos >> 6] * PAGE + (pos & 63)) * kv * dim + (h - heads) * dim + id;
+    const long at = ((long)table[cell >> 6] * PAGE + (cell & 63)) * kv * dim + (h - heads) * dim + id;
     cache(keys, at, v, half);
     cache(values, at, in[(gates + h + kv) * dim + id], half);
 }
@@ -340,14 +340,41 @@ __device__ __forceinline__ void stage_page(__half* to, const __half* from, int k
     }
 }
 
-__global__ void __launch_bounds__(128) muse_attend(const float* __restrict__ in, const __half* __restrict__ keys, const __half* __restrict__ values,
-                                                   const int* __restrict__ table, float* __restrict__ parts, float2* __restrict__ ends, int heads,
-                                                   int kv, int dim, int stride, int pos, int rows, int first, int window, int low, int ahead,
-                                                   float scale) {
+} // extern "C"
+
+// Where the tokens of a fork are: row t of a batch is in the cell of pos + t, and in forks[t] are the rows on its path, itself the last,
+// a bit for each. So its place is pos + the count of those before it, and there it gets the bits that it has when its path is the batch.
+__device__ __forceinline__ void stage_path(__half* to, const __half* from, const int* table, int kv, int dim, int start, int pos,
+                                           unsigned int path, int id) {
+#pragma unroll
+    for (int n = id; n < PAGE * MAX_DIM / 8; n += 128) {
+        const int s = n / (MAX_DIM / 8), d = n % (MAX_DIM / 8) * 8;
+        if (d >= dim) continue;
+        uint4 v = make_uint4(0, 0, 0, 0);
+        int cell = start + s;
+        if (cell - pos < __popc(path)) {
+            if (cell >= pos) {
+                unsigned int rest = path;
+                for (int skip = cell - pos; skip > 0; skip--) rest &= rest - 1;
+                cell = pos + __ffs(rest) - 1;
+            }
+            v = *reinterpret_cast<const uint4*>(from + ((long)table[cell >> 6] * PAGE + (cell & 63)) * kv * dim + d);
+        }
+        *reinterpret_cast<uint4*>(to + s * HALVES + d) = v;
+    }
+}
+
+template <bool FORKED>
+__device__ __forceinline__ void attend(const float* __restrict__ in, const __half* __restrict__ keys, const __half* __restrict__ values,
+                                       const int* __restrict__ table, float* __restrict__ parts, float2* __restrict__ ends, int heads,
+                                       int kv, int dim, int stride, int pos, int rows, int first, int window, int low, int ahead,
+                                       float scale, const unsigned int* __restrict__ forks) {
     __shared__ __align__(16) __half sq[QUERIES * HALVES], sc[PAGE * HALVES];
     const int id = threadIdx.x, warp = id >> 5, lane = id & 31, r = lane >> 2, t = lane & 3, group = heads / kv;
-    const int row0 = blockIdx.y * 4, row = row0 + warp, now = pos + row, there = pos + rows, last = ahead ? there - 1 : now;
+    const int row0 = blockIdx.y * 4, row = row0 + warp;
     const bool real = row < rows;
+    const unsigned int fork = FORKED && real ? forks[row] : 0;
+    const int now = pos + (FORKED && real ? __popc(fork) - 1 : row), there = pos + rows, last = ahead ? there - 1 : now;
 #pragma unroll
     for (int n = id; n < QUERIES * MAX_DIM / 4; n += 128) {
         const int q = n / (MAX_DIM / 4), d = n % (MAX_DIM / 4) * 4, m = row0 + q / MAX_GROUP, h = q % MAX_GROUP;
@@ -366,75 +393,87 @@ __global__ void __launch_bounds__(128) muse_attend(const float* __restrict__ in,
     const unsigned int v0 = shared_at(sc + (lane & 15) * HALVES + (lane >> 4) * 8);
     int from = first + blockIdx.x * STRETCH;
     const int to = min(from + STRETCH, (((ahead ? rows : min(row0 + 4, rows)) - 1 + pos) >> 6) + 1);
-    if (window) from = max(from, max(0, pos + row0 - window + 1) >> 6);
+    if (window) from = max(from, max(0, pos + (FORKED ? 0 : row0) - window + 1) >> 6);
     for (int page = from; page < to; page++) {
         const long at = (long)table[page] * PAGE * kv * dim + blockIdx.z * dim;
         const int start = page * PAGE;
-        __syncthreads();
-        stage_page(sc, keys + at, kv, dim, there - start, id);
-        __syncthreads();
-        float c[PAGE / 8][4];
-#pragma unroll
-        for (int j = 0; j < PAGE / 8; j++)
-#pragma unroll
-            for (int e = 0; e < 4; e++) c[j][e] = 0.f;
-        if (real) {
-#pragma unroll
-            for (int k = 0; k < MAX_DIM; k += 16) {
-                if (k >= dim) break;
-                unsigned int a[4], b[4];
-                load4(a, q0 + k * 2);
-#pragma unroll
-                for (int j = 0; j < PAGE / 8; j += 2) {
-                    load4(b, k0 + (j * 8 * HALVES + k) * 2);
-                    mma_half(c[j], a, b[0], b[1]);
-                    mma_half(c[j + 1], a, b[2], b[3]);
-                }
-            }
-        }
-        __syncthreads();
-        stage_page(sc, values + at, kv, dim, there - start, id);
-        __syncthreads();
-        if (!real) continue;
-        float high[2] = {most[0], most[1]};
-#pragma unroll
-        for (int j = 0; j < PAGE / 8; j++)
-#pragma unroll
-            for (int e = 0; e < 4; e++) {
-                const int key = start + j * 8 + 2 * t + (e & 1);
-                c[j][e] = key <= last && key >= low && (window == 0 || key > now - window) ? c[j][e] * scale : NOTHING;
-                high[e >> 1] = fmaxf(high[e >> 1], c[j][e]);
-            }
-#pragma unroll
-        for (int i = 0; i < 2; i++) {
-            high[i] = fmaxf(high[i], __shfl_xor_sync(0xffffffffu, high[i], 1));
-            high[i] = fmaxf(high[i], __shfl_xor_sync(0xffffffffu, high[i], 2));
-            const float fade = expf(most[i] - high[i]);
-            most[i] = high[i];
-            total[i] *= fade;
-#pragma unroll
-            for (int j = 0; j < MAX_DIM / 8; j++) sum[j][2 * i] *= fade, sum[j][2 * i + 1] *= fade;
-            float add = 0.f;
+        // From pos on every token has a path of its own, and so its own page: a warp at a time.
+        const int turns = FORKED && start + PAGE > pos ? 4 : 1;
+        for (int turn = 0; turn < turns; turn++) {
+            const bool mine = real && (turns == 1 || turn == warp);
+            const unsigned int path = turns > 1 && row0 + turn < rows ? forks[row0 + turn] : 0;
+            __syncthreads();
+            if (turns > 1)
+                stage_path(sc, keys + blockIdx.z * dim, table, kv, dim, start, pos, path, id);
+            else
+                stage_page(sc, keys + at, kv, dim, there - start, id);
+            __syncthreads();
+            float c[PAGE / 8][4];
 #pragma unroll
             for (int j = 0; j < PAGE / 8; j++)
 #pragma unroll
-                for (int e = 2 * i; e < 2 * i + 2; e++) add += c[j][e] = expf(c[j][e] - high[i]);
-            add += __shfl_xor_sync(0xffffffffu, add, 1);
-            add += __shfl_xor_sync(0xffffffffu, add, 2);
-            total[i] += add;
-        }
+                for (int e = 0; e < 4; e++) c[j][e] = 0.f;
+            if (mine) {
 #pragma unroll
-        for (int k = 0; k < PAGE; k += 16) { // the scores lie in the threads just as the weights must
-            const int j = k / 8;
-            const unsigned int a[4] = {two_halves(c[j][0], c[j][1]), two_halves(c[j][2], c[j][3]), two_halves(c[j + 1][0], c[j + 1][1]),
-                                       two_halves(c[j + 1][2], c[j + 1][3])};
+                for (int k = 0; k < MAX_DIM; k += 16) {
+                    if (k >= dim) break;
+                    unsigned int a[4], b[4];
+                    load4(a, q0 + k * 2);
 #pragma unroll
-            for (int d = 0; d < MAX_DIM / 8; d += 2) {
-                if (d * 8 >= dim) break;
-                unsigned int b[4];
-                load4_turned(b, v0 + (k * HALVES + d * 8) * 2);
-                mma_half(sum[d], a, b[0], b[1]);
-                mma_half(sum[d + 1], a, b[2], b[3]);
+                    for (int j = 0; j < PAGE / 8; j += 2) {
+                        load4(b, k0 + (j * 8 * HALVES + k) * 2);
+                        mma_half(c[j], a, b[0], b[1]);
+                        mma_half(c[j + 1], a, b[2], b[3]);
+                    }
+                }
+            }
+            __syncthreads();
+            if (turns > 1)
+                stage_path(sc, values + blockIdx.z * dim, table, kv, dim, start, pos, path, id);
+            else
+                stage_page(sc, values + at, kv, dim, there - start, id);
+            __syncthreads();
+            if (!mine) continue;
+            float high[2] = {most[0], most[1]};
+#pragma unroll
+            for (int j = 0; j < PAGE / 8; j++)
+#pragma unroll
+                for (int e = 0; e < 4; e++) {
+                    const int key = start + j * 8 + 2 * t + (e & 1);
+                    c[j][e] = key <= last && key >= low && (window == 0 || key > now - window) ? c[j][e] * scale : NOTHING;
+                    high[e >> 1] = fmaxf(high[e >> 1], c[j][e]);
+                }
+#pragma unroll
+            for (int i = 0; i < 2; i++) {
+                high[i] = fmaxf(high[i], __shfl_xor_sync(0xffffffffu, high[i], 1));
+                high[i] = fmaxf(high[i], __shfl_xor_sync(0xffffffffu, high[i], 2));
+                const float fade = expf(most[i] - high[i]);
+                most[i] = high[i];
+                total[i] *= fade;
+#pragma unroll
+                for (int j = 0; j < MAX_DIM / 8; j++) sum[j][2 * i] *= fade, sum[j][2 * i + 1] *= fade;
+                float add = 0.f;
+#pragma unroll
+                for (int j = 0; j < PAGE / 8; j++)
+#pragma unroll
+                    for (int e = 2 * i; e < 2 * i + 2; e++) add += c[j][e] = expf(c[j][e] - high[i]);
+                add += __shfl_xor_sync(0xffffffffu, add, 1);
+                add += __shfl_xor_sync(0xffffffffu, add, 2);
+                total[i] += add;
+            }
+#pragma unroll
+            for (int k = 0; k < PAGE; k += 16) { // the scores lie in the threads just as the weights must
+                const int j = k / 8;
+                const unsigned int a[4] = {two_halves(c[j][0], c[j][1]), two_halves(c[j][2], c[j][3]), two_halves(c[j + 1][0], c[j + 1][1]),
+                                           two_halves(c[j + 1][2], c[j + 1][3])};
+#pragma unroll
+                for (int d = 0; d < MAX_DIM / 8; d += 2) {
+                    if (d * 8 >= dim) break;
+                    unsigned int b[4];
+                    load4_turned(b, v0 + (k * HALVES + d * 8) * 2);
+                    mma_half(sum[d], a, b[0], b[1]);
+                    mma_half(sum[d + 1], a, b[2], b[3]);
+                }
             }
         }
     }
@@ -449,6 +488,37 @@ __global__ void __launch_bounds__(128) muse_attend(const float* __restrict__ in,
             if (j * 8 >= dim) break;
             *reinterpret_cast<float2*>(parts + (out + 8 * i) * dim + j * 8 + 2 * t) = make_float2(sum[j][2 * i], sum[j][2 * i + 1]);
         }
+    }
+}
+
+extern "C" {
+
+__global__ void __launch_bounds__(128) muse_attend(const float* __restrict__ in, const __half* __restrict__ keys,
+                                                   const __half* __restrict__ values, const int* __restrict__ table,
+                                                   float* __restrict__ parts, float2* __restrict__ ends, int heads, int kv, int dim,
+                                                   int stride, int pos, int rows, int first, int window, int low, int ahead, float scale) {
+    attend<false>(in, keys, values, table, parts, ends, heads, kv, dim, stride, pos, rows, first, window, low, ahead, scale, nullptr);
+}
+
+// The same for the tokens of a fork.
+__global__ void __launch_bounds__(128) muse_attend_forks(const float* __restrict__ in, const __half* __restrict__ keys,
+                                                         const __half* __restrict__ values, const int* __restrict__ table,
+                                                         float* __restrict__ parts, float2* __restrict__ ends, int heads, int kv, int dim,
+                                                         int stride, int pos, int rows, int first, int window, int low, int ahead,
+                                                         float scale, const unsigned int* __restrict__ forks) {
+    attend<true>(in, keys, values, table, parts, ends, heads, kv, dim, stride, pos, rows, first, window, low, ahead, scale, forks);
+}
+
+// Moves what a layer keeps of the rows in kept, a bit for each, together: the first to the cell of pos, and so on. A thread has a word of all.
+__global__ void muse_keep(unsigned int* keys, unsigned int* values, const int* __restrict__ table, int words, int pos, unsigned int kept) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= words) return;
+    for (int to = pos; kept; kept &= kept - 1, to++) {
+        const int from = pos + __ffs(kept) - 1;
+        if (from == to) continue;
+        const long a = ((long)table[from >> 6] * PAGE + (from & 63)) * words + i, b = ((long)table[to >> 6] * PAGE + (to & 63)) * words + i;
+        keys[b] = keys[a];
+        values[b] = values[a];
     }
 }
 

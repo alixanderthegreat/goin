@@ -62,7 +62,7 @@ func (d *Device) TensorCores() (map[string]Func, error) {
 func (d *Device) Muse() (map[string]Func, error) {
 	return d.some(map[string][]string{
 		"muse": {"muse_norm", "muse_quant", "muse_mul_few", "muse_mul_rows", "muse_mul_exact", "muse_glu",
-			"muse_heads", "muse_attend", "muse_join", "muse_scores", "muse_softmax", "muse_gather", "muse_cap"},
+			"muse_heads", "muse_attend", "muse_attend_forks", "muse_keep", "muse_join", "muse_scores", "muse_softmax", "muse_gather", "muse_cap"},
 	})
 }
 

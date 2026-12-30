@@ -63,7 +63,7 @@ func TestBeside(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				for _, id := range guess {
+				for _, id := range guess.ids {
 					all = append(all, []float32{float32(id)})
 				}
 			}
@@ -91,7 +91,7 @@ func TestBeside(t *testing.T) {
 				return err
 			case 1:
 				guess, err := reply.guess(ids[at], 3)
-				for _, id := range guess {
+				for _, id := range guess.ids {
 					said = append(said, []float32{float32(id)})
 				}
 				return err
@@ -102,7 +102,7 @@ func TestBeside(t *testing.T) {
 				at += n
 				return err
 			}
-			n, err := reply.check(ids[at : at+1+r.IntN(10)])
+			n, err := reply.check(fork{ids: ids[at : at+1+r.IntN(10)]})
 			if err != nil {
 				return err
 			}
@@ -115,7 +115,7 @@ func TestBeside(t *testing.T) {
 				said = append(said, slices.Clone(logits))
 			}
 			at += right
-			return reply.keep(right)
+			return reply.keep(rowsTo(right))
 		}
 		same := func(what string, got, want [][]float32) {
 			t.Helper()

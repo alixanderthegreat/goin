@@ -19,16 +19,16 @@ type timedSeq struct {
 	guessing, checking    time.Duration
 }
 
-func (q *timedSeq) guess(id, most int) ([]int, error) {
+func (q *timedSeq) guess(id, most int) (fork, error) {
 	defer func(at time.Time) { q.guesses, q.guessing = q.guesses+1, q.guessing+time.Since(at) }(time.Now())
 	return q.museSeq.guess(id, most)
 }
 
-func (q *timedSeq) check(ids []int) (int, error) {
+func (q *timedSeq) check(f fork) (int, error) {
 	defer func(at time.Time) {
-		q.checks, q.rows, q.checking = q.checks+1, q.rows+len(ids), q.checking+time.Since(at)
+		q.checks, q.rows, q.checking = q.checks+1, q.rows+len(f.ids), q.checking+time.Since(at)
 	}(time.Now())
-	return q.museSeq.check(ids)
+	return q.museSeq.check(f)
 }
 
 // TestDraftReal has the real model answer the chats of GOIN_TEST_MUSE_CHATS without its drafter and with it, and expects the same replies.
