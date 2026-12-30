@@ -197,6 +197,15 @@ func (x *draftCards) mix(g *museCard, m *draftCardMix, from, to cuda.Buf, out, n
 		c.Hidden, c.Draft.Group, 4*groups, n, out)
 }
 
+// few is gemm, faster for the few rows of a block.
+func (g *board) few(w *halfMat, x, y cuda.Buf, rows int) {
+	if rows > 16 || w.in%64 != 0 || w.out%16 != 0 {
+		g.gemm(w, x, y, rows, false)
+		return
+	}
+	g.s.Launch(g.k["dflash_few"], cuda.Grid{X: w.out / 16, Block: 256}, w.w, x, y, w.in, w.out, rows)
+}
+
 // block runs the drafter on the n rows of x.x, the places from pos on, and leaves logits, the best of them, and gates of all but the first.
 func (x *draftCards) block(g *museCard, o *draftOwn, pos, n int) {
 	c, s := x.d.c, g.s
@@ -209,7 +218,7 @@ func (x *draftCards) block(g *museCard, o *draftOwn, pos, n int) {
 	for i := range x.layers {
 		l := &x.layers[i]
 		g.normed(x.x, l.attn, x.in.f, c.Eps, false, n)
-		g.gemm(&l.attnMix.own, x.in.f, x.own, n, false)
+		g.few(&l.attnMix.own, x.in.f, x.own, n)
 		x.mix(g, &l.attnMix, x.in.f, x.mixed, 0, n)
 		x.times(g, l.in, in, x.heads, n)
 		x.turn(g, l, o, i, c.Heads, pos, n)
@@ -220,7 +229,7 @@ func (x *draftCards) block(g *museCard, o *draftOwn, pos, n int) {
 		x.mix(g, &l.attnMix, x.out, x.x, 1, n)
 
 		g.normed(x.x, l.inner, x.in.f, c.Eps, false, n)
-		g.gemm(&l.innerMix.own, x.in.f, x.own, n, false)
+		g.few(&l.innerMix.own, x.in.f, x.own, n)
 		x.mix(g, &l.innerMix, x.in.f, x.mixed, 0, n)
 		x.times(g, l.pair, in, x.pairs, n)
 		s.Launch(g.k["muse_glu"], cuda.Over(n*c.Inner, 256), x.pairs, x.inner.f, c.Inner, n)
@@ -230,7 +239,7 @@ func (x *draftCards) block(g *museCard, o *draftOwn, pos, n int) {
 	g.normed(x.x+cuda.Buf(4*c.Hidden), x.norm, x.in.f, c.Eps, false, n-1)
 	x.times(g, g.head, x.in, x.logits, n-1)
 	s.Launch(g.k["dflash_best"], cuda.Grid{X: n - 1, Block: 256}, x.logits, x.best, c.Vocab, min(c.Draft.Top, c.Vocab), draftRoom)
-	g.gemm(&x.gate, x.in.f, x.gates, n-1, false)
+	g.few(&x.gate, x.in.f, x.gates, n-1)
 }
 
 // guess gives up to most tokens that the drafter expects after id, which comes next.
