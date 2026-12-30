@@ -104,15 +104,24 @@ func (t *talk) read(ctx context.Context, ids []int, cuts ...int) (logits []float
 	return logits, reused, err
 }
 
-// step adds one token. If there is no room for it, the error is errFull, and the talk stays as it was.
+// step adds one token, and gives the logits after it. If there is no room for it, the error is errFull, and the talk stays as it was.
 func (t *talk) step(ctx context.Context, id int) ([]float32, error) {
+	logits, err := t.take(ctx, id)
+	if err == nil && logits == nil {
+		return t.answer()
+	}
+	return logits, err
+}
+
+// take is step, but gives no logits if answer has them. best may then do without.
+func (t *talk) take(ctx context.Context, id int) ([]float32, error) {
 	if t.lost {
 		return nil, errors.New("the conversation was lost to an earlier error")
 	}
 	if len(t.ahead) > 0 && t.ahead[0] == id { // a guess was right
 		t.ids, t.ahead, t.row = append(t.ids, id), t.ahead[1:], t.row+1
 		t.right++
-		return t.answer()
+		return nil, nil
 	}
 	if err := t.settle(); err != nil {
 		return nil, err
@@ -137,7 +146,7 @@ func (t *talk) step(ctx context.Context, id int) ([]float32, error) {
 			}
 			t.ahead, t.row = guess[:n-1], 0
 			t.tried += n - 1
-			return t.answer()
+			return nil, nil
 		}
 		t.ids = t.ids[:len(t.ids)-1]
 	}
@@ -155,6 +164,14 @@ func (t *talk) guess(e checker, id int) ([]int, error) {
 		return own, err
 	}
 	return guess, nil
+}
+
+// best gives the likeliest tokens after ids, from the last check, or nil if the engine doesn't know them.
+func (t *talk) best() []scored {
+	if e, ok := t.e.(ranker); ok {
+		return e.best(t.row)
+	}
+	return nil
 }
 
 // answer gives the logits at the end of ids, from the last check.

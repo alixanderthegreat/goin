@@ -17,6 +17,13 @@ type checker interface {
 	keep(n int) error                          // takes back all but the first n
 }
 
+// ranker is a checker that knows the likeliest tokens after the i-th that it took, without passing on all the logits.
+type ranker interface {
+	best(i int) []scored // at least the mostRanked likeliest, those first, or nil if it can't tell
+}
+
+const mostRanked = 64 // as many as Muse Glimmer is sampled from
+
 // undo is what a card needs to take back a sequence's last tokens: all that they write over, from before them, and what
 // they put into it.
 type undo struct {

@@ -137,6 +137,8 @@ Its guesses come from a second model, Meta's DFlash-2 drafter: `dflash.go` on th
   a kernel. Its keys and values are in a ring of 4,160 tokens a conversation: after a longer way back it guesses worse for a while,
   and nothing else changes.
 - **What it brings:** a guess takes 10 ms, and a check of 15 tokens 41, where one token alone takes 38. 2 to 15 tokens come of each.
+- **Picking a token is the card's work too:** it gives the 64 likeliest after each token that it checked, and all 202,048 logits are only
+  fetched for a head, a grammar or a larger `top_k`. A processor that waits for the cards runs slowly: with all logits a token took it 1.6 ms.
 
 ### Pictures
 

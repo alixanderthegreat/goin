@@ -189,7 +189,13 @@ func testCheck(t *testing.T, one stepper, seqs []stepChecker, rows int, idsOf fu
 				t.Fatalf("checked %d of %d, error %v", n, len(guess), err)
 			}
 			for i := range right {
-				same("a check", s, at[s]+i, must(q.after(i))(t))
+				logits := must(q.after(i))(t)
+				same("a check", s, at[s]+i, logits)
+				if q, ok := q.(ranker); ok {
+					if best, n := q.best(i), min(mostRanked, len(logits)); len(best) < n || !slices.Equal(best[:n], bestOf(logits, n)) {
+						t.Fatalf("other likeliest tokens after row %d of a check", i)
+					}
+				}
 			}
 			open[s], kept[s] = n, right
 		}

@@ -466,6 +466,8 @@ type replyReader interface {
 	must(spent bool) int
 	// allows tells whether a token can come next where it isn't the answer's. held is that the answer has to follow a grammar.
 	allows(id int, spent, held bool) bool
+	// only gives all that allows takes, in order, or nil if they may be many.
+	only(spent, held bool) []int
 }
 
 // qwenFormat is that of the released Qwen4 checkpoints.
@@ -508,6 +510,7 @@ func (r *reply) must(spent bool) int {
 }
 
 func (r *reply) allows(id int, _, held bool) bool { return !held || !r.t.ending(id) }
+func (r *reply) only(_, _ bool) []int             { return nil }
 
 // add takes the next token, and gives what it completes, if anything.
 func (r *reply) add(id int) (d delta) {

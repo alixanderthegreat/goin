@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"maps"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"testing"
@@ -157,6 +158,49 @@ func TestMuseHeads(t *testing.T) {
 					t.Errorf("a head %q, thoughts spent %v, %d tools: allowed %v", text, spent, len(with), allowed)
 				}
 			}
+		}
+	}
+}
+
+// TestMuseOnly holds only to what allows takes of all tokens, along random heads.
+func TestMuseOnly(t *testing.T) {
+	k := mustMuseTokenizer(t, museText)
+	tools := []json.RawMessage{json.RawMessage(`{"type":"function","function":{"name":"selfie"}}`), json.RawMessage(`{"type":"namespace","name":"web","tools":[{"name":"find"}]}`)}
+	ids := slices.Sorted(maps.Keys(k.names))
+	for id := range k.pieces {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	random := rand.New(rand.NewPCG(1, 2))
+	for i := range 160 {
+		spent, held, c := i&1 > 0, i&2 > 0, &chat{}
+		if i&4 > 0 {
+			c.Tools = tools
+		}
+		r := k.newMuseReply(c)
+		if i&8 > 0 {
+			for _, id := range k.markup(nil, []string{" to=self<|message|>a<|eom|>", " to=web."}[i>>4&1]) {
+				r.add(id)
+			}
+		}
+		for range 12 {
+			var want []int
+			for _, id := range ids {
+				if r.allows(id, spent, held) {
+					want = append(want, id)
+				}
+			}
+			got := r.only(spent, held)
+			if got == nil && (r.in == 'b' || len(want) == len(ids)) {
+				break
+			}
+			if !slices.Equal(got, want) {
+				t.Fatalf("after %q, spent %v, held %v, %d tools: %d tokens, want %d", r.head.String(), spent, held, len(c.Tools), len(got), len(want))
+			}
+			if len(want) == 0 {
+				break
+			}
+			r.add(want[random.IntN(len(want))])
 		}
 	}
 }

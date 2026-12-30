@@ -265,11 +265,7 @@ func (q *museSeq) guess(id, most int) ([]int, error) {
 	}
 	best, gates := make([][]scored, n-1), make([][]float32, n-1)
 	for i := range best {
-		found := q.guesses[i*2*(1+draftRoom):]
-		for j := range min(int(found[0]), draftRoom) {
-			best[i] = append(best[i], scored{int(found[2+2*j]), math.Float32frombits(uint32(found[3+2*j]))})
-		}
-		slices.SortFunc(best[i], func(a, b scored) int { return cmp.Or(cmp.Compare(b.logit, a.logit), a.id-b.id) })
+		best[i] = rank(q.guesses[i*2*(1+draftRoom):])
 		best[i], gates[i] = best[i][:min(len(best[i]), c.Draft.Top)], q.gates[i*c.Draft.Rank:][:c.Draft.Rank]
 	}
 	return x.d.path(id, best, gates), nil
@@ -302,6 +298,26 @@ func (q *museSeq) check(ids []int) (n int, err error) {
 		}
 	}
 	return n, nil
+}
+
+func (q *museSeq) best(i int) []scored {
+	if q.draft == nil { // without its kernels
+		return nil
+	}
+	found := q.ranked[i*2*(1+draftRoom):]
+	if int(found[0]) > draftRoom { // some are missing
+		return nil
+	}
+	return rank(found)
+}
+
+// rank gives what dflash_best found in a row, the likeliest first.
+func rank(found []int32) (best []scored) {
+	for j := range min(int(found[0]), draftRoom) {
+		best = append(best, scored{int(found[2+2*j]), math.Float32frombits(uint32(found[3+2*j]))})
+	}
+	slices.SortFunc(best, func(a, b scored) int { return cmp.Or(cmp.Compare(b.logit, a.logit), a.id-b.id) })
+	return best
 }
 
 func (q *museSeq) after(i int) ([]float32, error) {
