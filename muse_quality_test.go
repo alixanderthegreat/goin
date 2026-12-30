@@ -113,7 +113,7 @@ func TestMuseQuality(t *testing.T) {
 			t.Fatal(err)
 		}
 		for at, end := talks[c], talks[c+1]; at < end; {
-			n := must(q.check(tokens[at:min(at+batch, end)]))(t)
+			n := must(q.check(fork{ids: tokens[at:min(at+batch, end)]}))(t)
 			if rows[at] == rows[at+n] { // nothing to score
 				at += n
 				continue

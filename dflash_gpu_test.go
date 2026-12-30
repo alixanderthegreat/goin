@@ -19,6 +19,7 @@ func mustAssisted(t *testing.T, m *muse, d *drafter, layers []int, size, rows, c
 	if err := a.assist(d, exact); err != nil {
 		t.Fatal(err)
 	}
+	a.checked(16)
 	var all []*museSeq
 	for i := range count {
 		q := must(a.open())(t)
@@ -88,10 +89,11 @@ func TestDraftCard(t *testing.T) {
 					ids, at = append(ids, more...), at+n
 					id, block := r.IntN(m.c.Vocab), d.c.Draft.Block
 					want, logits := d.draft(id, &right.embed, &right.head)
-					got := must(q.guess(id, block))(t)
-					if len(got) != block-1 {
-						t.Fatalf("%d guesses, want %d", len(got), block-1)
+					if f := must(q.guess(id, block+3))(t); len(f.ids) != block+4 {
+						t.Fatalf("%d guesses, want %d", len(f.ids)-1, block+3)
 					}
+					best, gates := q.found(block - 1)
+					got := onCard.path(id, best, gates)
 					made, last := make([]float32, len(got)*m.c.Vocab), q.parts[len(layers)-1]
 					if err := last.d.Do(func() error { return cuda.Download(made, last.draft.logits) }); err != nil {
 						t.Fatal(err)
@@ -226,7 +228,7 @@ func TestMuseCheck(t *testing.T) {
 		m := mustLoadMuse(t, filepath.Join("testdata", "muse-int4"))
 		one := mustMuseSeq(t, m, slices.Repeat([]int{index}, len(layers)), layers, 640, 1, false)
 		all := mustAssisted(t, m, mustDrafter(t, m), layers, 640, 70, 2, false)
-		testCheck(t, one, []stepChecker{all[0], all[1]}, 6, func(s, n int) (ids []int) {
+		testCheck(t, one, []stepChecker{all[0], all[1]}, 16, true, func(s, n int) (ids []int) {
 			r := rand.New(rand.NewPCG(uint64(s), 5))
 			for range n {
 				ids = append(ids, r.IntN(m.c.Vocab))

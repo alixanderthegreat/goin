@@ -130,13 +130,17 @@ Its guesses come from a second model, Meta's DFlash-2 drafter: `dflash.go` on th
 (`tools/dflash_fixtures.py`), and `dflash_gpu.go` on the cards.
 
 - **What it does:** it reads what five of the big model's layers made of each token. From that and the last token it guesses 15 more,
-  all in one pass. Then it picks a path: for each place the one of its best 16 that suits the token before it.
+  all in one pass, with the best 16 for each place and how well each follows another.
+- **The guesses part** where it isn't sure: of those 16 it takes the 15 likeliest lines' tokens, so that a check may hold two or three ways
+  to go on. A token on one way doesn't see those on another (`stage_path` in `muse.cu`), so it gets the bits that it would have alone. What was
+  right is then moved together (`muse_keep`). Of real replies that keeps a quarter more tokens a check than the best line alone does.
 - **Where it is:** on the last card, beside the head, which both use. Every card makes its layers' part of what the drafter reads and
   passes on the sum, so that this costs no more than passing on the state itself.
 - **What was given up:** it takes its inputs in int8, though it was made for f16. That costs about 2% of its right guesses, and spares
   a kernel. Its keys and values are in a ring of 4,160 tokens a conversation: after a longer way back it guesses worse for a while,
   and nothing else changes.
-- **What it brings:** a guess takes 7 ms, and a check of 15 tokens 40, where one token alone takes 38. 2 to 15 tokens come of each.
+- **What it brings:** a guess takes 7 ms, and a check of 15 tokens 40, where one token alone takes 38. 2 to 16 tokens come of each, in
+  prose 2.8. More guesses would keep a little more, but over 16 rows a check takes much longer.
 - **Picking a token is the card's work too:** it gives the 64 likeliest after each token that it checked, and all 202,048 logits are only
   fetched for a head, a grammar or a larger `top_k`. A processor that waits for the cards runs slowly: with all logits a token took it 1.6 ms.
 

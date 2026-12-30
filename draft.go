@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"math/bits"
 	"slices"
 	"time"
@@ -11,10 +12,36 @@ import (
 // checker is an engine that can take a token with guesses of those after it, all in one pass, and then take back the
 // wrong ones. What it says and holds afterwards is, bit for bit, what steps would have left.
 type checker interface {
-	guess(id, most int) ([]int, error)         // what may come after id, which is next
-	check(ids []int) (n int, err error)        // takes the first n of ids, at least one
+	guess(id, most int) (fork, error)          // what may come after id, which is next
+	check(f fork) (n int, err error)           // takes the first n of f, at least one
 	after(i int) (logits []float32, err error) // those after the i-th of them
-	keep(n int) error                          // takes back all but the first n
+	keep(rows []int) error                     // takes back all but these, which are a path from the first
+}
+
+// fork is tokens that may come next, in one line or more. The first is what the others all follow.
+type fork struct {
+	ids []int
+	on  []int // which of ids each comes right after, always one before it, but for the first; nil if each follows the last
+}
+
+// next gives which of f is id right after the i-th, or 0.
+func (f *fork) next(i, id int) int {
+	for j := i + 1; j < len(f.ids); j++ {
+		if f.on == nil {
+			return btoi(f.ids[j] == id) * j
+		}
+		if f.on[j] == i && f.ids[j] == id {
+			return j
+		}
+	}
+	return 0
+}
+
+// cut leaves the first n.
+func (f *fork) cut(n int) {
+	if f.ids = f.ids[:n]; f.on != nil {
+		f.on = f.on[:n]
+	}
 }
 
 // ranker is a checker that knows the likeliest tokens after the i-th that it took, without passing on all the logits.
@@ -107,7 +134,11 @@ func (b *batch) keep(u *undo, start, n int) error {
 // drafts lets the sequences opened after it check up to rows tokens in one pass.
 func (a *gpus) drafts(rows int) { a.checks = min(rows, a.rows, mostDrafts+1) }
 
-func (q *seq) check(ids []int) (n int, err error) {
+func (q *seq) check(f fork) (n int, err error) {
+	if f.on != nil {
+		return 0, errors.New("this model checks one line only")
+	}
+	ids := f.ids
 	at := q.at[0]
 	most := min(len(ids), q.checks, q.holds()-at)
 	for n = 1; n < most && ids[n] < q.parts[0].c.Vocab; n++ { // a guess isn't a picture's
@@ -138,7 +169,8 @@ func (q *seq) after(i int) ([]float32, error) {
 	return q.logits, q.parts[last].d.Do(func() error { return cuda.Download(q.logits, from) })
 }
 
-func (q *seq) keep(n int) error {
+func (q *seq) keep(rows []int) error {
+	n := len(rows)
 	if n == len(q.checked) {
 		return nil
 	}

@@ -23,6 +23,7 @@ type museSeq struct {
 	logits  []float32
 
 	start     int      // where the last check began
+	forks     []uint32 // the rows that each of a fork sees, itself the last, a bit for each; nil for one line
 	rowsAfter cuda.Buf // the logits after its rows, on the last card
 	rowsBest  cuda.Buf // and the highest of each, as dflash_best gives them
 	ranked    []int32
@@ -215,6 +216,13 @@ func (q *museSeq) pass(i int, ids []int, rows int, after cuda.Buf, in, out []flo
 		if err := q.use(i); err != nil {
 			return err
 		}
+		var forks cuda.Buf
+		if q.forks != nil {
+			forks = g.forks
+			if err := cuda.Upload(forks, q.forks); err != nil { // only checks read it, and each ends with a Sync
+				return err
+			}
+		}
 		q.wrote(i, q.at[i]+n)
 		s := g.s
 		s.Upload(g.x, in[:n*c.Hidden])
@@ -233,7 +241,7 @@ func (q *museSeq) pass(i int, ids []int, rows int, after cuda.Buf, in, out []flo
 					}
 				}
 			}
-			g.layer(&g.layers[j], q.at[i], n)
+			g.layer(&g.layers[j], q.at[i], n, forks)
 			if g.layers[j].tap.rows > 0 {
 				g.tap(&g.layers[j], sums, some, n)
 				some = true
@@ -246,7 +254,7 @@ func (q *museSeq) pass(i int, ids []int, rows int, after cuda.Buf, in, out []flo
 			}
 		}
 		if g.last && g.draft != nil {
-			g.draft.learn(g, &q.learned, sums, q.at[i], n)
+			g.draft.learn(g, &q.learned, sums, q.at[i], n, forks)
 		}
 		if err := s.Sync(); err != nil {
 			return err
