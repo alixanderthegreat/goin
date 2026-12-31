@@ -16,6 +16,9 @@ func dotQ4(scales, blocks *byte, xq *int8, xs *float32, fix *int32, groups int) 
 func dot8(a, b *float32, n int) float32
 
 //go:noescape
+func dot4x3(w *float32, wide int, x *float32, apart int, n int, y *[12]float32)
+
+//go:noescape
 func dotBF8(a *byte, b *float32, n int) float32
 
 //go:noescape
