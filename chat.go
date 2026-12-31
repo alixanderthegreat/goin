@@ -32,6 +32,7 @@ type chat struct {
 	Effort   string            `json:"reasoning_effort"`
 
 	eyes     eyes     // nil if there can be no pictures
+	spoken   bool     // the reply will be heard
 	pictures pictures // what prompt found
 }
 

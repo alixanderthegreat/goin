@@ -305,20 +305,7 @@ func pickSound(logits []float32, said []int, temperature, penalty float64, rando
 	for i, x := range logits {
 		logits[i] = x / float32(temperature)
 	}
-	by := map[int]float32{}
-	for _, id := range said[max(0, len(said)-talkWindow):] {
-		if by[id] == 0 {
-			by[id] = 1
-		}
-		by[id] *= float32(penalty)
-	}
-	for id, by := range by {
-		if logits[id] < 0 {
-			logits[id] *= by
-		} else {
-			logits[id] /= by
-		}
-	}
+	repeated(logits, said, penalty)
 	best := 0
 	for i, x := range logits {
 		if x > logits[best] {
@@ -339,4 +326,22 @@ func pickSound(logits []float32, said []int, temperature, penalty float64, rando
 		}
 	}
 	return best
+}
+
+// repeated makes those among the last tokens said less likely, each time they were.
+func repeated(logits []float32, said []int, penalty float64) {
+	by := map[int]float32{}
+	for _, id := range said[max(0, len(said)-talkWindow):] {
+		if by[id] == 0 {
+			by[id] = 1
+		}
+		by[id] *= float32(penalty)
+	}
+	for id, by := range by {
+		if logits[id] < 0 {
+			logits[id] *= by
+		} else {
+			logits[id] /= by
+		}
+	}
 }

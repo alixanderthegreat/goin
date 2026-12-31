@@ -42,6 +42,7 @@ type chatOptions struct {
 	dir, drafter, trellis, name, effort, split string
 	also                                       []string // other names it answers to
 	talks, size, pool, batch, draft, pixels    int
+	voice                                      int
 }
 
 // smallOptions is a small model's part. There is none without a dir.
@@ -142,6 +143,7 @@ func readOptions(args []string, out io.Writer) (o options, err error) {
 	f.StringVar(&c.drafter, "drafter", "", "the `folder` of a DFlash-2 drafter for the model, which guesses for Muse Glimmer")
 	f.StringVar(&c.trellis, "trellis", "", "a .basalt `file` with STQ-Trellis weights for the layers of Muse Glimmer, instead of the folder's own")
 	f.IntVar(&c.pixels, "pixels", 1<<21, "the most `pixels` in a picture or a video's frame: a larger one is shrunk. A token is 1024 of them, or 784 for Muse Glimmer. 0 is for no pictures, and leaves 1.2 GB of the first card free, or 2.2 GB")
+	f.IntVar(&c.voice, "voice", soundSteps, "in how many `steps` to make the sound of a spoken answer, for MiniCPM-o with its sound model in the folder's own folder voice: fewer are faster and rougher. 0 is for no voice, and leaves 1.5 GB of the last card free")
 	f.StringVar(&c.name, "model", "", "the model's `name` (default the folder's)")
 	also := f.String("also", "", "other `names` to answer to, such as a,b: those of a model that this one replaces. Replies have the name of -model")
 	f.StringVar(&c.effort, "effort", "", "how hard to think for a request that has no reasoning_effort: low, medium, high or xhigh (default the model's own, which is the most)")
@@ -212,6 +214,9 @@ func (c *chatOptions) check() error {
 	}
 	if c.pixels != 0 && (c.pixels < 1<<18 || c.pixels > mostPixels) {
 		return errors.New("-pixels is out of range")
+	}
+	if c.voice < 0 || c.voice > 32 {
+		return errors.New("-voice is out of range")
 	}
 	if c.talks < 1 || c.talks > 16 || c.pool < c.size || c.pool > c.talks*c.size {
 		return errors.New("-talks or -pool is out of range")
@@ -402,6 +407,11 @@ func (s *server) loadQwen(o chatOptions, kind string, cards, layers []int) (_ []
 		}
 		if e.sees || e.hears {
 			s.eyes = e
+		}
+		if o.voice > 0 {
+			if s.voice, err = loadVoice(o.dir, filepath.Join(o.dir, "voice"), g.parts[len(g.parts)-1], o.voice); err != nil {
+				return nil, 0, fmt.Errorf("%w (-voice 0 does without one)", err)
+			}
 		}
 	}
 	g.drafts(o.draft + 1)

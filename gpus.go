@@ -36,8 +36,9 @@ type seq struct {
 	row     []float32   // a token's streams on their way from one card to the next
 	streams [][]float32 // and a batch's: two buffers for every card
 	logits  []float32
-	checked []int // the last check's tokens
-	before  []int // and recent before them
+	state   []float32 // what the model made of the last token, before its logits, or nil if nobody wants it
+	checked []int     // the last check's tokens
+	before  []int     // and recent before them
 	pageTable
 	pace
 }
@@ -243,6 +244,16 @@ func (q *seq) step(id int, want bool) ([]float32, error) {
 	}
 	return q.logits, nil
 }
+
+// mind makes the sequence keep what the model makes of every token, or no longer, and minds gives the last one's.
+func (q *seq) mind(on bool) {
+	q.state = nil
+	if on {
+		q.state = make([]float32, q.parts[0].c.Hidden)
+	}
+}
+
+func (q *seq) minds() []float32 { return q.state }
 
 // see lets the sequences take pictures, of up to so many pixels.
 func (a *gpus) see(pixels int) error {

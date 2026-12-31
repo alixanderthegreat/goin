@@ -26,7 +26,7 @@ func loadOmniTokenizer(path string) (*tokenizer, error) {
 		return nil, err
 	}
 	if err := t.controls(path, imStart, imEnd, endOfText, thinkOpen, thinkClose, callOpen, callClose, resultOpen, resultClose, soundOpen, soundClose,
-		sceneOpen, sceneClose, sliceOpen, sliceClose, numberOpen, numberClose); err != nil {
+		sceneOpen, sceneClose, sliceOpen, sliceClose, numberOpen, numberClose, spokenStart); err != nil {
 		return nil, err
 	}
 	t.ends = []int{t.special[imEnd], t.special[endOfText]}
@@ -37,7 +37,7 @@ func loadOmniTokenizer(path string) (*tokenizer, error) {
 func omniFormat(t *tokenizer) format {
 	return format{t.omniPrompt, func(c *chat, callID string) replyReader {
 		r := &omniReply{reply: t.newReply(c)}
-		r.callID, r.thinking = callID, omniThinks(c)
+		r.callID, r.thinking, r.spoken = callID, omniThinks(c), c.spoken
 		return r
 	}, sampler{temperature: 0.6, topK: 20, topP: 0.95}, 0}
 }
@@ -65,7 +65,11 @@ const (
 	numberOpen, numberClose = "<image_id>", "</image_id>"
 )
 
-const spokenEnd = "<|tts_eos|>"
+// The marks around words that are to be heard.
+const (
+	spokenStart = "<|tts_bos|>"
+	spokenEnd   = "<|tts_eos|>"
+)
 
 func (t *tokenizer) sceneMarks() marks {
 	return marks{t.special[sceneOpen], t.special[sceneClose], t.special[sliceOpen], t.special[sliceClose], t.text(nil, "\n")[0]}
@@ -209,6 +213,9 @@ func (t *tokenizer) omniPrompt(c *chat) (ids []int, system int, err error) {
 	if !omniThinks(c) {
 		w.markup("\n" + thinkClose + "\n\n")
 	}
+	if c.spoken {
+		w.markup(spokenStart)
+	}
 	w.flush()
 	return w.ids, system, nil
 }
@@ -344,10 +351,16 @@ type omniReply struct {
 	*reply
 	blank  string // line ends that are dropped if nothing follows them in their part
 	inside bool   // the answer has begun
+	spoken bool   // it is heard, and ends where its words do
 }
 
 func (r *omniReply) add(id int) delta {
 	if r.t.names[id] == spokenEnd && !r.calling {
+		if r.spoken {
+			d := r.end()
+			r.done = true
+			return d
+		}
 		return delta{} // what follows words that are to be heard, which the model writes after a spoken question too
 	}
 	d := r.reply.add(id)
@@ -373,6 +386,12 @@ func (r *omniReply) add(id int) delta {
 		r.blank = ""
 	}
 	return d
+}
+
+// speaks tells whether a token that comes next is a word to be heard.
+func (r *omniReply) speaks(id int) bool {
+	_, special := r.t.names[id]
+	return r.spoken && !special && !r.calling && !r.thinking
 }
 
 // hold gives s without the line ends it ends in, after those that were held before.
