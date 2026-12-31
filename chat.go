@@ -247,6 +247,8 @@ type part struct {
 	video   *video
 }
 
+func (x part) said() bool { return x.picture == nil && x.video == nil }
+
 // trimParts trims the parts as if they were one text, up to a picture.
 func trimParts(all []part) []part {
 	all = slices.Clone(all)

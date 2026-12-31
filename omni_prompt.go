@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -24,7 +25,8 @@ func loadOmniTokenizer(path string) (*tokenizer, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := t.controls(path, imStart, imEnd, endOfText, thinkOpen, thinkClose, callOpen, callClose, resultOpen, resultClose, soundOpen, soundClose); err != nil {
+	if err := t.controls(path, imStart, imEnd, endOfText, thinkOpen, thinkClose, callOpen, callClose, resultOpen, resultClose, soundOpen, soundClose,
+		sceneOpen, sceneClose, sliceOpen, sliceClose, numberOpen, numberClose); err != nil {
 		return nil, err
 	}
 	t.ends = []int{t.special[imEnd], t.special[endOfText]}
@@ -53,20 +55,51 @@ type omniWriter struct {
 	ids      []int
 	open     strings.Builder
 	pictures pictures
+	seen     int // pictures so far
+}
+
+// The marks of what is seen. A picture has a number, from 0 on, and a video's frame has none.
+const (
+	sceneOpen, sceneClose   = "<image>", "</image>"
+	sliceOpen, sliceClose   = "<slice>", "</slice>"
+	numberOpen, numberClose = "<image_id>", "</image_id>"
+)
+
+const spokenEnd = "<|tts_eos|>"
+
+func (t *tokenizer) sceneMarks() marks {
+	return marks{t.special[sceneOpen], t.special[sceneClose], t.special[sliceOpen], t.special[sliceClose], t.text(nil, "\n")[0]}
 }
 
 func (w *omniWriter) say(all []part) {
 	for _, x := range all {
-		if x.picture == nil {
+		switch {
+		case x.video != nil:
+			for i, p := range x.video.pairs {
+				if i > 0 {
+					w.text("\n")
+				}
+				w.show(p)
+			}
+		case x.picture == nil:
 			w.text(x.text)
-			continue
+		case x.picture.scene != nil:
+			w.markup(numberOpen + strconv.Itoa(w.seen) + numberClose)
+			w.seen++
+			w.show(x.picture)
+		default:
+			w.markup(soundOpen)
+			w.show(x.picture)
+			w.markup(soundClose)
 		}
-		w.pictures[x.picture.id] = x.picture
-		w.markup(soundOpen)
-		for i := range x.picture.cols {
-			w.ids = append(w.ids, x.picture.id+i)
-		}
-		w.markup(soundClose)
+	}
+}
+
+func (w *omniWriter) show(p *picture) {
+	w.flush()
+	w.pictures[p.id] = p
+	for i := range p.cols {
+		w.ids = append(w.ids, p.id+i)
 	}
 }
 
@@ -112,10 +145,12 @@ func (t *tokenizer) omniPrompt(c *chat) (ids []int, system int, err error) {
 			return nil, 0, fmt.Errorf("message %d: %w", i, err)
 		}
 		switch says := contents[i]; {
-		case len(says) == 1 && says[0].picture == nil:
+		case len(says) == 1 && says[0].said():
 			texts[i] = says[0].text
 		case len(says) > 0 && m.Role != "user" && m.Role != "system" && m.Role != "developer":
-			return nil, 0, fmt.Errorf("message %d: a sound from the %s", i, m.Role)
+			return nil, 0, fmt.Errorf("message %d: a sound or a picture from the %s", i, m.Role)
+		case m.Role != "user" && slices.ContainsFunc(says, func(x part) bool { return x.video != nil || x.picture != nil && x.picture.scene != nil }):
+			return nil, 0, fmt.Errorf("message %d: a picture from the %s", i, m.Role)
 		}
 	}
 	// The template takes one system message, the first. Several at the start become one.
@@ -287,21 +322,21 @@ func omniParts(raw json.RawMessage, e eyes) (all []part, err error) {
 	}
 	joined := all[:0:0]
 	for _, x := range all {
-		if n := len(joined); x.picture == nil && n > 0 && joined[n-1].picture == nil {
+		if n := len(joined); x.said() && n > 0 && joined[n-1].said() {
 			joined[n-1].text += x.text
 		} else {
 			joined = append(joined, x)
 		}
 	}
 	if n := len(joined); n > 0 {
-		if joined[0].picture == nil {
+		if joined[0].said() {
 			joined[0].text = strings.TrimLeftFunc(joined[0].text, pySpace)
 		}
-		if joined[n-1].picture == nil {
+		if joined[n-1].said() {
 			joined[n-1].text = strings.TrimRightFunc(joined[n-1].text, pySpace)
 		}
 	}
-	return slices.DeleteFunc(joined, func(x part) bool { return x.picture == nil && x.text == "" }), nil
+	return slices.DeleteFunc(joined, func(x part) bool { return x.said() && x.text == "" }), nil
 }
 
 // omniReply reads a reply. The empty lines between its parts belong to none of them.
@@ -312,6 +347,9 @@ type omniReply struct {
 }
 
 func (r *omniReply) add(id int) delta {
+	if r.t.names[id] == spokenEnd && !r.calling {
+		return delta{} // what follows words that are to be heard, which the model writes after a spoken question too
+	}
 	d := r.reply.add(id)
 	if d.call != nil {
 		r.blank = ""

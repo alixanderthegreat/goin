@@ -41,6 +41,7 @@ type picture struct {
 	second     []uint8   // a video's later frame of the two, or nil
 	vectors    []float32 // what its tokens are to the model, once the tower has seen it
 	sound      []float32 // its samples if it is no picture but a sound, whose tokens are in one row
+	scene      *scene    // the views it is made of and its tokens, in one row, if it is MiniCPM-o's
 }
 
 // lens is how a model's tower takes a picture apart.
@@ -48,6 +49,7 @@ type lens struct {
 	patch  int  // pixels on a side of a patch
 	token  int  // patches on a side of a token
 	raster bool // the patches go row by row, and not token by token
+	nested bool // a token's 16 patches go four by four, in squares
 }
 
 func (l lens) line() int   { return l.patch * l.token }
@@ -140,13 +142,13 @@ func (a pictures) look(ctx context.Context, ids []int, see func(*picture) error)
 }
 
 // spot is where a token is for the rotations: a time, a row and a column. Text goes on by one in all three. A picture's
-// tokens have the time of its start, and the rows and columns from there on.
-type spot [3]int32
+// tokens have the time of its start, and the rows and columns from there on. The fourth is how many more places to leave free after it.
+type spot [4]int32
 
 var noSpot = spot{-1, -1, -1} // before the first token
 
 func (a pictures) next(last spot, id int, c *config) (spot, error) {
-	n := max(last[0], last[1], last[2]) + 1
+	n := max(last[0], last[1], last[2]) + 1 + last[3]
 	if id >= 0 && id < c.Vocab {
 		return spot{n, n, n}, nil
 	}
@@ -159,6 +161,13 @@ func (a pictures) next(last spot, id int, c *config) (spot, error) {
 	}
 	if at > 0 {
 		n = last[0]
+	}
+	if p.scene != nil {
+		if at == 0 {
+			n += p.scene.apart
+		}
+		to := p.scene.tokens[at].at
+		return spot{n, n + to[1], n + to[2], to[3]}, nil
 	}
 	return spot{n, n + int32(at/p.cols), n + int32(at%p.cols)}, nil
 }
@@ -333,6 +342,9 @@ func (p *picture) patch(i int) (row, col int) {
 		return i / (p.cols * side), i % (p.cols * side)
 	}
 	token, in := i/(side*side), i%(side*side)
+	if p.lens.nested {
+		in = in/8*8 + in/4%2*2 + in/2%2*4 + in%2 // from squares of four to rows
+	}
 	return token/p.cols*side + in/side, token%p.cols*side + in%side
 }
 

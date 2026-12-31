@@ -20,8 +20,8 @@ type gpus struct {
 	checks int // and in a check
 	seqs   []*seq
 	paces  paces
-	tower  *tower // on the first card, or nil
-	ears   *ears  // there too, or nil
+	tower  seer  // on the first card, or nil
+	ears   *ears // there too, or nil
 }
 
 // seq is a sequence on the cards. It shares nothing with the others but the weights and the pool that its keys and
@@ -247,17 +247,31 @@ func (q *seq) step(id int, want bool) ([]float32, error) {
 // see lets the sequences take pictures, of up to so many pixels.
 func (a *gpus) see(pixels int) error {
 	g := a.parts[0]
-	return g.d.Do(func() (err error) {
-		a.tower, err = g.newTower(g.m.vision, pixels)
+	return g.d.Do(func() error {
+		t, err := g.newTower(g.m.vision, pixels)
+		if err == nil {
+			a.tower = t
+		}
 		return err
 	})
 }
 
-// hear lets the sequences take sounds, if the checkpoint in dir has what it takes. It tells whether it has.
-func (a *gpus) hear(dir string) (ok bool, err error) {
+// seer sets a picture's vectors. It uses the card only within on.
+type seer interface {
+	see(p *picture, on func(func() error) error) error
+}
+
+// sense lets the sequences take sounds and, if pictures is set, those, as far as the checkpoint in dir has what it takes.
+func (a *gpus) sense(dir string, pictures bool) (sees, hears bool, err error) {
 	g := a.parts[0]
-	a.ears, err = loadEars(dir, &g.board, g.c.Hidden)
-	return a.ears != nil, err
+	if a.ears, err = loadEars(dir, &g.board, g.c.Hidden); err != nil || !pictures {
+		return false, a.ears != nil, err
+	}
+	e, err := loadOmniEyes(dir, &g.board, g.c.Hidden, g.m.embed.row)
+	if e != nil {
+		a.tower = e
+	}
+	return e != nil, a.ears != nil, err
 }
 
 // batches makes prompts run up to rows tokens at a time, on the tensor cores if fast is set and the cards have them.

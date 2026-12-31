@@ -105,6 +105,17 @@ func TestOmniReply(t *testing.T) {
 	}
 }
 
+// TestOmniSpokenEnd: the mark after words that are to be heard is no part of them.
+func TestOmniSpokenEnd(t *testing.T) {
+	k := mustOmniTokenizer(t, omniTextDir)
+	const mark = 1 << 20
+	k.names[mark] = spokenEnd
+	all, _ := collect(omniFormat(k).reader(&chat{}, "call"), append(k.markup(nil, "Oslo."), mark, k.special[imEnd]))
+	if all.content != "Oslo." {
+		t.Errorf("got %q", all.content)
+	}
+}
+
 // TestOmniRoundTrip writes a reply back as the next request's history, and expects the tokens the model made: then nothing of it
 // is read again.
 func TestOmniRoundTrip(t *testing.T) {

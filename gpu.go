@@ -405,7 +405,7 @@ func (g *gpu) turnAt(to cuda.Buf, pos, n int) (turns [3]cuda.Buf, starts cuda.Bu
 	first := pos / g.c.Block
 	starts = to + cuda.Buf(4*len(x)) - cuda.Buf(12*first) // the kernel counts from the first block of all
 	for b := first; b < (pos+n)/g.c.Block; b++ {
-		x = append(x, g.spots[b*g.c.Block][:]...)
+		x = append(x, g.spots[b*g.c.Block][:3]...)
 	}
 	return turns, starts, cuda.Upload(to, x)
 }

@@ -107,7 +107,7 @@ func TestEarsReal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, err := omniSenses{}.hear(base64.StdEncoding.EncodeToString(file))
+	p, err := omniSenses{hears: true}.hear(base64.StdEncoding.EncodeToString(file))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,7 +143,7 @@ func TestSoundPrompt(t *testing.T) {
 		return c, ids, err
 	}
 	said := `[{"type":"text","text":" What is this?"},{"type":"input_audio","input_audio":{"data":"` + sound + `","format":"wav"}},{"type":"text","text":"Tell me. "}]`
-	c, ids, err := ask(said, omniSenses{})
+	c, ids, err := ask(said, omniSenses{hears: true})
 	if err != nil || len(c.pictures) != 1 {
 		t.Fatal(len(c.pictures), err)
 	}
@@ -175,9 +175,10 @@ func TestSoundPrompt(t *testing.T) {
 	}{
 		"no ears":   {said, qwenEyes(1 << 20)},
 		"nobody":    {said, nil},
-		"no sound":  {`[{"type":"input_audio","input_audio":{"data":"aGVsbG8="}}]`, omniSenses{}},
-		"too short": {`[{"type":"input_audio","input_audio":{"data":"` + wavOf(tones(300)) + `"}}]`, omniSenses{}},
-		"a picture": {`[{"type":"image_url","image_url":{"url":"x"}}]`, omniSenses{}},
+		"no sound":  {`[{"type":"input_audio","input_audio":{"data":"aGVsbG8="}}]`, omniSenses{hears: true}},
+		"too short": {`[{"type":"input_audio","input_audio":{"data":"` + wavOf(tones(300)) + `"}}]`, omniSenses{hears: true}},
+		"no senses": {said, omniSenses{}},
+		"a picture": {`[{"type":"image_url","image_url":{"url":"x"}}]`, omniSenses{sees: true}},
 	} {
 		if _, _, err := ask(x.content, x.e); err == nil {
 			t.Errorf("%s: no error", name)
