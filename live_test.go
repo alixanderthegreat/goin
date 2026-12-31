@@ -292,17 +292,29 @@ func TestLiveUpdate(t *testing.T) {
 		{`{"output_modalities":["text","audio"]}`, true},
 		{`{"audio":{"input":{"format":{"type":"audio/pcmu"}}}}`, true},
 		{`{"audio":{"output":{"voice":"marin"}}}`, true},
+		{`{"audio":{"output":{"voice":"mary"}}}`, false},
 		{`{"instructions":"Not this.","tools":[{}]}`, true},
 	} {
 		var s liveSession
 		if err := json.Unmarshal([]byte(x.say), &s); err != nil {
 			t.Fatal(err)
 		}
-		k := &liveTalk{rate: voiceRate, l: &live{}}
+		mary := &picture{}
+		v := &voice{sounder: &sounder{voices: map[string]*soundVoice{defaultVoice: {}, "mary": {}}}, samples: map[string]*picture{"mary": mary}}
+		k := &liveTalk{s: &server{voice: v}, rate: voiceRate, l: &live{voice: &liveVoice{v: v, name: defaultVoice}}}
 		if err := k.update(&s); (err != nil) != x.fails {
 			t.Errorf("%s: %v", x.say, err)
 		} else if x.fails && k.l.who != "" {
 			t.Errorf("%s changed the instructions", x.say)
+		} else if named := strings.Contains(x.say, "mary"); named != (k.l.voice.name == "mary") || named != (k.l.sample == mary) {
+			t.Errorf("%s: it speaks as %s", x.say, k.l.voice.name)
+		}
+		if k.begun = true; !x.fails && k.l.voice.name != "mary" {
+			s = liveSession{}
+			s.Audio.Output.Voice = "mary"
+			if k.update(&s) == nil {
+				t.Error("the voice changed in a conversation")
+			}
 		}
 	}
 }

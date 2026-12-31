@@ -120,7 +120,7 @@ func (s *server) realtime(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(context.Background(), liveLongest)
 	defer cancel()
 	t := &liveTalk{s: s, w: c, id: "sess_" + strings.ToLower(rand.Text()), rate: voiceRate, leave: cancel}
-	t.l = &live{t: s.t, m: marks, out: t, voice: &liveVoice{v: s.voice}, sample: s.voice.sample}
+	t.l = &live{t: s.t, m: marks, out: t, voice: &liveVoice{v: s.voice, name: defaultVoice}, sample: s.voice.samples[defaultVoice]}
 	units, err := t.run(ctx)
 	code, why := uint16(1000), ""
 	switch {
@@ -332,8 +332,14 @@ func (t *liveTalk) update(x *liveSession) error {
 	if f := x.Audio.Output.Format; (f.Type != "" || f.Rate != 0) && (f.Type != "audio/pcm" || f.Rate != voiceRate && f.Rate != 0) {
 		return badRequest("audio.output.format: only audio/pcm of %d samples a second is supported", voiceRate)
 	}
-	if v := x.Audio.Output.Voice; v != "" && v != "default" {
-		return badRequest("audio.output.voice: there is one voice, default, and no %q", v)
+	name := x.Audio.Output.Voice
+	if name != "" {
+		if _, err := t.s.voice.named("audio.output.voice", name); err != nil {
+			return err
+		}
+		if name != t.l.voice.name && t.begun {
+			return badRequest("audio.output.voice can't change in a conversation")
+		}
 	}
 	written := t.written
 	switch {
@@ -374,6 +380,9 @@ func (t *liveTalk) update(x *liveSession) error {
 		t.only = only
 	}
 	t.rate, t.written, t.l.tools = rate, written, tools
+	if name != "" {
+		t.l.voice.name, t.l.sample = name, t.s.voice.samples[name]
+	}
 	if x.Instructions != nil {
 		t.l.who = *x.Instructions
 	}
@@ -396,7 +405,7 @@ func (t *liveTalk) session() any {
 		"output_modalities": []string{map[bool]string{false: "audio", true: "text"}[t.written]},
 		"audio": map[string]any{
 			"input":  input,
-			"output": map[string]any{"format": liveFormat{"audio/pcm", voiceRate}, "voice": "default"}}}
+			"output": map[string]any{"format": liveFormat{"audio/pcm", voiceRate}, "voice": t.l.voice.name, "voices": t.s.voice.names()}}}
 }
 
 // passed takes a piece that the voice's filter is done with.

@@ -409,7 +409,7 @@ func (s *server) loadQwen(o chatOptions, kind string, cards, layers []int) (_ []
 			s.eyes = e
 		}
 		if o.voice > 0 {
-			if s.voice, err = loadVoice(o.dir, filepath.Join(o.dir, "voice"), g.parts[len(g.parts)-1], o.voice); err != nil {
+			if s.voice, err = loadVoice(o.dir, g.parts[len(g.parts)-1], o.voice); err != nil {
 				return nil, 0, fmt.Errorf("%w (-voice 0 does without one)", err)
 			}
 			if s.voice != nil && g.ears != nil {

@@ -20,8 +20,9 @@ const (
 // liveVoice says a live conversation's turns, a second at a time.
 type liveVoice struct {
 	v      *voice
-	open   bool // in a turn, with v's lock
-	fresh  bool // its first second
+	name   string // of the one it speaks with
+	open   bool   // in a turn, with v's lock
+	fresh  bool   // its first second
 	heard  *voiced
 	tokens []int // to be heard yet
 	flat   int   // frames to make silent
@@ -36,7 +37,7 @@ func (l *liveVoice) say(words []word, ends bool) (sound []float32, err error) {
 		v.mu.Lock()
 		l.open, l.fresh, l.tokens, l.flat, l.made = true, true, slices.Repeat([]int{liveSilence}, liveQuiet), liveFlat, 0
 		v.turn.at, v.turn.random = 0, rand.New(rand.NewPCG(rand.Uint64(), 0))
-		if l.heard, err = v.sounder.begin(v.on); err != nil {
+		if l.heard, err = v.sounder.begin(l.name, v.on); err != nil {
 			return nil, err
 		}
 	}

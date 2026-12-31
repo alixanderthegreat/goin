@@ -26,8 +26,19 @@ mkdir MiniCPM-o-5_5.goin/voice
 python tools/sound_pack.py MiniCPM-o-5_5 MiniCPM-o-5_5/assets/ref_audio_en.wav MiniCPM-o-5_5.goin/voice/sound.safetensors
 ```
 
-`ref_audio_en.wav` is the makers' English sample. Another recording should give another voice, which
-we haven't tried: use your own, or that of somebody who agreed to it.
+`ref_audio_en.wav` is the makers' English sample, and the model speaks in a copy of that voice.
+
+**For more voices,** put a recording of each in a folder, five to seven seconds of clear speech. Use your own voice, one that is made up, or that of
+somebody who agreed to it:
+
+```sh
+mkdir MiniCPM-o-5_5.goin/voices
+python tools/sound_pack.py MiniCPM-o-5_5 recordings MiniCPM-o-5_5.goin/voices     # recordings/ada.wav makes the voice ada
+```
+
+They are small files beside the sound model, and the server finds them when it starts. A client asks for one by its name. The first answer in
+another voice than the last comes about 0.3 seconds later, and a full second with recordings of 14 seconds. The longest one also takes memory on
+the card, 66 MB for every second. 30 seconds are the most.
 
 ## Talk with it
 
@@ -36,6 +47,7 @@ On the machine with your microphone, which has to be Linux with PipeWire:
 ```sh
 goin talk http://127.0.0.1:11435
 goin talk -camera /dev/video0 http://127.0.0.1:11435     # it sees you too; this needs ffmpeg
+goin talk -voice ada http://127.0.0.1:11435              # in another voice
 ```
 
 Just speak. Enter cuts it short, and Ctrl-C ends the conversation. Wear headphones, or it hears itself; `-speakers` does without them, but then
@@ -92,6 +104,9 @@ With `"stream": true` and `"format": "pcm16"` the sound comes in pieces while th
 **To have it hear one person only**, put a sample of their voice in `session.update`: `{"audio": {"input": {"speaker": {"sample": "..."}}}}`, three
 seconds or more in base64, as 16-bit samples at the rate of the session's sound; ten are better. `null` lets everybody in again. The server
 then sends `input_audio_buffer.speech_started` and `speech_stopped` for that person. In `session.created`, `speaker` is there only if the server can do this.
+
+**To have it speak in another voice**, name it in `session.update` before you send sound: `{"audio": {"output": {"voice": "ada"}}}`. `session.created`
+lists them in `audio.output.voices`. In `/v1/chat/completions` it is `"audio": {"voice": "ada"}`.
 
 It answers with OpenAI's events for sound, transcript and function calls. There is no button to press and no pause to detect: when to speak is
 the model's decision, taken once a second.
@@ -151,7 +166,7 @@ asked to. The slowest second took 0.77 s of work, so it never fell behind.
 ## What it doesn't do
 
 - **One live conversation at a time**, of an hour at most. It remembers up to 32,768 tokens and then forgets the older half.
-- **One voice**, the one that was packed.
+- **One voice in a conversation:** it is chosen before the first second of sound.
 - **No thinking and no `grammar` in a spoken answer.** In writing it thinks only when asked, with `reasoning_effort` or `enable_thinking`.
 - **Sound in a chat:** 16 kHz WAV, up to 20 minutes. Only English and Chinese speech have been tried.
 - **Not tried yet:** a noisy room, and several people talking at once.

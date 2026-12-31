@@ -7,18 +7,20 @@ import (
 	"math/rand/v2"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/alixanderthegreat/goin/cuda"
 )
 
 const (
-	soundBands  = 80
-	soundAhead  = 3   // the tokens that a token's sound depends on after it
-	soundRecent = 100 // the frames, two for a token, that a voice remembers beside its sample
-	soundMost   = 60  // the frames of a piece
-	soundSteps  = 10  // from noise to a spectrum
-	soundGuide  = 0.7 // how far to go from what it would be without the words
+	soundBands   = 80
+	soundAhead   = 3    // the tokens that a token's sound depends on after it
+	soundRecent  = 100  // the frames, two for a token, that a voice remembers beside its sample
+	soundMost    = 60   // the frames of a piece
+	voiceLongest = 1500 // and of a voice's sample: 30 s
+	soundSteps   = 10   // from noise to a spectrum
+	soundGuide   = 0.7  // how far to go from what it would be without the words
 )
 
 // sounder makes sound of sound tokens, as MiniCPM-o's token2wav does: a flow makes a spectrum of them in a few steps, in a voice it has a
@@ -31,11 +33,11 @@ type sounder struct {
 	inner int
 	vocoder
 
-	tokens    []float32 // the vector of every sound token, on the host
-	speaker   []float32 // what the voice adds to a frame
-	sample    int       // the frames of the voice's sample
-	recording []float32 // and its samples, or nil
-	noise     []float32
+	tokens []float32 // the vector of every sound token, on the host
+	voices map[string]*soundVoice
+	voice  *soundVoice // whose sample it has read, or nil
+	most   int         // the frames of the longest sample
+	noise  []float32
 
 	embeds       [2]soundEmbed // for the tokens, and for the frames they become
 	ahead, after halfMat       // the convolutions that look at the next tokens
@@ -58,6 +60,17 @@ type sounder struct {
 	x, normed, q, k, v, seen, wide, at cuda.Buf
 	rows                               int
 }
+
+// soundVoice is a voice to speak with, as its sample gives it.
+type soundVoice struct {
+	tokens    []int     // the sample's sound tokens, and the first of them again to look at
+	mels      []float32 // its spectrum
+	frames    int       // of that
+	speaker   []float32 // what the voice adds to a frame
+	recording []float32 // the sample itself, or nil
+}
+
+const defaultVoice = "default"
 
 type soundEmbed struct {
 	w    halfMat
@@ -112,8 +125,9 @@ func (p *places) trim(first, last int) {
 
 const soundPart = "flow."
 
-// loadSounder puts the sound model of dir on a card. It gives nil if there is none.
-func loadSounder(dir string, on *board, steps int) (*sounder, error) {
+// loadSounder puts the sound model of dir on a card. It gives nil if there is none. The voice in dir is the default one, and every file in the
+// folder voices is another, by its name.
+func loadSounder(dir, voices string, on *board, steps int) (*sounder, error) {
 	paths, err := filepath.Glob(filepath.Join(dir, "*.safetensors"))
 	if err != nil || len(paths) == 0 {
 		return nil, err
@@ -122,14 +136,30 @@ func loadSounder(dir string, on *board, steps int) (*sounder, error) {
 	if err != nil {
 		return nil, err
 	}
-	words, mels, spoken := l.tensors[soundPart+"input_embedding.weight"], l.tensors["voice.mels"], l.tensors["voice.tokens"]
+	words := l.tensors[soundPart+"input_embedding.weight"]
 	ffn := l.tensors[soundPart+"encoder.encoders.0.feed_forward.w_1.weight"]
-	if words == nil || mels == nil || spoken == nil || ffn == nil || words.cols%whisperHead != 0 || mels.cols != soundBands || mels.rows != 2*spoken.cols {
-		return nil, fmt.Errorf("%s: not a sound model with a voice", dir)
+	if words == nil || ffn == nil || words.cols%whisperHead != 0 {
+		return nil, fmt.Errorf("%s: not a sound model", dir)
 	}
-	s := &sounder{g: &board{d: on.d, s: on.s}, n: words.cols, inner: ffn.rows, sample: mels.rows, tokens: words.floats()}
-	if t := l.tensors["voice.samples"]; t != nil {
-		s.recording = t.floats()
+	s := &sounder{g: &board{d: on.d, s: on.s}, n: words.cols, inner: ffn.rows, tokens: words.floats(), voices: map[string]*soundVoice{}}
+	if err := s.addVoice(l, l.tensors, defaultVoice); err != nil {
+		return nil, fmt.Errorf("%s: %w", dir, err)
+	}
+	others, err := filepath.Glob(filepath.Join(voices, "*.safetensors"))
+	if err != nil {
+		return nil, err
+	}
+	for _, path := range others {
+		name, tensors := strings.TrimSuffix(filepath.Base(path), ".safetensors"), map[string]*tensor{}
+		if err := readTensors(path, tensors); err != nil {
+			return nil, err
+		}
+		if s.voices[name] != nil {
+			return nil, fmt.Errorf("%s: the voice %s is the sound model's own", path, name)
+		}
+		if err := s.addVoice(l, tensors, name); err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
+		}
 	}
 	err = on.d.Do(func() (err error) {
 		if s.g.k, err = s.g.d.Sound(); err != nil {
@@ -142,28 +172,49 @@ func loadSounder(dir string, on *board, steps int) (*sounder, error) {
 	if err != nil {
 		return nil, err
 	}
-	sample := make([]int, spoken.cols, spoken.cols+soundAhead)
-	for i, x := range spoken.floats() {
-		if sample[i] = int(x); x < 0 || sample[i] >= words.rows {
-			return nil, fmt.Errorf("%s: a voice with sound token %v", dir, x)
+	return s, s.listen(s.voices[defaultVoice], s.g.d.Do)
+}
+
+// addVoice takes a voice of a file's tensors. l has the sound model.
+func (s *sounder) addVoice(l *loader, tensors map[string]*tensor, name string) error {
+	mels, spoken, speaker := tensors["voice.mels"], tensors["voice.tokens"], tensors["voice.speaker"]
+	for _, t := range []*tensor{mels, spoken, speaker} {
+		if t == nil || t.dtype != "F32" || len(t.data) != 4*t.rows*t.cols {
+			return errors.New("it has no voice")
 		}
 	}
-	return s, s.listen(append(sample, sample[:soundAhead]...), mels.floats())
+	if mels.cols != soundBands || spoken.cols < soundAhead || mels.rows != 2*spoken.cols || speaker.rows*speaker.cols != 192 {
+		return errors.New("its voice has another form")
+	}
+	if mels.rows > voiceLongest {
+		return fmt.Errorf("its voice has a sample of %d seconds, and %d are the most", mels.rows/50, voiceLongest/50)
+	}
+	v := &soundVoice{frames: mels.rows, mels: mels.floats()}
+	for _, x := range spoken.floats() {
+		if x < 0 || int(x) >= len(s.tokens)/s.n {
+			return fmt.Errorf("a voice with sound token %v", x)
+		}
+		v.tokens = append(v.tokens, int(x))
+	}
+	v.tokens = append(v.tokens, v.tokens[:soundAhead]...)
+	x := speaker.floats()
+	toUnit(x)
+	v.speaker = s.times1(l, "spk_embed_affine_layer", soundBands, x)
+	if t := tensors["voice.samples"]; t != nil {
+		v.recording = t.floats()
+	}
+	s.voices[name], s.most = v, max(s.most, v.frames)
+	return l.err
 }
 
 func (s *sounder) upload(l *loader, steps int) {
 	g, n := s.g, s.n
-	room := s.sample + soundRecent + soundMost
-	s.rows = 2 * max(s.sample, soundMost)
+	room := s.most + soundRecent + soundMost
+	s.rows = 2 * max(s.most, soundMost)
 	u := whisperLoader{l: l, g: g, n: n}
 	full := func(name string, out, in int) halfMat { return u.matrix(soundPart+name, out, in, in, true) }
 	conv := func(name string, k int) halfMat { return u.matrix(soundPart+name, n, n*k, k, true) }
 
-	if t := l.find("voice.speaker", 1, 192); t != nil {
-		x := t.floats()
-		toUnit(x)
-		s.speaker = s.times1(l, "spk_embed_affine_layer", soundBands, x)
-	}
 	for i, name := range []string{"encoder.embed.out.", "encoder.up_embed.out."} {
 		s.embeds[i] = soundEmbed{full(name+"0", n, n), u.norm(soundPart + name + "1")}
 	}
@@ -353,11 +404,15 @@ type voiced struct {
 	uttered
 }
 
-// listen reads the voice's sample, which every turn starts after.
-func (s *sounder) listen(tokens []int, mels []float32) error {
-	t := &voiced{known: s.start}
+// listen reads a voice's sample, which every turn starts after. There is room for one at a time.
+func (s *sounder) listen(v *soundVoice, on func(func() error) error) error {
+	t := &voiced{}
+	for i := range t.known {
+		t.known[i].room = s.start[i].room
+	}
+	s.voice = v
 	pasts := len(s.times) * len(s.blocks) * 2 * 2 * 2 * s.n
-	err := s.g.d.Do(func() error {
+	err := on(func() error {
 		s.g.s.Clear(s.past, pasts)
 		for _, b := range s.early {
 			s.g.s.Clear(b, 2*s.n)
@@ -367,11 +422,11 @@ func (s *sounder) listen(tokens []int, mels []float32) error {
 	if err != nil {
 		return err
 	}
-	if _, err := s.spectrum(t, tokens, mels, false, s.g.d.Do); err != nil {
+	if _, err := s.spectrum(t, v.tokens, v.mels, false, on); err != nil {
 		return err
 	}
 	s.start = t.known
-	return s.g.d.Do(func() error {
+	return on(func() error {
 		s.g.s.Copy(s.voicePast, s.past, pasts)
 		for i, b := range s.early {
 			s.g.s.Copy(s.earlyPast[i], b, 2*s.n)
@@ -380,8 +435,18 @@ func (s *sounder) listen(tokens []int, mels []float32) error {
 	})
 }
 
-// begin starts a turn. The sounder has room for one at a time: hold its lock.
-func (s *sounder) begin(on func(func() error) error) (*voiced, error) {
+// begin starts a turn in a voice. The sounder has room for one at a time: hold its lock.
+func (s *sounder) begin(name string, on func(func() error) error) (*voiced, error) {
+	v := s.voices[name]
+	if v == nil {
+		return nil, fmt.Errorf("there is no voice %q", name)
+	}
+	if v != s.voice {
+		if err := s.listen(v, on); err != nil {
+			s.voice = nil // it may have read a part
+			return nil, err
+		}
+	}
 	return &voiced{known: s.start}, on(func() error {
 		s.g.s.Copy(s.past, s.voicePast, len(s.times)*len(s.blocks)*2*2*2*s.n)
 		for i, b := range s.early {
@@ -401,8 +466,8 @@ func (s *sounder) spectrum(t *voiced, tokens []int, mels []float32, last bool, o
 	if rows < 1 || len(tokens) > s.rows || mels == nil && frames > soundMost {
 		return nil, fmt.Errorf("%d sound tokens at once", len(tokens))
 	}
-	t.known[0].trim(s.sample/2, soundRecent/2)
-	t.known[1].trim(s.sample, soundRecent)
+	t.known[0].trim(s.voice.frames/2, soundRecent/2)
+	t.known[1].trim(s.voice.frames, soundRecent)
 	before := len(t.known[1].rows)
 	mu, err := s.encode(t, tokens, rows, on)
 	if err != nil {
@@ -414,7 +479,7 @@ func (s *sounder) spectrum(t *voiced, tokens []int, mels []float32, last bool, o
 	for i := range frames {
 		row := in[i*4*soundBands:]
 		copy(row[soundBands:], mu[i*soundBands:][:soundBands])
-		copy(row[2*soundBands:], s.speaker)
+		copy(row[2*soundBands:], s.voice.speaker)
 		if mels != nil {
 			copy(row[3*soundBands:], mels[i*soundBands:][:soundBands])
 		}

@@ -1,6 +1,7 @@
 """Makes what goin speaks with out of MiniCPM-o 5.5's token2wav folder: sound.safetensors, with the flow, the vocoder and a voice.
 
     python sound_pack.py CHECKPOINT VOICE.wav OUT.safetensors
+    python sound_pack.py CHECKPOINT VOICES_DIR OUT_DIR              only a voice for each of the folder's WAV files, for the model's folder voices
     python sound_pack.py CHECKPOINT VOICE.wav SPEECH.wav OUT_DIR     a reference for the tests: the tokens of a recording, said by the voice
 
 It runs the makers' stepaudio2 and s3tokenizer (minicpmo-utils): do that where there is no network.
@@ -15,6 +16,21 @@ from stepaudio2.token2wav import Token2wav
 torch.manual_seed(1)
 torch.set_num_threads(8)
 t = Token2wav(sys.argv[1] + "/assets/token2wav_causal_vocoder", device="cpu")
+
+
+def voice(path):
+    tokens, _, speaker, mels, _ = t._prepare_prompt(path)
+    print(path, tokens.shape[1], "tokens,", mels.shape[1], "frames")
+    heard = torch.from_numpy(librosa.load(path, sr=16000, mono=True)[0].copy())  # what the model hears of the voice in a live talk
+    return {"voice.tokens": tokens[:1].float().contiguous(), "voice.mels": mels[0].clone().contiguous(), "voice.speaker": speaker[:1].clone().contiguous(), "voice.samples": heard}
+
+
+if os.path.isdir(sys.argv[2]):
+    for name in sorted(os.listdir(sys.argv[2])):
+        if name.endswith(".wav"):
+            save_file(voice(f"{sys.argv[2]}/{name}"), f"{sys.argv[3]}/{name[:-4]}.safetensors")
+    sys.exit()
+
 tokens, _, speaker, mels, _ = t._prepare_prompt(sys.argv[2])
 print("the voice:", tokens.shape[1], "tokens,", mels.shape[1], "frames")
 
