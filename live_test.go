@@ -309,12 +309,10 @@ func TestLiveUpdate(t *testing.T) {
 		} else if named := strings.Contains(x.say, "mary"); named != (k.l.voice.name == "mary") || named != (k.l.sample == mary) {
 			t.Errorf("%s: it speaks as %s", x.say, k.l.voice.name)
 		}
-		if k.begun = true; !x.fails && k.l.voice.name != "mary" {
-			s = liveSession{}
-			s.Audio.Output.Voice = "mary"
-			if k.update(&s) == nil {
-				t.Error("the voice changed in a conversation")
-			}
+		k.begun, s = true, liveSession{}
+		s.Audio.Output.Voice = "mary"
+		if err := k.update(&s); err != nil || k.l.voice.name != "mary" || k.l.sample != mary {
+			t.Errorf("in a conversation it can't change to mary, and speaks as %s: %v", k.l.voice.name, err)
 		}
 	}
 }

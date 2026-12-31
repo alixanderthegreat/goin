@@ -337,9 +337,6 @@ func (t *liveTalk) update(x *liveSession) error {
 		if _, err := t.s.voice.named("audio.output.voice", name); err != nil {
 			return err
 		}
-		if name != t.l.voice.name && t.begun {
-			return badRequest("audio.output.voice can't change in a conversation")
-		}
 	}
 	written := t.written
 	switch {
@@ -379,10 +376,13 @@ func (t *liveTalk) update(x *liveSession) error {
 		t.only.stop()
 		t.only = only
 	}
-	t.rate, t.written, t.l.tools = rate, written, tools
-	if name != "" {
+	if name != "" && name != t.l.voice.name { // from the next reply on: one that it is saying keeps its voice
+		if err := t.l.wait(); err != nil {
+			return err
+		}
 		t.l.voice.name, t.l.sample = name, t.s.voice.samples[name]
 	}
+	t.rate, t.written, t.l.tools = rate, written, tools
 	if x.Instructions != nil {
 		t.l.who = *x.Instructions
 	}

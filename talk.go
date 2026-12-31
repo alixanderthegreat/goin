@@ -208,10 +208,14 @@ func (t *headset) run(ctx context.Context, who string, mic io.Reader, speaker io
 	if keys != nil {
 		go func() {
 			for lines := bufio.NewScanner(keys); lines.Scan(); {
-				if !t.earpiece.hush() {
+				say := map[string]any{"type": "response.cancel"}
+				if name := strings.TrimSpace(lines.Text()); name != "" {
+					say = map[string]any{"type": "session.update", "session": map[string]any{"type": "realtime",
+						"audio": map[string]any{"output": map[string]any{"voice": name}}}}
+				} else if !t.earpiece.hush() {
 					continue
 				}
-				if err := t.send(map[string]any{"type": "response.cancel"}); err != nil {
+				if err := t.send(say); err != nil {
 					ended <- err
 					return
 				}
@@ -325,6 +329,7 @@ func splitJPEG(data []byte, end bool) (int, []byte, error) {
 
 // follow does what the server's events say.
 func (t *headset) follow() error {
+	listens := false
 	for {
 		_, data, err := t.s.receive()
 		if err != nil {
@@ -333,13 +338,30 @@ func (t *headset) follow() error {
 		var x struct {
 			Type, Delta string
 			Error       struct{ Message string }
+			Session     struct {
+				Audio struct {
+					Output struct {
+						Voice  string
+						Voices []string
+					}
+				}
+			}
 		}
 		if err := json.Unmarshal(data, &x); err != nil {
 			return fmt.Errorf("the server sent what isn't an event: %w", err)
 		}
 		switch x.Type {
 		case "session.updated":
+			v := x.Session.Audio.Output
+			if listens {
+				fmt.Fprintf(t.screen, "From its next answer on it speaks as %s.\n", v.Voice)
+				continue
+			}
+			listens = true
 			fmt.Fprintln(t.screen, "It listens. Enter cuts it short, Ctrl-C ends the conversation.")
+			if len(v.Voices) > 1 {
+				fmt.Fprintf(t.screen, "It speaks as %s. For another voice, type its name and Enter: %s.\n", v.Voice, strings.Join(v.Voices, ", "))
+			}
 		case "response.created":
 			t.earpiece.begin()
 		case "response.output_audio.delta":
@@ -354,7 +376,10 @@ func (t *headset) follow() error {
 			t.earpiece.end()
 			fmt.Fprintln(t.screen)
 		case "error":
-			return errors.New(x.Error.Message)
+			if !listens {
+				return errors.New(x.Error.Message)
+			}
+			fmt.Fprintln(t.screen, x.Error.Message) // a voice it doesn't have, and the talk goes on
 		}
 	}
 }
