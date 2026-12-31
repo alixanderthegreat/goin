@@ -29,6 +29,7 @@ type gpu struct {
 	table  cuda.Buf
 	all    cuda.Buf
 	answer []float32
+	state  []float32 // where to put what the model made of the last token, or nil
 	seen   pictures
 	spots  []spot
 
@@ -140,7 +141,7 @@ func (g *gpu) use(q *seq, part int) (err error) {
 	if g.ple != nil {
 		g.m.ple.recent = q.recent
 	}
-	g.pos, g.answer, g.seen, g.spots = q.at[part], q.logits, q.seen, q.spots
+	g.pos, g.answer, g.state, g.seen, g.spots = q.at[part], q.logits, q.state, q.seen, q.spots
 	g.table, err = q.upload(part)
 	return err
 }
@@ -293,6 +294,11 @@ func (g *gpu) answerTo(h *gpuHyper, logits []float32) error {
 	g.mul(&head, g.input, g.logits)
 	if err := s.Sync(); err != nil {
 		return err
+	}
+	if g.state != nil {
+		if err := cuda.Download(g.state, g.input.f); err != nil {
+			return err
+		}
 	}
 	return cuda.Download(logits, g.logits)
 }

@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -33,6 +34,7 @@ type server struct {
 	effort   string // the reasoning_effort of a request that names none; "" for the model's own
 	talks    *talks
 	eyes     eyes       // nil if it takes no pictures
+	voice    *voice     // nil if it can't speak
 	failed   chan error // the engine's first error: what it holds after that can't be trusted
 	log      *log.Logger
 	closers  []func() error // give the cards back, in the order the models were loaded
@@ -163,6 +165,8 @@ type request struct {
 	Seed           *uint64         `json:"seed"`
 	Stop           json.RawMessage `json:"stop"`
 	Grammar        string          `json:"grammar"` // what the answer has to follow, in GBNF
+	Modalities     []string        `json:"modalities"`
+	Audio          *spokenAudio    `json:"audio"`
 	Template       struct {
 		Thinking *bool  `json:"enable_thinking"`
 		Effort   string `json:"reasoning_effort"`
@@ -216,7 +220,7 @@ func (s *server) prepare(body io.Reader) (*order, error) {
 		q.Effort = s.effort
 	}
 	q.sampler = s.format.sampler
-	for _, step := range []func() error{q.supported, q.readGrammar, q.readStops, q.readSampler} {
+	for _, step := range []func() error{q.supported, q.readGrammar, q.readStops, q.readSampler, func() error { return q.readVoice(s.voice) }} {
 		if err := step(); err != nil {
 			return nil, err
 		}
@@ -361,6 +365,7 @@ type answer struct {
 	created                  int64
 	reasoning, content       strings.Builder
 	calls                    []*toolCall
+	spoken                   *spokenAnswer // or nil
 	finish                   string
 	made, thought, reused    int
 	aside                    int       // of made, what isn't the answer's: reasoning, and heads of messages
@@ -384,7 +389,7 @@ func (s *server) complete(w http.ResponseWriter, r *http.Request) {
 		if q.Stream {
 			out = &stream{w: w, s: s, a: a}
 		}
-		err = s.run(r.Context(), q, a, out)
+		err = s.reply(r.Context(), q, a, out)
 	}
 	status := http.StatusOK
 	if err != nil {
@@ -399,6 +404,9 @@ func (s *server) complete(w http.ResponseWriter, r *http.Request) {
 		out.end(a.finish, q.StreamOptions.Usage, a.usage(len(q.ids)))
 	} else {
 		m := map[string]any{"role": "assistant", "content": a.content.String()}
+		if a.spoken != nil {
+			m["audio"] = a.spoken.message(q.Audio.Format, a.content.String())
+		}
 		if a.reasoning.Len() > 0 {
 			m["reasoning_content"] = a.reasoning.String()
 		}
@@ -427,8 +435,29 @@ func (s *server) logRequest(status int, q *order, a *answer) {
 		}
 		line += fmt.Sprintf(" prompt_tokens=%d completion_tokens=%d ttft=%s total=%s reused=%d queued=%s thought=%d finish=%s id=%s guessed=%d right=%d", len(q.ids), a.made,
 			since(a.begin, a.answered), since(a.begin, time.Now()), a.reused, since(a.begin, a.started), a.thought, finish, a.id, a.guessed, a.right)
+		if a.spoken != nil {
+			line += fmt.Sprintf(" spoken=%dms first_sound=%s", a.spoken.mouth.length.Milliseconds(), since(a.begin, a.spoken.mouth.first))
+		}
 	}
 	s.log.Print(line)
+}
+
+// reply makes the reply, and says it if that is asked for. The conversation is free again before all of it is said.
+func (s *server) reply(ctx context.Context, q *order, a *answer, out *stream) error {
+	if !q.spoken {
+		return s.run(ctx, q, a, out)
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	a.spoken = s.speak(ctx, q, a, out)
+	err := s.run(ctx, q, a, out)
+	if err != nil {
+		cancel()
+	}
+	if said := a.spoken.mouth.end(); err == nil {
+		err = said
+	}
+	return err
 }
 
 // run waits for the request's turn and makes its reply. out gets it as it comes, if it isn't nil.
@@ -439,6 +468,12 @@ func (s *server) run(ctx context.Context, q *order, a *answer, out *stream) erro
 	}
 	defer s.talks.give(k)
 	a.started = time.Now()
+	if e, ok := k.e.(minder); ok && q.spoken { // a guess comes without what the model made of it
+		drafts := k.drafts
+		k.drafts = 0
+		e.mind(true)
+		defer func() { k.drafts = drafts; e.mind(false) }()
+	}
 	if out != nil {
 		out.begin()
 	}
@@ -463,6 +498,12 @@ func (s *server) run(ctx context.Context, q *order, a *answer, out *stream) erro
 		a.finish = "tool_calls"
 	}
 	return nil
+}
+
+// minder is an engine that can tell what the model made of the last token.
+type minder interface {
+	mind(on bool)
+	minds() []float32
 }
 
 // replier makes one reply, and puts it in a and in out as it comes.
@@ -493,6 +534,7 @@ func (p *replier) make(ctx context.Context, k *talk, logits []float32) error {
 		if err != nil {
 			return err
 		}
+		heard := p.a.spoken != nil && p.r.(speaker).speaks(id)
 		if p.add(id) {
 			a.finish = "stop"
 			return nil
@@ -510,8 +552,14 @@ func (p *replier) make(ctx context.Context, k *talk, logits []float32) error {
 		} else if err != nil {
 			return err
 		}
+		if heard {
+			p.a.spoken.mouth.add(id, k.e.(minder).minds())
+		}
 	}
 }
+
+// speaker is a replyReader that knows which tokens are words to be heard.
+type speaker interface{ speaks(id int) bool }
 
 // pick chooses the next token, by logits or, if there are none, by what k has of them. A grammar is for the answer: the reasoning before it is free, but can't be the end.
 func (p *replier) pick(k *talk, logits []float32) (int, error) {
@@ -633,6 +681,7 @@ func (c *stopper) flush() string {
 
 // stream writes a reply as server-sent events.
 type stream struct {
+	mu    sync.Mutex // the words and their sound come from two sides
 	w     http.ResponseWriter
 	s     *server
 	a     *answer
@@ -682,6 +731,8 @@ func (o *stream) end(finish string, withUsage bool, usage any) {
 }
 
 func (o *stream) send(x any) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
 	io.WriteString(o.w, "data: ")
 	e := json.NewEncoder(o.w)
 	e.SetEscapeHTML(false)

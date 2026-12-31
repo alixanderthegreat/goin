@@ -60,6 +60,11 @@ ears.go, scene.go and omni_eyes.go follow processing_minicpmo.py, mrope_canvas.p
 testdata/ears.json and testdata/scenes.json were made with the same transformers release, whose MiniCPM-V 4.7 omni_eyes.go follows too, by
 tools/ears_fixtures.py and tools/omni_eyes_fixtures.py.
 
+talker.go follows modeling_minicpmo.py of the same checkpoint, and testdata/talker.json was made with it by tools/talker_fixtures.py.
+sound_flow.go and sound_vocoder.go follow the stepaudio2 package of minicpmo-utils 2.0.7, by OpenBMB, Apache License 2.0, whose parts are
+Copyright (c) 2024 Alibaba Inc (authors: Xiang Lyu, Kai Hu), 2025 Tsinghua Univ. (authors: Xingchen Song), 2021 Mobvoi Inc (Binbin Zhang,
+Di Wu) and 2019 Shigeki Karita, all Apache License 2.0.
+
 encoder.go, embed.go and rerank.go follow EmbeddingGemma 2 and Qwen3 in the same transformers release
 (src/transformers/models/embedding_gemma2 and qwen3), Copyright The HuggingFace Inc. team, Google and The Qwen Team, Apache
 License 2.0, and goinfer in what the server takes and gives. testdata/encoder was made with it by tools/encoder_fixtures.py, and holds a
