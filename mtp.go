@@ -24,7 +24,7 @@ func newMTP(l *loader) *mtp {
 		normE:  l.vector("mtp.pre_fc_norm_embedding.weight", c.Hidden, 1),
 		normH:  l.vector("mtp.pre_fc_norm_hidden.weight", c.Streams*c.Hidden, 1), // over all the streams together
 		layer:  newLayer(l, "mtp.layers.0.", "indexed_attention"),
-		mixer:  newHyper(l, "mtp.hyper_connection_mixer.", false),
+		mixer:  newHyper(l, "mtp.hyper_connection_mixer.", "", false),
 	}
 }
 

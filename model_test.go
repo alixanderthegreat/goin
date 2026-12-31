@@ -19,7 +19,7 @@ type golden struct {
 	Logits [][]float32 `json:"logits"`
 }
 
-var fixtures = []string{"sparse", "shapes"}
+var fixtures = []string{"sparse", "shapes", "plain"}
 
 func readGolden(t *testing.T, name string) (g golden) {
 	t.Helper()
@@ -133,20 +133,30 @@ func edit(t *testing.T, path string, change func([]byte) []byte) {
 
 // TestGoldenBites changes one weight of one matrix and expects the comparison to fail.
 func TestGoldenBites(t *testing.T) {
-	const name = "model.layers.0.linear_attn.in_proj_qkv.weight"
-	dir := copyModel(t, "sparse")
-	l, err := open(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	at := l.tensors[name].offset
-	edit(t, filepath.Join(dir, "model.safetensors"), func(b []byte) []byte {
-		w := math.Float32frombits(binary.LittleEndian.Uint32(b[at:]))
-		binary.LittleEndian.PutUint32(b[at:], math.Float32bits(w+0.1))
-		return b
-	})
-	if worst, _ := compare(t, mustLoad(t, dir), readGolden(t, "sparse")); worst <= tolerance {
-		t.Errorf("a changed weight moved the logits by only %v", worst)
+	for model, name := range map[string]string{
+		"sparse": "model.layers.0.linear_attn.in_proj_qkv.weight",
+		"plain":  "model.layers.2.self_attn.q_proj.weight",
+	} {
+		dir := copyModel(t, model)
+		l, err := open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		weight := l.tensors[name]
+		edit(t, filepath.Join(dir, "model.safetensors"), func(b []byte) []byte {
+			at := b[weight.offset:]
+			if weight.dtype == "BF16" { // the upper half of an f32
+				w := math.Float32frombits(uint32(binary.LittleEndian.Uint16(at)) << 16)
+				binary.LittleEndian.PutUint16(at, uint16(math.Float32bits(w+0.1)>>16))
+			} else {
+				w := math.Float32frombits(binary.LittleEndian.Uint32(at))
+				binary.LittleEndian.PutUint32(at, math.Float32bits(w+0.1))
+			}
+			return b
+		})
+		if worst, _ := compare(t, mustLoad(t, dir), readGolden(t, model)); worst <= tolerance {
+			t.Errorf("%s: a changed weight moved the logits by only %v", model, worst)
+		}
 	}
 }
 
@@ -199,17 +209,25 @@ func TestPack(t *testing.T) {
 
 // matrices lists the model's Q4 matrices.
 func matrices(m *model) []*mat {
-	all := []*mat{&m.head, &m.mixer.down, &m.mixer.up, &m.ple.key, &m.ple.value}
+	all := []*mat{&m.head}
+	if !m.c.plain {
+		all = append(all, &m.mixer.down, &m.mixer.up, &m.ple.key, &m.ple.value)
+	}
 	for i := range m.layers {
 		y := &m.layers[i]
-		all = append(all, &y.attnMix.down, &y.attnMix.up, &y.moeMix.down, &y.moeMix.up)
+		if !m.c.plain {
+			all = append(all, &y.attnMix.down, &y.attnMix.up, &y.moeMix.down, &y.moeMix.up)
+		}
 		for e := range y.gate {
 			all = append(all, &y.gate[e], &y.up[e], &y.down[e])
 		}
 		if n := y.lin; n != nil {
 			all = append(all, &n.qkv, &n.z, &n.o)
 		} else {
-			all = append(all, &y.attn.q, &y.attn.k, &y.attn.v, &y.attn.o, &y.attn.index)
+			all = append(all, &y.attn.q, &y.attn.k, &y.attn.v, &y.attn.o)
+			if !m.c.plain {
+				all = append(all, &y.attn.index)
+			}
 		}
 	}
 	return all
@@ -474,6 +492,33 @@ func TestDamage(t *testing.T) {
 	}
 	if _, err := load(filepath.Join(t.TempDir(), "nowhere")); err == nil {
 		t.Error("loaded a folder that doesn't exist")
+	}
+}
+
+// TestPlainRefuses changes a setting of the plain model that this engine would otherwise get wrong without a word.
+func TestPlainRefuses(t *testing.T) {
+	for _, c := range [][3]string{
+		{`"qwen3_5_moe_text"`, `"qwen3_5_text"`, "model_type qwen3_5_text"},
+		{`"silu"`, `"gelu"`, "hidden_act"},
+		{`"num_experts": 8`, `"num_experts": 9`, "calls for 9x48"},
+	} {
+		dir := copyModel(t, "plain")
+		edit(t, filepath.Join(dir, "config.json"), func(b []byte) []byte {
+			if !strings.Contains(string(b), c[0]) {
+				t.Fatalf("nothing to replace: %s", c[0])
+			}
+			return []byte(strings.Replace(string(b), c[0], c[1], 1))
+		})
+		if _, err := load(dir); err == nil || !strings.Contains(err.Error(), c[2]) {
+			t.Errorf("%s: got error %v, want one about %q", c[1], err, c[2])
+		}
+	}
+	c, err := readConfig(filepath.Join("testdata", "plain", "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fits(c); err == nil {
+		t.Error("the cards took a model they can't run")
 	}
 }
 

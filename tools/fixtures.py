@@ -1,6 +1,7 @@
-"""Makes testdata/: small random Qwen4 models and the logits transformers' own Qwen4 code gives for them.
+"""Makes testdata/: small random Qwen4 models and the logits transformers' own Qwen4 code gives for them. The one called plain
+is a Qwen3.5 MoE model, stored as MiniCPM-o 5.5 stores its language half.
 
-    python fixtures.py OUT
+    python fixtures.py OUT [NAME...]
 
 Seeds whose expert or block choices are close to a tie are skipped, so any correct engine picks the same ones.
 """
@@ -42,6 +43,16 @@ MODELS = {
                      "indexed_attention"])),
 }
 
+# With larger weights, the reference's two ways to compute linear attention differ by more than the test allows.
+PLAIN = dict(size=0.6, length=72, eos_at=(9, 30), dtype=torch.bfloat16, config=dict(
+    max_position_embeddings=4096, rms_norm_eps=1e-6, hidden_act="silu", linear_conv_kernel_dim=4, attention_bias=False,
+    tie_word_embeddings=False, vocab_size=96, hidden_size=48, num_hidden_layers=5, num_attention_heads=4, num_key_value_heads=2,
+    head_dim=16, linear_key_head_dim=8, linear_value_head_dim=12, linear_num_key_heads=2, linear_num_value_heads=4,
+    moe_intermediate_size=40, shared_expert_intermediate_size=56, num_experts=8, num_experts_per_tok=3, eos_token_id=95,
+    rope_parameters=dict(rope_type="default", rope_theta=10000.0, partial_rotary_factor=0.5, mrope_section=[2, 1, 1],
+                         mrope_interleaved=True),
+    layer_types=["linear_attention", "linear_attention", "full_attention", "linear_attention", "full_attention"]))
+
 closest = [float("inf")]
 
 
@@ -66,7 +77,7 @@ def watch():
     ref.select_topk_indices = select
 
 
-def randomize(model, seed):
+def randomize(model, seed, size=1.5):
     g = torch.Generator().manual_seed(seed)
     for name, p in model.named_parameters():
         n = torch.randn(p.shape, generator=g)
@@ -79,18 +90,18 @@ def randomize(model, seed):
         elif "conv1d" in name or "embed" in name:
             p.data = 0.5 * n
         else:
-            p.data = n * (1.5 / p.shape[-1] ** 0.5)
+            p.data = n * (size / p.shape[-1] ** 0.5)
         if name.endswith("linear_attn.norm.weight"):  # a plain scale
             p.data = 1 + 0.3 * n
 
 
-def make(name, spec, out):
+def make(name, spec, out, config=lambda **k: Qwen4MoeTextConfig(**BASE, **k), kind=Qwen4MoeForCausalLM):
     for seed in range(200):
         closest[0] = float("inf")
-        cfg = Qwen4MoeTextConfig(**BASE, **spec["config"])
+        cfg = config(**spec["config"])
         cfg._attn_implementation = "eager"
-        model = Qwen4MoeForCausalLM(cfg).eval()
-        randomize(model, seed)
+        model = kind(cfg).eval()
+        randomize(model, seed, spec.get("size", 1.5))
         for p in model.parameters():  # not .to(dtype): that also rounds the rotary table, which no file stores
             p.data = p.data.to(spec["dtype"]).float()
         for layer in model.model.layers:
@@ -129,6 +140,21 @@ def make(name, spec, out):
                    "logits": [[float(f"{v:.8g}") for v in row] for row in logits.tolist()]}, f)
     print(f"{name}: seed {seed}, closest choice {closest[0]:.2g}, step/whole differ by {drift:.2g}, "
           f"max |logit| {logits.abs().max():.3g}, {len(set(logits.argmax(-1).tolist()))} different picks")
+
+
+def make_plain(out):
+    """The model as transformers saves it, then under MiniCPM-o's names: its config.json is flat, with parts goin leaves alone."""
+    from safetensors.torch import load_file, save_file
+    from transformers import Qwen3_5MoeForCausalLM, Qwen3_5MoeTextConfig
+    make("plain", PLAIN, out, Qwen3_5MoeTextConfig, Qwen3_5MoeForCausalLM)
+    d = os.path.join(out, "plain")
+    config = json.load(open(f"{d}/config.json"))
+    config.update(model_type="minicpmo", text_model_type=config["model_type"], architectures=["MiniCPMO"],
+                  vision_config=dict(model_type="minicpmv4_7_vision", hidden_size=8), audio_config=dict(model_type="whisper"))
+    json.dump(config, open(f"{d}/config.json", "w"), indent=2, sort_keys=True)
+    weights = {"llm." + k: v for k, v in load_file(f"{d}/model.safetensors").items()}
+    weights["vpm.post_layernorm.weight"] = torch.zeros(8, dtype=torch.bfloat16)
+    save_file(weights, f"{d}/model.safetensors")
 
 
 PICTURES = [(2, 3), (4, 1)]  # rows and columns of tokens, each 32 pixels a side
@@ -317,7 +343,7 @@ def make_video(out):
 
 
 watch()
-for name, spec in MODELS.items():
-    make(name, spec, sys.argv[1])
-make_pictures(sys.argv[1])
-make_video(sys.argv[1])
+makers = {name: lambda out, name=name, spec=spec: make(name, spec, out) for name, spec in MODELS.items()}
+makers.update(plain=make_plain, pictures=make_pictures, video=make_video)
+for name in sys.argv[2:] or makers:
+    makers[name](sys.argv[1])

@@ -10,6 +10,9 @@ import (
 
 // fits refuses the sizes the kernels don't take. They read weights in whole groups of 32.
 func fits(c *config) error {
+	if c.plain {
+		return errors.New("a Qwen3.5 model, as in MiniCPM-o, only runs on the CPU so far")
+	}
 	for name, n := range map[string]int{
 		"hidden_size": c.Hidden, "hc_lowrank": c.LowRank, "head_dim": c.HeadDim, "indexer_head_dim": c.IndexDim,
 		"linear_value_head_dim": c.LinValueDim, "moe_intermediate_size": c.ExpertDim,
