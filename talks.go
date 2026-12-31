@@ -55,6 +55,20 @@ func (a *talks) take(ctx context.Context, ids []int) (*talk, error) {
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+	return a.pick(ids), nil
+}
+
+// spare is take, but gives nil if no conversation is free.
+func (a *talks) spare(ids []int) *talk {
+	select {
+	case a.turns <- struct{}{}:
+		return a.pick(ids)
+	default:
+		return nil
+	}
+}
+
+func (a *talks) pick(ids []int) *talk {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	var best *talk
@@ -71,7 +85,7 @@ func (a *talks) take(ctx context.Context, ids []int) (*talk, error) {
 		}
 	}
 	best.busy = true
-	return best, nil
+	return best
 }
 
 // give ends a request's use of a conversation, which stays for the next.

@@ -18,11 +18,10 @@ import (
 // decides whether to listen or to speak, writes the words for a second of speech, and may write a part of a call beside that.
 // The order and the limits are those of the reference's fc_protocol.py and cap_fc_duplex.py.
 const (
-	liveWords      = 24      // tokens of speech in a unit, with the mark before them
-	liveAside      = 45      // and of a call, while it listens
-	liveAsideMouth = 25      // or speaks
-	liveBold       = 0.3     // how likely speaking must be
-	liveMost       = 1 << 15 // the tokens a conversation remembers; when there are more, the older half goes
+	liveWords      = 24  // tokens of speech in a unit, with the mark before them
+	liveAside      = 45  // and of a call, while it listens
+	liveAsideMouth = 25  // or speaks
+	liveBold       = 0.3 // how likely speaking must be
 )
 
 const (
@@ -196,6 +195,10 @@ type live struct {
 	fine   fineView   // the last one shown in slices
 	ears   hearing
 
+	copy     *liveCopy // that is to follow, or nil
+	patience int       // the units before another is tried
+	drafts   int       // what k guessed before it was this conversation's
+
 	turn    bool   // the model has not said all it wants to
 	partial string // the first bytes of a character
 	last    rune   // that was told of the turn
@@ -248,29 +251,7 @@ func (l *live) place(ids []int, p *picture) []int {
 func (l *live) start(ctx context.Context) error {
 	l.seen, l.ids, l.units = pictures{}, nil, nil
 	l.k.show(l.seen)
-	return l.anew(ctx, 0)
-}
-
-// anew has the model read the conversation from its system's part on, without the first units.
-func (l *live) anew(ctx context.Context, drop int) error {
-	var rest []int
-	if drop < len(l.units) {
-		rest = slices.Clone(l.ids[l.units[drop]:])
-	}
-	old := l.units
-	l.ids = l.prefix()
-	l.system, l.units = len(l.ids), nil
-	for _, at := range old[min(drop, len(old)):] {
-		l.units = append(l.units, at-old[drop]+l.system)
-	}
-	l.ids = append(l.ids, rest...)
-	for id, p := range l.seen {
-		if p != l.sample && !slices.Contains(l.ids, id) {
-			delete(l.seen, id)
-		}
-	}
-	_, _, err := l.k.read(ctx, l.ids, l.system)
-	return err
+	return l.anew(ctx, 0, 0)
 }
 
 // next is a unit: a second of sound, and a picture, or nil for the last one.
@@ -279,15 +260,14 @@ func (l *live) next(ctx context.Context, second []float32, frame *liveFrame, new
 	if frame != nil {
 		first := l.frame == nil
 		if l.frame = frame; first && len(l.ids) > 0 { // it is told now that it sees
-			if err := l.anew(ctx, 0); err != nil {
+			blind, drop := l.spare()
+			if err := l.anew(ctx, blind, drop); err != nil {
 				return err
 			}
 		}
 	}
-	if most := min(liveMost, l.k.in.size); len(l.ids) > most-most/8 {
-		if err := l.anew(ctx, len(l.units)/2); err != nil {
-			return err
-		}
+	if err := l.tend(ctx); err != nil {
+		return err
 	}
 	heard, err := l.k.e.(liveEars).listen(&l.ears, second)
 	if err != nil {
