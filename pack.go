@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -30,7 +31,7 @@ func pack(src, dst string) (err error) {
 	if err != nil {
 		return err
 	}
-	for _, name := range append([]string{"model.safetensors", "ngram.txt", "config.json"}, textFiles...) { // now, not after hours of work
+	for _, name := range append([]string{"model.safetensors", partsFile, "ngram.txt", "config.json"}, textFiles...) { // now, not after hours of work
 		if _, err := os.Lstat(filepath.Join(dst, name)); err == nil {
 			return fmt.Errorf("%s already has a %s", dst, name)
 		}
@@ -57,6 +58,11 @@ func pack(src, dst string) (err error) {
 	}
 	if err := write("model.safetensors", l.writeTensors); err != nil {
 		return err
+	}
+	if names := l.parts(); len(names) > 0 {
+		if err := write(partsFile, func(w io.Writer) error { return l.writeParts(w, names) }); err != nil {
+			return err
+		}
 	}
 	if m.ple != nil {
 		var lines strings.Builder
@@ -89,12 +95,58 @@ func pack(src, dst string) (err error) {
 	return write("config.json", func(w io.Writer) error { _, err := w.Write(conf); return err })
 }
 
-func (l *loader) writeTensors(w io.Writer) error {
-	type entry struct {
-		Dtype   string `json:"dtype"`
-		Shape   [2]int `json:"shape"`
-		Offsets [2]int `json:"data_offsets"`
+// partsFile has the tensors that aren't the language model's, as they were.
+const partsFile = "parts.safetensors"
+
+func (l *loader) parts() (names []string) {
+	for name := range l.tensors {
+		if l.c.plain && isPart(name) {
+			names = append(names, name)
+		}
 	}
+	slices.Sort(names)
+	return names
+}
+
+func (l *loader) writeParts(w io.Writer, names []string) error {
+	header, at := map[string]entry{}, 0
+	for _, name := range names {
+		t := l.tensors[name]
+		end := at + len(t.data)
+		header[name] = entry{t.dtype, [2]int{t.rows, t.cols}, [2]int{at, end}}
+		at = end
+	}
+	if err := writeHeader(w, header); err != nil {
+		return err
+	}
+	for _, name := range names {
+		if _, err := w.Write(l.tensors[name].data); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// entry is what a safetensors file's header tells of a tensor.
+type entry struct {
+	Dtype   string `json:"dtype"`
+	Shape   [2]int `json:"shape"`
+	Offsets [2]int `json:"data_offsets"`
+}
+
+func writeHeader(w io.Writer, header map[string]entry) error {
+	text, err := json.Marshal(header)
+	if err != nil {
+		return err
+	}
+	for len(text)%8 != 0 {
+		text = append(text, ' ')
+	}
+	_, err = w.Write(append(binary.LittleEndian.AppendUint64(nil, uint64(len(text))), text...))
+	return err
+}
+
+func (l *loader) writeTensors(w io.Writer) error {
 	header, at := map[string]entry{}, 0
 	for _, p := range l.plan {
 		e := entry{Dtype: "BF16"}
@@ -112,14 +164,7 @@ func (l *loader) writeTensors(w io.Writer) error {
 		e.Offsets, at = [2]int{at, end}, end
 		header[p.name] = e
 	}
-	text, err := json.Marshal(header)
-	if err != nil {
-		return err
-	}
-	for len(text)%8 != 0 {
-		text = append(text, ' ')
-	}
-	if _, err := w.Write(append(binary.LittleEndian.AppendUint64(nil, uint64(len(text))), text...)); err != nil {
+	if err := writeHeader(w, header); err != nil {
 		return err
 	}
 	for _, p := range l.plan {

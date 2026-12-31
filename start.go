@@ -395,6 +395,13 @@ func (s *server) loadQwen(o chatOptions, kind string, cards, layers []int) (_ []
 		}
 		s.eyes = qwenEyes(o.pixels)
 	}
+	if kind == omniType {
+		if ok, err := g.hear(o.dir); err != nil {
+			return nil, 0, err
+		} else if ok {
+			s.eyes = omniSenses{}
+		}
+	}
 	g.drafts(o.draft + 1)
 	engines := make([]engine, o.talks)
 	for i := range engines {

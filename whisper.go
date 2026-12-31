@@ -123,50 +123,18 @@ func (w *whisper) close() error { return w.g.d.Close() }
 
 func (w *whisper) upload(l *loader) {
 	g, c, n := w.g, w.c, w.c.Hidden
-	vector := func(name string, n int) cuda.Buf {
-		t := l.find(name, 1, n)
-		if t == nil {
-			return 0
-		}
-		return g.floats(t.floats())
-	}
-	norm := func(name string) layerNorm { return layerNorm{vector(name+".weight", n), vector(name+".bias", n)} }
-	// cols is the last dimension as it is stored, which is not all of in for a convolution.
-	matrix := func(name string, out, in, cols int, biased bool) halfMat {
-		m := halfMat{out: out, in: in}
-		if t := l.find(name+".weight", out*in/cols, cols); t != nil {
-			m.w = g.tensor(l, t)
-		}
-		if biased {
-			m.b = vector(name+".bias", out)
-		}
-		return m
-	}
-	attention := func(name string) whisperAttention {
-		return whisperAttention{norm: norm(name + "_layer_norm"), q: matrix(name+".q_proj", n, n, n, true), k: matrix(name+".k_proj", n, n, n, false),
-			v: matrix(name+".v_proj", n, n, n, true), o: matrix(name+".out_proj", n, n, n, true)}
-	}
-	block := func(name string, inner int) whisperBlock {
-		return whisperBlock{self: attention(name + ".self_attn"), norm: norm(name + ".final_layer_norm"),
-			up: matrix(name+".fc1", inner, n, n, true), down: matrix(name+".fc2", n, inner, inner, true)}
-	}
+	u := whisperLoader{l: l, g: g, n: n}
 	const enc, dec = "model.encoder.", "model.decoder."
-	w.conv1, w.conv2 = matrix(enc+"conv1", n, 3*c.Mels, 3, true), matrix(enc+"conv2", n, 3*n, 3, true)
-	if t := l.find(enc+"embed_positions.weight", c.Frames, n); t != nil {
-		w.spots = g.floats(t.floats())
-	}
-	for i := 0; i < c.EncLayers && l.err == nil && g.err == nil; i++ {
-		w.enc = append(w.enc, block(enc+"layers."+strconv.Itoa(i), c.EncInner))
-	}
+	w.encoder(&u, enc)
 	for i := 0; i < c.DecLayers && l.err == nil && g.err == nil; i++ {
 		name := dec + "layers." + strconv.Itoa(i)
-		b := block(name, c.DecInner)
-		b.cross = attention(name + ".encoder_attn")
+		b := u.block(name, c.DecInner)
+		b.cross = u.attention(name + ".encoder_attn")
 		b.self.keys, b.self.value = g.alloc(c.Size*n), g.alloc(c.Size*n)
 		b.cross.keys, b.cross.value = g.alloc(c.Frames*n), g.alloc(c.Frames*n)
 		w.dec = append(w.dec, b)
 	}
-	w.encNorm, w.decNorm = norm(enc+"layer_norm"), norm(dec+"layer_norm")
+	w.decNorm = u.norm(dec + "layer_norm")
 	w.words, w.places = l.find(dec+"embed_tokens.weight", c.Vocab, n), l.find(dec+"embed_positions.weight", c.Size, n)
 	if l.err != nil {
 		return
@@ -179,6 +147,61 @@ func (w *whisper) upload(l *loader) {
 	w.q = g.alloc(3 * rows * n)
 	w.k, w.v = w.q+cuda.Buf(4*rows*n), w.q+cuda.Buf(8*rows*n)
 	w.logits = g.alloc(c.Vocab)
+}
+
+// encoder loads what hears, whose tensors' names start with enc.
+func (w *whisper) encoder(u *whisperLoader, enc string) {
+	c, n := w.c, w.c.Hidden
+	w.conv1, w.conv2 = u.matrix(enc+"conv1", n, 3*c.Mels, 3, true), u.matrix(enc+"conv2", n, 3*n, 3, true)
+	if t := u.l.find(enc+"embed_positions.weight", c.Frames, n); t != nil {
+		w.spots = u.g.floats(t.floats())
+	}
+	for i := 0; i < c.EncLayers && u.l.err == nil && u.g.err == nil; i++ {
+		w.enc = append(w.enc, u.block(enc+"layers."+strconv.Itoa(i), c.EncInner))
+	}
+	w.encNorm = u.norm(enc + "layer_norm")
+}
+
+// whisperLoader puts the parts of a Whisper of width n on a card.
+type whisperLoader struct {
+	l *loader
+	g *board
+	n int
+}
+
+func (u *whisperLoader) vector(name string, n int) cuda.Buf {
+	t := u.l.find(name, 1, n)
+	if t == nil {
+		return 0
+	}
+	return u.g.floats(t.floats())
+}
+
+func (u *whisperLoader) norm(name string) layerNorm {
+	return layerNorm{u.vector(name+".weight", u.n), u.vector(name+".bias", u.n)}
+}
+
+// matrix has cols for the last dimension as it is stored, which is not all of in for a convolution.
+func (u *whisperLoader) matrix(name string, out, in, cols int, biased bool) halfMat {
+	m := halfMat{out: out, in: in}
+	if t := u.l.find(name+".weight", out*in/cols, cols); t != nil {
+		m.w = u.g.tensor(u.l, t)
+	}
+	if biased {
+		m.b = u.vector(name+".bias", out)
+	}
+	return m
+}
+
+func (u *whisperLoader) attention(name string) whisperAttention {
+	n := u.n
+	return whisperAttention{norm: u.norm(name + "_layer_norm"), q: u.matrix(name+".q_proj", n, n, n, true), k: u.matrix(name+".k_proj", n, n, n, false),
+		v: u.matrix(name+".v_proj", n, n, n, true), o: u.matrix(name+".out_proj", n, n, n, true)}
+}
+
+func (u *whisperLoader) block(name string, inner int) whisperBlock {
+	return whisperBlock{self: u.attention(name + ".self_attn"), norm: u.norm(name + ".final_layer_norm"),
+		up: u.matrix(name+".fc1", inner, u.n, u.n, true), down: u.matrix(name+".fc2", u.n, inner, inner, true)}
 }
 
 // openTensors reads the tensors of a checkpoint that isn't packed.
@@ -254,20 +277,8 @@ func (w *whisper) hear(mels []float32) error {
 		return fmt.Errorf("%d values in a window, not %d", len(mels), w.c.Mels*windowFrames)
 	}
 	return w.g.d.Do(func() error {
-		g, s, c, n, rows := w.g, w.g.s, w.c, w.c.Hidden, w.c.Frames
-		// A convolution is a product with every three neighbours in a row. The second takes every other place.
-		spread := func(from cuda.Buf, frames, step, channels, nextChannel, nextFrame int) {
-			all := frames / step * channels * 3
-			s.Launch(g.k["audio_im2col_k3"], cuda.Over(all, 256), from, w.wide, frames, step, channels, cuda.Buf(nextChannel), cuda.Buf(nextFrame), cuda.Buf(all))
-		}
-		s.Upload(w.mels, mels)
-		spread(w.mels, windowFrames, 1, c.Mels, windowFrames, 1)
-		g.gemm(&w.conv1, w.wide, w.q, windowFrames, false)
-		g.gelu(w.q, windowFrames*n, 1)
-		spread(w.q, windowFrames, 2, n, 1, n)
-		g.gemm(&w.conv2, w.wide, w.x, rows, false)
-		g.gelu(w.x, rows*n, 1)
-		w.add(w.spots, rows)
+		g, s, c, rows := w.g, w.g.s, w.c, w.c.Frames
+		w.convolve(mels, windowFrames)
 		for i := range w.enc {
 			b := &w.enc[i]
 			w.normalize(&b.self.norm, rows)
@@ -292,6 +303,24 @@ func (w *whisper) hear(mels []float32) error {
 	})
 }
 
+// convolve makes the first (frames+1)/2 rows of x from [mels][frames].
+func (w *whisper) convolve(mels []float32, frames int) {
+	g, s, c, n, rows := w.g, w.g.s, w.c, w.c.Hidden, (frames+1)/2
+	// A convolution is a product with every three neighbours in a row. The second takes every other place.
+	spread := func(from cuda.Buf, step, channels, nextChannel, nextFrame int) {
+		all := (frames + step - 1) / step * channels * 3
+		s.Launch(g.k["audio_im2col_k3"], cuda.Over(all, 256), from, w.wide, frames, step, channels, cuda.Buf(nextChannel), cuda.Buf(nextFrame), cuda.Buf(all))
+	}
+	s.Upload(w.mels, mels)
+	spread(w.mels, 1, c.Mels, frames, 1)
+	g.gemm(&w.conv1, w.wide, w.q, frames, false)
+	g.gelu(w.q, frames*n, 1)
+	spread(w.q, 2, n, 1, n)
+	g.gemm(&w.conv2, w.wide, w.x, rows, false)
+	g.gelu(w.x, rows*n, 1)
+	w.add(w.spots, rows)
+}
+
 // read takes tokens that follow the first at of those read before, and gives the logits after the last, in a slice that
 // the next read reuses.
 func (w *whisper) read(ids []int, at int) ([]float32, error) {
@@ -309,24 +338,15 @@ func (w *whisper) read(ids []int, at int) ([]float32, error) {
 		axpy(x[i*n:][:n], place, 1)
 	}
 	err := w.g.d.Do(func() error {
-		g, s := w.g, w.g.s
+		s := w.g.s
 		s.Upload(w.x, x)
-		old := cuda.Buf(4 * at * n)
 		for i := range w.dec {
 			b := &w.dec[i]
-			w.normalize(&b.self.norm, rows)
-			w.mul(&b.self.q, w.normed, w.q, rows)
-			w.mul(&b.self.k, w.normed, b.self.keys+old, rows)
-			w.mul(&b.self.v, w.normed, b.self.value+old, rows)
-			w.attend(&b.self, rows, at+rows, at)
+			w.look(&b.self, rows, at, at)
 			w.normalize(&b.cross.norm, rows)
 			w.mul(&b.cross.q, w.normed, w.q, rows)
 			w.attend(&b.cross, rows, c.Frames, -1)
-			w.normalize(&b.norm, rows)
-			w.mul(&b.up, w.normed, w.wide, rows)
-			g.gelu(w.wide, rows*c.DecInner, 1)
-			w.mul(&b.down, w.wide, w.seen, rows)
-			w.add(w.seen, rows)
+			w.think(b, rows)
 		}
 		w.normalize(&w.decNorm, rows)
 		w.mul(&w.head, w.normed+cuda.Buf(4*(rows-1)*n), w.logits, 1)
@@ -338,11 +358,32 @@ func (w *whisper) read(ids []int, at int) ([]float32, error) {
 	return w.row, err
 }
 
+// look has rows of x that follow the first at look at those and at each other: at all of them if sees is -1, or, if it is at, at
+// none that come later.
+func (w *whisper) look(a *whisperAttention, rows, at, sees int) {
+	old := cuda.Buf(4 * at * w.c.Hidden)
+	w.normalize(&a.norm, rows)
+	w.mul(&a.q, w.normed, w.q, rows)
+	w.mul(&a.k, w.normed, a.keys+old, rows)
+	w.mul(&a.v, w.normed, a.value+old, rows)
+	w.attend(a, rows, at+rows, sees)
+}
+
+// think is the half of a block that takes every row by itself.
+func (w *whisper) think(b *whisperBlock, rows int) {
+	w.normalize(&b.norm, rows)
+	w.mul(&b.up, w.normed, w.wide, rows)
+	w.g.gelu(w.wide, rows*b.up.out, 1)
+	w.mul(&b.down, w.wide, w.seen, rows)
+	w.add(w.seen, rows)
+}
+
 // attend adds to every row of x what its query finds among so many keys. The i-th row sees the first at+i+1 of them, or
 // all if at is -1.
 func (w *whisper) attend(a *whisperAttention, rows, keys, at int) {
-	w.g.s.Launch(w.g.k["whisper_attn"], cuda.Grid{X: w.c.DecHeads, Y: rows, Block: 256},
-		w.q, a.keys, a.value, w.seen, w.c.DecHeads, whisperHead, keys, at, float32(1/math.Sqrt(whisperHead)))
+	heads := w.c.Hidden / whisperHead
+	w.g.s.Launch(w.g.k["whisper_attn"], cuda.Grid{X: heads, Y: rows, Block: 256},
+		w.q, a.keys, a.value, w.seen, heads, whisperHead, keys, at, float32(1/math.Sqrt(whisperHead)))
 	w.mul(&a.o, w.seen, w.normed, rows)
 	w.add(w.normed, rows)
 }

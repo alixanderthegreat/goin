@@ -56,6 +56,9 @@ sound.go, whisper.go and transcribe.go follow Whisper in the same transformers r
 testdata/speech was made with it by tools/speech_fixtures.py, and holds a part of the vocabulary of OpenAI's
 whisper-small checkpoint, Apache License 2.0.
 
+ears.go follows processing_minicpmo.py and modeling_minicpmo.py of the MiniCPM-o-5_5 checkpoint, by OpenBMB, Apache License 2.0.
+testdata/ears.json was made with the same transformers release by tools/ears_fixtures.py.
+
 encoder.go, embed.go and rerank.go follow EmbeddingGemma 2 and Qwen3 in the same transformers release
 (src/transformers/models/embedding_gemma2 and qwen3), Copyright The HuggingFace Inc. team, Google and The Qwen Team, Apache
 License 2.0, and goinfer in what the server takes and gives. testdata/encoder was made with it by tools/encoder_fixtures.py, and holds a

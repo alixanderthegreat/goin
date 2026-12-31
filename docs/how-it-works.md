@@ -60,7 +60,13 @@ Weights are int4, with a 16-bit scale for every 32. The inputs of a product are 
 **The language half of MiniCPM-o 5.5** runs in this engine too. It is a Qwen3.5 model: the same linear
 layers and experts, but one stream with a norm before each block, attention to every token, and no index, table or layer that
 guesses. In the code such a model is `plain`. On the cards it takes Qwen4's kernels: a mixer that is only a norm, and a budget of
-blocks that is never full, so that all are looked at. Its eyes, ears and voice are in the checkpoint, and left alone.
+blocks that is never full, so that all are looked at. `goin pack` copies its eyes, ears and voice as they are, to
+`parts.safetensors`. goin has no use for the eyes and the voice yet.
+
+**It hears** with a Whisper encoder (`ears.go`) that runs on the first card beside the language model. A place in the sound looks at
+its own second and all before it, never ahead. Two layers and a mean over five places make ten tokens a second. In a prompt a sound is
+like a picture of one row, with token ids made from its samples, but its tokens have the positions of text. Sounds longer than 30
+seconds are heard 30 at a time. `tools/ears_fixtures.py` makes what the vectors are compared with.
 
 Its chats (`omni_prompt.go`) are Qwen's too, with other blank lines, results in a turn of the user's, and thinking only when asked for.
 Tokens are compared with what the makers' `tokenizer.json` and `chat_template.jinja` give (`tools/omni_text_fixtures.py`). One thing
