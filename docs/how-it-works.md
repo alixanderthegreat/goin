@@ -61,7 +61,7 @@ Weights are int4, with a 16-bit scale for every 32. The inputs of a product are 
 layers and experts, but one stream with a norm before each block, attention to every token, and no index, table or layer that
 guesses. In the code such a model is `plain`. On the cards it takes Qwen4's kernels: a mixer that is only a norm, and a budget of
 blocks that is never full, so that all are looked at. `goin pack` copies its eyes, ears and voice as they are, to
-`parts.safetensors`. goin has no use for the voice yet.
+`parts.safetensors`.
 
 **It hears** with a Whisper encoder (`ears.go`) that runs on the first card beside the language model. A place in the sound looks at
 its own second and all before it, never ahead. Two layers and a mean over five places make ten tokens a second. In a prompt a sound is
@@ -72,6 +72,19 @@ seconds are heard 30 at a time. `tools/ears_fixtures.py` makes what the vectors 
 larger, up to nine slices (`scene.go`). After seven blocks every four patches become one, and behind the tower four of those a token, so a
 view has about 64. All views of a picture lie on one canvas: they share a time, and a token's row and column say where on the canvas it
 is. A video is a view of every frame, without slices. `tools/omni_eyes_fixtures.py` makes what all this is compared with.
+
+**It speaks** in three steps, all on the last card, and only if a chat asks for `"modalities": ["text", "audio"]`:
+
+1. The language model writes its reply. Its last state at every token is kept, as the voice reads that beside the token.
+2. The talker (`talker.go`), a small Llama, reads ten tokens at a time and writes sound tokens, 25 for a second.
+3. The sound model (`sound_flow.go`) turns noise into a spectrum in ten steps, a second at a time, in the voice of a sample. A vocoder
+   (`sound_vocoder.go`) makes samples of that, 24,000 a second.
+
+The three overlap (`voice.go`), so the first sound is out long before the last word is written. `tools/sound_pack.py` makes
+`voice/sound.safetensors`, beside the pack, of the makers' files and a recording of the voice. Without it goin only writes.
+One thing differs on purpose: the makers' flow slowly forgets the sample as it speaks, and goin keeps all of it, with the last two
+seconds of speech. So the first three seconds are the same as theirs, and later ones only sound the same. No tokens
+are guessed ahead while it speaks. `tools/talker_fixtures.py` makes what the talker is compared with.
 
 Its chats (`omni_prompt.go`) are Qwen's too, with other blank lines, results in a turn of the user's, and thinking only when asked for.
 Tokens are compared with what the makers' `tokenizer.json` and `chat_template.jinja` give (`tools/omni_text_fixtures.py`). One thing
