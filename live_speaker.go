@@ -71,7 +71,7 @@ func (t *liveTalk) keepTo(raw json.RawMessage, rate int) (*keeper, error) {
 	if rate == voiceRate {
 		sample = (&thinner{}).add(sample)
 	}
-	voice, err := t.s.voice.lock.learn(sample)
+	voice, err := t.s.voice.lock.learn((&lowCut{}).add(sample))
 	if err != nil {
 		return nil, badRequest(name+".sample: %v", err)
 	}

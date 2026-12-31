@@ -213,3 +213,37 @@ func TestGate(t *testing.T) {
 		t.Errorf("the voice is there: %swant %s", turns, want)
 	}
 }
+
+// TestLowCut checks that a constant goes away, whenever it begins, and that a voice stays as it is.
+func TestLowCut(t *testing.T) {
+	c := &lowCut{}
+	level := func(offset, voice float64, n int) float64 {
+		x := make([]float32, n*gatePiece)
+		for i := range x {
+			x[i] = float32(offset + voice*math.Sin(2*math.Pi*120*float64(i)/soundRate))
+		}
+		x = c.add(x)[(n-1)*gatePiece:]
+		return math.Sqrt(float64(dot(x, x)) / gatePiece)
+	}
+	if got := level(0.1, 0, 1); got > 1e-6 {
+		t.Errorf("a constant from the start leaves %v", got)
+	}
+	if got := level(0.03, 0, 5); got > 1e-4 {
+		t.Errorf("another constant leaves %v", got)
+	}
+	if got, want := level(0.03, 0.1, 5), 0.1/math.Sqrt2; math.Abs(got-want) > 0.01*want {
+		t.Errorf("a voice at 120 Hz has %v, want %v", got, want)
+	}
+}
+
+// TestUsual checks that a soft first piece doesn't stand for the voice.
+func TestUsual(t *testing.T) {
+	o := &onlyVoice{}
+	for i := range 15 {
+		x := slices.Repeat([]float32{[]float32{0.1, 0.005}[btoi(i == 0)]}, gatePiece)
+		o.judge(x, x)
+	}
+	if o.usual < 0.08 {
+		t.Errorf("its usual loudness is %v, want about 0.1", o.usual)
+	}
+}
