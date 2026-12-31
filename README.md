@@ -9,13 +9,14 @@ It runs a few models, not any model:
 |---|---|---|
 | chat, tools, pictures and video | [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) | `/v1/chat/completions` |
 | the same | [Muse-Glimmer-1.5-30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4), in Meta's int4 or in 3.5 bits | `/v1/chat/completions` |
+| the same, and it hears, speaks and [talks live](docs/minicpm-o.md) | [MiniCPM-o 5.5](https://huggingface.co/openbmb/MiniCPM-o-5_5), new and not in a release yet | `/v1/chat/completions`, `/v1/realtime` |
 | speech to text | [Whisper](https://huggingface.co/openai/whisper-small), the multilingual ones | `/v1/audio/transcriptions` |
 | embeddings | [EmbeddingGemma 2](https://huggingface.co/google/embeddinggemma-2) | `/v1/embeddings` |
 | reranking | [Qwen3-Reranker-0.6B](https://huggingface.co/Qwen/Qwen3-Reranker-0.6B) | `/v1/systemone` |
 
 It reads the original checkpoints from Hugging Face, not GGUF files. If you want another chat model,
 [llama.cpp](https://github.com/ggml-org/llama.cpp) runs far more of them, and
-[Adding a chat model](docs/adding-a-model.md) says what it takes to teach goin a third.
+[Adding a chat model](docs/adding-a-model.md) says what it takes to teach goin another.
 
 ## What you need
 
@@ -68,7 +69,8 @@ curl http://127.0.0.1:11435/v1/audio/transcriptions -F model=whisper-small -F fi
 
 ## Chat
 
-There are two chat models. goin serves one of them at a time, and callers don't have to know which:
+There are two chat models for work, and [MiniCPM-o 5.5](docs/minicpm-o.md) for talking. goin serves one of
+them at a time, and callers don't have to know which:
 
 | | Qwen4-35B-A3B | Muse Glimmer 1.5 30B |
 |---|---|---|
