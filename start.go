@@ -417,6 +417,9 @@ func (s *server) loadQwen(o chatOptions, kind string, cards, layers []int) (_ []
 					return nil, 0, fmt.Errorf("a live conversation: %w (-voice 0 does without one)", err)
 				}
 				s.voice.live = true
+				if s.voice.lock, err = loadVoiceLock(filepath.Join(o.dir, "lock")); err != nil {
+					return nil, 0, err
+				}
 			}
 		}
 	}

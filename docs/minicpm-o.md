@@ -41,6 +41,26 @@ goin talk -camera /dev/video0 http://127.0.0.1:11435     # it sees you too; this
 Just speak. Enter cuts it short, and Ctrl-C ends the conversation. Wear headphones, or it hears itself; `-speakers` does without them, but then
 it hears nothing while it speaks. The camera is off unless you ask for it. The sound and the pictures go to the server you name, and nowhere else.
 
+## Only your voice
+
+In a room with other people it answers them too. With [VoxLock](https://github.com/arbazsiddiqui/voxlock), by Arbaz Siddiqui, goin lets only one
+person through. Put its weights, 109 MB, in the model's folder, and the server finds them when it starts:
+
+```sh
+mkdir MiniCPM-o-5_5.goin/lock
+curl -L -o MiniCPM-o-5_5.goin/lock/model.safetensors https://huggingface.co/arbazsiddiqui/voxlock/resolve/2413b292bc2c337bfc19a9802aaf3e011e68e9c4/model.safetensors
+```
+
+Then record yourself for about ten seconds, with nobody else talking, and name the recording:
+
+```sh
+pw-record --rate 16000 --channels 1 --format s16 me.wav     # Ctrl-C ends it
+goin talk -only me.wav http://127.0.0.1:11435
+```
+
+It runs on the processor, takes about one core during a talk, and makes the answer come about a quarter of a second later. The server doesn't
+keep the recording.
+
 ## From a program
 
 **A spoken question and a spoken answer** go through `/v1/chat/completions`, in OpenAI's form. The question is a 16 kHz WAV file:
@@ -69,6 +89,10 @@ With `"stream": true` and `"format": "pcm16"` the sound comes in pieces while th
 | `conversation.item.create` | a picture, what a function gave, or news in words |
 | `response.cancel` | cutting it short |
 
+**To have it hear one person only**, put a sample of their voice in `session.update`: `{"audio": {"input": {"speaker": {"sample": "..."}}}}`, three
+seconds or more in base64, as 16-bit samples at the rate of the session's sound; ten are better. `null` lets everybody in again. The server
+then sends `input_audio_buffer.speech_started` and `speech_stopped` for that person. In `session.created`, `speaker` is there only if the server can do this.
+
 It answers with OpenAI's events for sound, transcript and function calls. There is no button to press and no pause to detect: when to speak is
 the model's decision, taken once a second.
 
@@ -91,6 +115,8 @@ On two RTX 5060 Ti with 16 GB each, on 2026-12-31, in goin's 4-bit form:
 | Live: starts to answer | within about a second of the question's end |
 | Live: the model's work for one second, at worst | 0.1 to 0.5 s in short talks, 2.1 s once in a talk of 7 minutes |
 | Live: three questions about small print on a shared screen of 1280 by 720 | 3 right with slices, none without (one try each) |
+| Live, others talking all the time: a question asked over them | heard in 4 of 5 with a voice sample, in none of 2 without |
+| Live, the same: answers to the others | none in 5 |
 
 **Is it the same model?** We held each part to the makers' code or to Transformers:
 
