@@ -26,6 +26,7 @@ type ears struct {
 	mu     sync.Mutex
 	first  halfMat // then what is below 0 goes, and five places become one
 	second halfMat
+	live   []whisperAttention // where a live sound's keys and values are, or nil
 }
 
 // partNames start the names of the tensors that aren't the language model's.
@@ -130,7 +131,7 @@ func (e *ears) hear(p *picture, on func(func() error) error) error {
 }
 
 func (e *ears) window(mels []float32, frames int, on func(func() error) error) ([]float32, error) {
-	g, s, n, out, rows, x := e.g, e.g.s, e.c.Hidden, e.first.out, (frames+1)/2, e.x
+	s, n, rows, x := e.g.s, e.c.Hidden, (frames+1)/2, e.x
 	defer func() { e.x = x }()
 	if err := on(func() error { e.convolve(mels, frames); return s.Sync() }); err != nil {
 		return nil, err
@@ -151,6 +152,12 @@ func (e *ears) window(mels []float32, frames int, on func(func() error) error) (
 		}
 	}
 	e.x = x
+	return e.tokens(rows, on)
+}
+
+// tokens makes the model's vectors of the places in e.x.
+func (e *ears) tokens(rows int, on func(func() error) error) ([]float32, error) {
+	g, s, out := e.g, e.g.s, e.first.out
 	tokens := rows / earsPool
 	if tokens == 0 {
 		return nil, nil
