@@ -50,6 +50,7 @@ type headset struct {
 	earpiece earpiece
 	deaf     bool // the microphone counts for nothing while the model is heard
 	screen   io.Writer
+	voice    string // that answers, or "" for the server's
 	only     []byte // a sample of whom the model hears, or nil for everybody
 }
 
@@ -62,6 +63,7 @@ func talking(args []string) error {
 	mic := f.String("mic", "", "the PipeWire `node` to hear with (default the system's)")
 	speaker := f.String("speaker", "", "the PipeWire `node` to sound from (default the system's)")
 	only := f.String("only", "", "a WAV `recording` of your voice, three seconds or more at 16,000 samples a second: the model hears nobody else")
+	voice := f.String("voice", "", "the `name` of the voice that answers (default the server's); a wrong one lists them")
 	header := http.Header{}
 	f.Func("header", "a `line` to add to the request, such as \"X-Client: me\"; more than one can be given", func(line string) error {
 		name, value, ok := strings.Cut(line, ":")
@@ -136,7 +138,7 @@ func talking(args []string) error {
 		}
 		pictures = p
 	}
-	t := &headset{s: s, only: sample, deaf: *speakers, screen: os.Stdout}
+	t := &headset{s: s, only: sample, voice: *voice, deaf: *speakers, screen: os.Stdout}
 	return t.run(ctx, *who, in, out, pictures, os.Stdin)
 }
 
@@ -186,8 +188,12 @@ func (t *headset) run(ctx context.Context, who string, mic io.Reader, speaker io
 	if t.only != nil {
 		input["speaker"] = map[string]any{"sample": base64.StdEncoding.EncodeToString(t.only)}
 	}
+	audio := map[string]any{"input": input}
+	if t.voice != "" {
+		audio["output"] = map[string]any{"voice": t.voice}
+	}
 	if err := t.send(map[string]any{"type": "session.update", "session": map[string]any{"type": "realtime", "instructions": who,
-		"audio": map[string]any{"input": input}}}); err != nil {
+		"audio": audio}}); err != nil {
 		return err
 	}
 	ctx, cancel := context.WithCancel(ctx)

@@ -81,7 +81,8 @@ is. A video is a view of every frame, without slices. `tools/omni_eyes_fixtures.
    (`sound_vocoder.go`) makes samples of that, 24,000 a second.
 
 The three overlap (`voice.go`), so the first sound is out long before the last word is written. `tools/sound_pack.py` makes
-`voice/sound.safetensors`, beside the pack, of the makers' files and a recording of the voice. Without it goin only writes.
+`voice/sound.safetensors`, beside the pack, of the makers' files and a recording of the voice. Without it goin only writes. Other voices are
+small files in the folder `voices`. The sound model has room for one sample, and reads another when a turn is in another voice.
 One thing differs on purpose: the makers' flow slowly forgets the sample as it speaks, and goin keeps all of it, with the last two
 seconds of speech. So the first three seconds are the same as theirs, and later ones only sound the same. No tokens
 are guessed ahead while it speaks. `tools/talker_fixtures.py` makes what the talker is compared with.

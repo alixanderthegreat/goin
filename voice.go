@@ -5,9 +5,13 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
+	"fmt"
+	"maps"
 	"math"
 	"math/rand/v2"
+	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -27,19 +31,20 @@ type voice struct {
 	config  *talkerConfig
 	sounder *sounder
 	turn    *turnSaid
-	sample  *picture   // a recording of it, for the model to hear, or nil
-	live    bool       // it may speak in a live conversation
-	lock    *voiceLock // keeps a live conversation to one voice, or nil
+	samples map[string]*picture // a recording of each voice, for the model to hear, if it has one
+	live    bool                // it may speak in a live conversation
+	lock    *voiceLock          // keeps a live conversation to one voice, or nil
 }
 
-// loadVoice puts the voice of the checkpoint in dir on a card, or gives nil if it has none. A sound is made of noise in steps.
-func loadVoice(dir, sounds string, g *gpu, steps int) (*voice, error) {
+// loadVoice puts the voice of the checkpoint in dir on a card, or gives nil if it has none. It speaks as the sound model in the folder
+// voice does, or as one of those in voices. A sound is made of noise in steps.
+func loadVoice(dir string, g *gpu, steps int) (*voice, error) {
 	t, c, err := loadTalker(dir, &g.board)
 	if err != nil || t == nil {
 		return nil, err
 	}
-	v := &voice{talker: t, config: c}
-	if v.sounder, err = loadSounder(sounds, &g.board, steps); err != nil || v.sounder == nil {
+	v := &voice{talker: t, config: c, samples: map[string]*picture{}}
+	if v.sounder, err = loadSounder(filepath.Join(dir, "voice"), filepath.Join(dir, "voices"), &g.board, steps); err != nil || v.sounder == nil {
 		return nil, err
 	}
 	if n := len(v.sounder.tokens) / v.sounder.n; n != c.Sounds-1 {
@@ -50,13 +55,36 @@ func loadVoice(dir, sounds string, g *gpu, steps int) (*voice, error) {
 		defer g.line.unlock()
 		return g.d.Do(f)
 	}
-	if x := v.sounder.recording; x != nil {
-		if v.sample, err = newSound(x); err != nil {
-			return nil, err
+	for name, x := range v.sounder.voices {
+		if x.recording != nil {
+			if v.samples[name], err = newSound(x.recording); err != nil {
+				return nil, fmt.Errorf("the voice %s: %w", name, err)
+			}
 		}
 	}
 	v.turn, err = t.open(nil)
 	return v, err
+}
+
+// names are the voices it has, the default one first.
+func (v *voice) names() []string {
+	names := []string{defaultVoice}
+	if v != nil && v.sounder != nil {
+		others := slices.DeleteFunc(slices.Sorted(maps.Keys(v.sounder.voices)), func(x string) bool { return x == defaultVoice })
+		names = append(names, others...)
+	}
+	return names
+}
+
+// named gives the voice that a client asks for.
+func (v *voice) named(field, name string) (string, error) {
+	if name == "" {
+		return defaultVoice, nil
+	}
+	if names := v.names(); !slices.Contains(names, name) {
+		return "", badRequest("%s: there is no voice %q, but %s", field, name, strings.Join(names, ", "))
+	}
+	return name, nil
 }
 
 // word is a token of a reply with what the model made of it.
@@ -68,6 +96,7 @@ type word struct {
 // mouth says one reply, as its words come.
 type mouth struct {
 	v     *voice
+	name  string // of the voice
 	out   func(sound []float32) error
 	words chan word
 	done  chan error
@@ -78,8 +107,8 @@ type mouth struct {
 }
 
 // say starts a reply. What it sounds like goes to out in pieces, from another goroutine.
-func (v *voice) say(ctx context.Context, out func(sound []float32) error) *mouth {
-	m := &mouth{v: v, out: out, words: make(chan word, 1<<16), done: make(chan error, 1)}
+func (v *voice) say(ctx context.Context, name string, out func(sound []float32) error) *mouth {
+	m := &mouth{v: v, name: name, out: out, words: make(chan word, 1<<16), done: make(chan error, 1)}
 	go func() { m.done <- m.speak(ctx) }()
 	return m
 }
@@ -103,7 +132,7 @@ func (m *mouth) speak(ctx context.Context) error {
 		return v.on(f)
 	}
 	v.turn.at, v.turn.random = 0, rand.New(rand.NewPCG(rand.Uint64(), 0))
-	heard, err := v.sounder.begin(on)
+	heard, err := v.sounder.begin(m.name, on)
 	if err != nil {
 		return err
 	}
@@ -252,12 +281,12 @@ func (q *order) readVoice(v *voice) error {
 		return badRequest("a grammar and a spoken answer aren't supported together")
 	case omniThinks(&q.chat):
 		return badRequest("reasoning and a spoken answer aren't supported together")
-	case q.Audio.Voice != "" && q.Audio.Voice != "default":
-		return badRequest("audio: there is one voice, default, and no %q", q.Audio.Voice)
 	case q.Audio.Format != "pcm16" && (q.Audio.Format != "wav" || q.Stream):
 		return badRequest("audio: format %q isn't supported; it is pcm16, or wav for an answer in one piece", q.Audio.Format)
 	}
-	return nil
+	name, err := v.named("audio.voice", q.Audio.Voice)
+	q.Audio.Voice = name
+	return err
 }
 
 // spokenAnswer is the sound of an answer: in the stream as it comes, or in one piece.
@@ -269,7 +298,7 @@ type spokenAnswer struct {
 
 func (s *server) speak(ctx context.Context, q *order, a *answer, out *stream) *spokenAnswer {
 	p := &spokenAnswer{id: "audio-" + a.id}
-	p.mouth = s.voice.say(ctx, func(x []float32) error {
+	p.mouth = s.voice.say(ctx, q.Audio.Voice, func(x []float32) error {
 		data := shorts(x)
 		if out == nil {
 			p.all = append(p.all, data...)

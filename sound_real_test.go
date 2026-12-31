@@ -59,23 +59,14 @@ func TestSounderReal(t *testing.T) {
 	}
 	g := openBoard(t, card(t))
 	start := time.Now()
-	s, err := loadSounder(dir, g, soundSteps)
+	s, err := loadSounder(dir, "", g, soundSteps)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("ready in %v, a sample of %d frames", time.Since(start).Round(time.Millisecond), s.sample)
+	t.Logf("ready in %v, a sample of %d frames", time.Since(start).Round(time.Millisecond), s.most)
 	copy(s.noise, readFloats(t, filepath.Join(dir, "noise.f32")))
 	s.hiss = readFloats(t, filepath.Join(dir, "hum.f32"))
-	s.start[0].rows, s.start[1].rows = nil, nil
-	l, err := openTensors(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var sample []int
-	for _, x := range l.tensors["voice.tokens"].floats() {
-		sample = append(sample, int(x))
-	}
-	if err := s.listen(append(sample, sample[:soundAhead]...), l.tensors["voice.mels"].floats()); err != nil {
+	if err := s.listen(s.voices[defaultVoice], g.d.Do); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(filepath.Join(dir, "said.i32"))
@@ -106,7 +97,7 @@ func TestSounderReal(t *testing.T) {
 		t.Error("the vocoder is too far from the reference")
 	}
 
-	turn, err := s.begin(g.d.Do)
+	turn, err := s.begin(defaultVoice, g.d.Do)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,5 +139,60 @@ func TestSounderReal(t *testing.T) {
 	}
 	if atMel != len(wantMels) || atSound != len(wantSound) {
 		t.Errorf("%d values of spectrum and %d samples, want %d and %d", atMel, atSound, len(wantMels), len(wantSound))
+	}
+}
+
+// TestVoicesReal says the same in every voice of the folder GOIN_TEST_SOUND_VOICES, writes it there, and checks that the first one is the
+// same after the others.
+func TestVoicesReal(t *testing.T) {
+	dir, voices := os.Getenv("GOIN_TEST_SOUND"), os.Getenv("GOIN_TEST_SOUND_VOICES")
+	if dir == "" || voices == "" {
+		t.Skip("GOIN_TEST_SOUND and GOIN_TEST_SOUND_VOICES name no voices")
+	}
+	g := openBoard(t, card(t))
+	s, err := loadSounder(dir, voices, g, soundSteps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "said.i32"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	said := make([]int, len(data)/4)
+	for i := range said {
+		said[i] = int(binary.LittleEndian.Uint32(data[4*i:]))
+	}
+	say := func(name string) (all []float32) {
+		b := time.Now()
+		turn, err := s.begin(name, g.d.Do)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("%s: %d frames, ready in %v", name, s.voice.frames, time.Since(b).Round(time.Millisecond))
+		for at := 0; at < len(said); at += talkUnit {
+			last := at+talkUnit+soundAhead >= len(said)
+			mels, err := s.spectrum(turn, said[at:min(len(said), at+talkUnit+soundAhead)], nil, last, g.d.Do)
+			if err != nil {
+				t.Fatal(err)
+			}
+			x, err := s.hear(turn, mels, last, g.d.Do)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if all = append(all, x...); last {
+				break
+			}
+		}
+		return all
+	}
+	first := say(defaultVoice)
+	for name := range s.voices {
+		if name != defaultVoice {
+			write(t, filepath.Join(voices, name+".wav"), wavFile(shorts(say(name)), voiceRate))
+		}
+	}
+	write(t, filepath.Join(voices, defaultVoice+".wav"), wavFile(shorts(first), voiceRate))
+	if off := offBy(binsOf(say(defaultVoice)), binsOf(first)); off > 1e-3 {
+		t.Errorf("after the others, the first voice is off by %v", off)
 	}
 }
