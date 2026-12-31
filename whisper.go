@@ -305,6 +305,12 @@ func (w *whisper) hear(mels []float32) error {
 
 // convolve makes the first (frames+1)/2 rows of x from [mels][frames].
 func (w *whisper) convolve(mels []float32, frames int) {
+	w.neighbours(mels, frames)
+	w.add(w.spots, (frames+1)/2)
+}
+
+// neighbours makes places of frames, which don't know yet where they are.
+func (w *whisper) neighbours(mels []float32, frames int) {
 	g, s, c, n, rows := w.g, w.g.s, w.c, w.c.Hidden, (frames+1)/2
 	// A convolution is a product with every three neighbours in a row. The second takes every other place.
 	spread := func(from cuda.Buf, step, channels, nextChannel, nextFrame int) {
@@ -318,7 +324,6 @@ func (w *whisper) convolve(mels []float32, frames int) {
 	spread(w.q, 2, n, 1, n)
 	g.gemm(&w.conv2, w.wide, w.x, rows, false)
 	g.gelu(w.x, rows*n, 1)
-	w.add(w.spots, rows)
 }
 
 // read takes tokens that follow the first at of those read before, and gives the logits after the last, in a slice that

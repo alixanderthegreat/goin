@@ -77,7 +77,20 @@ func readWAV(data []byte) ([]float32, error) {
 // melsOf gives the frames of a sound, [mels][frames], as transformers' WhisperFeatureExtractor does. One of up to a
 // window is filled up with silence. A longer one keeps its length.
 func melsOf(sound []float32, mels int) (x []float32, frames int) {
-	n := max(len(sound), windowSound)
+	x, frames = rawMels(sound, max(len(sound), windowSound), mels)
+	scaleMels(x, slices.Max(x)-8)
+	return x, frames
+}
+
+// scaleMels cuts off what is below low, and gives the rest the size the models know.
+func scaleMels(x []float32, low float32) {
+	for i, v := range x {
+		x[i] = (max(v, low) + 4) / 4
+	}
+}
+
+// rawMels gives the logarithms of n samples' frames. Silence follows the sound.
+func rawMels(sound []float32, n, mels int) (x []float32, frames int) {
 	const half = melSpan / 2
 	padded := make([]float64, n+melSpan)
 	for i, v := range sound {
@@ -113,10 +126,6 @@ func melsOf(sound []float32, mels int) (x []float32, frames int) {
 			}
 		}
 	})
-	low := slices.Max(x) - 8
-	for i, v := range x {
-		x[i] = (max(v, low) + 4) / 4
-	}
 	return x, frames
 }
 
