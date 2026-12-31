@@ -15,8 +15,15 @@ import (
 	"unsafe"
 )
 
+// These two are the same text model: MiniCPM-o's config.json names it in a field of its own.
+const (
+	plainType = "qwen3_5_moe_text"
+	omniType  = "minicpmo"
+)
+
 type config struct {
 	ModelType      string          `json:"model_type"`
+	TextType       string          `json:"text_model_type"`
 	Vocab          int             `json:"vocab_size"`
 	Hidden         int             `json:"hidden_size"`
 	Layers         int             `json:"num_hidden_layers"`
@@ -70,6 +77,7 @@ type config struct {
 
 	eos       []int
 	rotaryDim int
+	plain     bool // one stream with a norm before each block, attention to every token, and no n-gram table
 }
 
 func readConfig(path string) (*config, error) {
@@ -100,7 +108,7 @@ func readConfig(path string) (*config, error) {
 	if err := c.check(); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	if outer.Vision != nil {
+	if outer.Vision != nil && !c.plain { // MiniCPM-o's eyes are of another kind, not read so far
 		c.Vision, c.pad, c.framePad = outer.Vision, -1, -1
 		if outer.Pad != nil {
 			c.pad = *outer.Pad
@@ -138,6 +146,13 @@ func (c *config) check() error {
 	if c.ModelType == museType {
 		return errors.New("Muse Glimmer only runs with `goin run`, on the CPU, so far")
 	}
+	if c.ModelType == omniType {
+		c.ModelType = c.TextType
+	}
+	c.plain = c.ModelType == plainType
+	if !c.plain && c.ModelType != "qwen4_moe_text" {
+		return errors.New("unsupported: model_type " + c.ModelType)
+	}
 	sizes := map[string]int{
 		"vocab_size": c.Vocab, "hidden_size": c.Hidden, "num_hidden_layers": c.Layers,
 		"num_attention_heads": c.Heads, "num_key_value_heads": c.KVHeads, "head_dim": c.HeadDim,
@@ -145,9 +160,17 @@ func (c *config) check() error {
 		"linear_value_head_dim": c.LinValueDim, "linear_num_key_heads": c.LinKeyHeads,
 		"linear_num_value_heads": c.LinValueHeads, "moe_intermediate_size": c.ExpertDim,
 		"shared_expert_intermediate_size": c.SharedDim, "num_experts": c.Experts,
-		"num_experts_per_tok": c.Active, "hc_count": c.Streams, "hc_lowrank": c.LowRank,
-		"indexer_n_heads": c.IndexHeads, "indexer_kv_heads": c.IndexKVHeads, "indexer_head_dim": c.IndexDim,
-		"indexer_budget": c.Budget, "indexer_compress_ratio": c.Block,
+		"num_experts_per_tok": c.Active,
+	}
+	if c.plain {
+		c.Streams, c.LowRank, c.PLELayers = 1, 0, nil
+		c.IndexHeads, c.IndexKVHeads, c.IndexDim, c.Budget, c.Block = 0, 0, 0, 0, 0
+	} else {
+		for name, n := range map[string]int{"hc_count": c.Streams, "hc_lowrank": c.LowRank,
+			"indexer_n_heads": c.IndexHeads, "indexer_kv_heads": c.IndexKVHeads, "indexer_head_dim": c.IndexDim,
+			"indexer_budget": c.Budget, "indexer_compress_ratio": c.Block} {
+			sizes[name] = n
+		}
 	}
 	if len(c.PLELayers) > 0 {
 		if c.PLEDim == 0 {
@@ -182,7 +205,6 @@ func (c *config) check() error {
 		ok   bool
 		what string
 	}{
-		{c.ModelType == "qwen4_moe_text", "model_type " + c.ModelType},
 		{c.Act == "silu", "hidden_act " + c.Act},
 		{c.OutputGate == "sigmoid" || c.OutputGate == "silu", "output_gate_type " + c.OutputGate},
 		{!c.AttentionBias, "attention_bias"},
@@ -192,13 +214,13 @@ func (c *config) check() error {
 		{c.Rope.Type == "default", "rope_type " + strconv.Quote(c.Rope.Type)},
 		{c.Rope.Theta > 0, "rope_theta missing or not positive"},
 		{rotary >= 2 && c.Rope.Partial <= 1 && int(rotary)%2 == 0, "partial_rotary_factor missing, or an odd rotary size"},
-		{int(rotary) <= c.IndexDim, "a rotary size above indexer_head_dim"},
+		{c.plain || int(rotary) <= c.IndexDim, "a rotary size above indexer_head_dim"},
 		{c.Eps > 0, "rms_norm_eps missing or not positive"},
 		{len(c.LayerTypes) == c.Layers, "layer_types not one per layer"},
-		{c.Streams > 1, "hc_count below 2"},
+		{c.plain || c.Streams > 1, "hc_count below 2"},
 		{c.Active <= c.Experts, "num_experts_per_tok above num_experts"},
-		{c.IndexKVHeads == 1, "indexer_kv_heads above 1"},
-		{c.Budget%c.Block == 0, "indexer_budget not a multiple of indexer_compress_ratio"},
+		{c.plain || c.IndexKVHeads == 1, "indexer_kv_heads above 1"},
+		{c.plain || c.Budget%c.Block == 0, "indexer_budget not a multiple of indexer_compress_ratio"},
 		{c.Heads%c.KVHeads == 0, "num_attention_heads not a multiple of num_key_value_heads"},
 		{c.LinValueHeads%c.LinKeyHeads == 0, "linear_num_value_heads not a multiple of linear_num_key_heads"},
 		{len(c.PLELayers) <= 1, "more than one PLE layer"},
@@ -287,7 +309,7 @@ func rowBytes(dtype string, cols int) int {
 	return 0
 }
 
-// readTensors adds the tensors of one safetensors file to all, under names without "language_model.".
+// readTensors adds the tensors of one safetensors file to all, under names without "language_model." or MiniCPM-o's "llm.".
 func readTensors(path string, all map[string]*tensor) error {
 	data, err := mapFile(path)
 	if err != nil {
@@ -337,7 +359,7 @@ func readTensors(path string, all map[string]*tensor) error {
 		if size := rowBytes(t.dtype, t.cols); size > 0 && (len(t.data)%size != 0 || len(t.data)/size != t.rows) {
 			return bad(name + " has the wrong number of bytes for its shape")
 		}
-		name = strings.Replace(name, "language_model.", "", 1)
+		name = strings.TrimPrefix(strings.Replace(name, "language_model.", "", 1), "llm.")
 		if all[name] != nil {
 			return bad(name + " is there twice")
 		}

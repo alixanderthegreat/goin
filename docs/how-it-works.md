@@ -57,6 +57,10 @@ It has 40 layers. Each has a mixer of tokens and then a mixture of experts:
 
 Weights are int4, with a 16-bit scale for every 32. The inputs of a product are int8, and keys and values 16-bit floats.
 
+**The language half of MiniCPM-o 5.5** runs in this engine too, on the CPU only so far. It is a Qwen3.5 model: the same linear layers
+and experts, but one stream with a norm before each block, attention to every token, and no index, table or layer that guesses. In the
+code such a model is `plain`. Its eyes, ears and voice are in the checkpoint, and left alone.
+
 ## Muse Glimmer
 
 It has 52 layers, each attention with a gate and then a SwiGLU. Three in four look back only 2,048 tokens, and the fourth at

@@ -1,9 +1,12 @@
 package main
 
-import "math"
+import (
+	"math"
+	"slices"
+)
 
 // attention looks at a budget of earlier tokens: an index scores blocks of c.Block tokens and the best are
-// used, with the tokens of the block still being filled.
+// used, with the tokens of the block still being filled. A plain model has no index, and looks at every token.
 type attention struct {
 	q, k, v, o, index mat
 	normQ, normK      []float32
@@ -17,23 +20,25 @@ type attention struct {
 
 func newAttention(l *loader, at string) *attention {
 	c := l.c
-	return &attention{
-		q:       l.weight(at+"q_proj.weight", 2*c.Heads*c.HeadDim, c.Hidden),
-		k:       l.weight(at+"k_proj.weight", c.KVHeads*c.HeadDim, c.Hidden),
-		v:       l.weight(at+"v_proj.weight", c.KVHeads*c.HeadDim, c.Hidden),
-		o:       l.weight(at+"o_proj.weight", c.Hidden, c.Heads*c.HeadDim),
-		index:   l.weight(at+"indexer.index_qk_proj.weight", (c.IndexHeads+1)*c.IndexDim, c.Hidden),
-		normQ:   l.vector(at+"q_norm.weight", c.HeadDim, 1),
-		normK:   l.vector(at+"k_norm.weight", c.HeadDim, 1),
-		normIQ:  l.vector(at+"indexer.q_layernorm.weight", c.IndexDim, 1),
-		normIK:  l.vector(at+"indexer.k_layernorm.weight", c.IndexDim, 1),
-		keys:    rows{width: c.KVHeads * c.HeadDim},
-		values:  rows{width: c.KVHeads * c.HeadDim},
-		blocks:  rows{width: c.IndexDim},
-		filling: make([]float32, c.IndexDim),
-		cos:     make([]float32, c.rotaryDim/2),
-		sin:     make([]float32, c.rotaryDim/2),
+	t := &attention{
+		q:      l.weight(at+"q_proj.weight", 2*c.Heads*c.HeadDim, c.Hidden),
+		k:      l.weight(at+"k_proj.weight", c.KVHeads*c.HeadDim, c.Hidden),
+		v:      l.weight(at+"v_proj.weight", c.KVHeads*c.HeadDim, c.Hidden),
+		o:      l.weight(at+"o_proj.weight", c.Hidden, c.Heads*c.HeadDim),
+		normQ:  l.vector(at+"q_norm.weight", c.HeadDim, 1),
+		normK:  l.vector(at+"k_norm.weight", c.HeadDim, 1),
+		keys:   rows{width: c.KVHeads * c.HeadDim},
+		values: rows{width: c.KVHeads * c.HeadDim},
 	}
+	if c.plain {
+		return t
+	}
+	t.index = l.weight(at+"indexer.index_qk_proj.weight", (c.IndexHeads+1)*c.IndexDim, c.Hidden)
+	t.normIQ = l.vector(at+"indexer.q_layernorm.weight", c.IndexDim, 1)
+	t.normIK = l.vector(at+"indexer.k_layernorm.weight", c.IndexDim, 1)
+	t.blocks, t.filling = rows{width: c.IndexDim}, make([]float32, c.IndexDim)
+	t.cos, t.sin = make([]float32, c.rotaryDim/2), make([]float32, c.rotaryDim/2)
+	return t
 }
 
 // rows is a growing list of rows, in pages so that growing never copies.
@@ -69,7 +74,10 @@ func (t *attention) step(m *model) {
 	d, group := c.HeadDim, c.Heads/c.KVHeads
 	key, value := t.keys.add(), t.values.add()
 	m.prods = append(m.prods[:0], prod{&t.q, m.in, m.q}, prod{&t.k, m.in, key},
-		prod{&t.v, m.in, value}, prod{&t.index, m.in, m.iq})
+		prod{&t.v, m.in, value})
+	if !c.plain {
+		m.prods = append(m.prods, prod{&t.index, m.in, m.iq})
+	}
 	mulAll(m.prods...)
 	for i := 0; i < len(key); i += d {
 		rmsNorm(key[i:i+d], key[i:i+d], t.normK, c.Eps)
@@ -85,6 +93,7 @@ func (t *attention) step(m *model) {
 	// Token by token for the scores, and a small tile at a time for the sums, so that the heads that
 	// share a key or value find it in the cache.
 	n, scale := len(m.chosen), float32(1/math.Sqrt(float64(d)))
+	m.attnWeights = slices.Grow(m.attnWeights[:0], c.Heads*n)
 	weights := m.attnWeights[:c.Heads*n]
 	const chunk, width = 64, 32
 	par((n+chunk-1)/chunk, func(j int) {
@@ -131,6 +140,13 @@ func (t *attention) step(m *model) {
 func (t *attention) choose(m *model) {
 	c := m.c
 	d, count := c.IndexDim, t.keys.n
+	if c.plain {
+		m.chosen = m.chosen[:0]
+		for i := range count {
+			m.chosen = append(m.chosen, i)
+		}
+		return
+	}
 	if (count-1)%c.Block == 0 {
 		clear(t.filling)
 		copy(t.cos, m.cos)

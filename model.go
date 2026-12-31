@@ -68,7 +68,7 @@ func newModel(l *loader) (*model, error) {
 	m := &model{c: c, spot: noSpot}
 	m.embed = l.plain("model.embed_tokens.weight", c.Vocab, c.Hidden)
 	m.head = l.weight("lm_head.weight", c.Vocab, c.Hidden)
-	m.mixer = newHyper(l, "model.hyper_connection_mixer.", false)
+	m.mixer = newHyper(l, "model.hyper_connection_mixer.", "model.norm.", false)
 	for i := 0; i < c.Layers && l.err == nil; i++ {
 		at := "model.layers." + strconv.Itoa(i) + "."
 		y := newLayer(l, at, c.LayerTypes[i])
@@ -113,14 +113,14 @@ func newModel(l *loader) (*model, error) {
 	m.z, m.a, m.b = make([]float32, values), make([]float32, c.LinValueHeads), make([]float32, c.LinValueHeads)
 	m.recalled, m.linOut = make([]float32, values), newVec(values)
 	m.q, m.attnOut = make([]float32, 2*c.Heads*c.HeadDim), newVec(c.Heads*c.HeadDim)
-	m.attnWeights = make([]float32, c.Heads*(c.Budget+c.Block))
 	m.iq = make([]float32, (c.IndexHeads+1)*c.IndexDim)
 	return m, nil
 }
 
 func newLayer(l *loader, at, kind string) layer {
 	c := l.c
-	y := layer{attnMix: newHyper(l, at+"attn_hyper_connection.", true), moeMix: newHyper(l, at+"mlp_hyper_connection.", true)}
+	y := layer{attnMix: newHyper(l, at+"attn_hyper_connection.", at+"input_layernorm.", true),
+		moeMix: newHyper(l, at+"mlp_hyper_connection.", at+"post_attention_layernorm.", true)}
 	if kind == "linear_attention" {
 		y.lin = newLinear(l, at+"linear_attn.")
 	} else {
@@ -179,15 +179,19 @@ func (m *model) step(id int, want bool) ([]float32, error) {
 	return m.logits, nil
 }
 
-// hyper mixes the streams into one input, by a learned weight for every value.
+// hyper mixes the streams into one input, by a learned weight for every value. A plain model has only its scale: that of the norm
+// before a block.
 type hyper struct {
 	scale    []float32
 	down, up mat
 	inject   *mat // how much of the block's output each stream gets
 }
 
-func newHyper(l *loader, at string, inject bool) hyper {
+func newHyper(l *loader, at, plain string, inject bool) hyper {
 	n := l.c.Streams * l.c.Hidden
+	if l.c.plain {
+		return hyper{scale: l.vector(plain+"weight", n, 1)}
+	}
 	h := hyper{
 		scale: l.vector(at+"hc_norm.weight", n, 1),
 		down:  l.weight(at+"input_mix_weight_down.weight", l.c.LowRank, n),
@@ -203,6 +207,12 @@ func newHyper(l *loader, at string, inject bool) hyper {
 // mix sets m.in to h's mix of the streams, and m.inject.
 func (m *model) mix(h *hyper) {
 	n, streams := m.c.Hidden, m.c.Streams
+	if m.c.plain {
+		rmsNorm(m.in.f, m.x, h.scale, m.c.Eps)
+		m.in.quantize()
+		m.inject[0] = 1
+		return
+	}
 	rmsNorms(m.normed.f, m.x, h.scale, n, m.c.Eps)
 	m.normed.quantize()
 	m.prods = append(m.prods[:0], prod{&h.down, m.normed, m.low.f})
