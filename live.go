@@ -192,7 +192,8 @@ type live struct {
 	system int   // how many of them are the system's
 	units  []int // where each unit starts
 	seen   pictures
-	frame  *picture // the last one shown
+	frame  *liveFrame // the last one shown
+	fine   fineView   // the last one shown in slices
 	ears   hearing
 
 	turn    bool   // the model has not said all it wants to
@@ -234,7 +235,9 @@ func (l *live) prefix() []int {
 
 // place adds the tokens of a picture or a sound.
 func (l *live) place(ids []int, p *picture) []int {
-	l.seen[p.id] = p
+	if l.seen[p.id] == nil { // or the eyes would have to see it again
+		l.seen[p.id] = p
+	}
 	for i := range p.cols {
 		ids = append(ids, p.id+i)
 	}
@@ -271,7 +274,7 @@ func (l *live) anew(ctx context.Context, drop int) error {
 }
 
 // next is a unit: a second of sound, and a picture, or nil for the last one.
-func (l *live) next(ctx context.Context, second []float32, frame *picture, news []liveNews, hush bool) error {
+func (l *live) next(ctx context.Context, second []float32, frame *liveFrame, news []liveNews, hush bool) error {
 	begin := time.Now()
 	if frame != nil {
 		first := l.frame == nil
@@ -293,7 +296,7 @@ func (l *live) next(ctx context.Context, second []float32, frame *picture, news 
 	l.units = append(l.units, len(l.ids))
 	l.ids = append(l.ids, l.m.unit)
 	if l.frame != nil {
-		l.ids = append(l.place(append(l.ids, l.m.video), l.frame), l.m.videoEnd)
+		l.ids = append(l.place(append(l.ids, l.m.video), l.look()), l.m.videoEnd)
 	}
 	l.ids = append(l.place(append(l.ids, l.m.sound), heard), l.m.soundEnd)
 	l.tell(append(l.wrong, news...))
@@ -307,9 +310,11 @@ func (l *live) next(ctx context.Context, second []float32, frame *picture, news 
 		return err
 	}
 	l.ids = append(l.ids, l.m.asideEnd, l.m.unitEnd)
-	if l.frame != nil && l.frame.vectors != nil && l.frame.scene != nil { // the pixels aren't needed again
-		for _, v := range l.frame.scene.views {
-			v.rgb = nil
+	for _, p := range l.seen { // the pixels aren't needed again
+		if p.vectors != nil && p.scene != nil {
+			for _, v := range p.scene.views {
+				v.rgb = nil
+			}
 		}
 	}
 	l.slow = max(l.slow, time.Since(begin))

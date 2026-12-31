@@ -72,6 +72,10 @@ With `"stream": true` and `"format": "pcm16"` the sound comes in pieces while th
 It answers with OpenAI's events for sound, transcript and function calls. There is no button to press and no pause to detect: when to speak is
 the model's decision, taken once a second.
 
+**To share a screen**, send a picture of it each second. A picture much larger than 448 by 448 is seen in slices, sharp enough to read, when it
+has visibly changed: at most every 5 seconds, and small in between, or the conversation's memory would soon be full of pictures. OpenAI's `detail`
+changes that: `"high"` always gives the slices, `"low"` never.
+
 ## What we measured
 
 On two RTX 5060 Ti with 16 GB each, on 2026-12-31, in goin's 4-bit form:
@@ -86,6 +90,7 @@ On two RTX 5060 Ti with 16 GB each, on 2026-12-31, in goin's 4-bit form:
 | Making 30.8 s of speech | 8.6 s |
 | Live: starts to answer | within about a second of the question's end |
 | Live: the model's work for one second, at worst | 0.1 to 0.5 s in short talks, 2.1 s once in a talk of 7 minutes |
+| Live: three questions about small print on a shared screen of 1280 by 720 | 3 right with slices, none without (one try each) |
 
 **Is it the same model?** We held each part to the makers' code or to Transformers:
 
