@@ -114,11 +114,13 @@ That is a small test. Still, we would take Muse Glimmer for code and agents, and
 with the right date and time while it was speaking. It stopped when cancelled. In a talk of 7 minutes with a picture every second, sent faster
 than real time, it held up.
 
+**Then with a person,** a microphone and a camera, for 5 minutes and 20 seconds: it answered 21 times, said what it saw, and played a part when
+asked to. The slowest second took 0.77 s of work, so it never fell behind.
+
 ## What it doesn't do
 
 - **One live conversation at a time**, of an hour at most. It remembers up to 32,768 tokens and then forgets the older half.
 - **One voice**, the one that was packed.
 - **No thinking and no `grammar` in a spoken answer.** In writing it thinks only when asked, with `reasoning_effort` or `enable_thinking`.
 - **Sound in a chat:** 16 kHz WAV, up to 20 minutes. Only English and Chinese speech have been tried.
-- **The transcript of a live talk** sometimes lacks a space between two words. The model writes it that way.
-- **Not tried yet:** a noisy room, several people talking at once, and `goin talk` with a real microphone and camera, as we tested it with files.
+- **Not tried yet:** a noisy room, and several people talking at once.
