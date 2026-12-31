@@ -157,3 +157,12 @@ func (d *Device) some(files map[string][]string) (map[string]Func, error) {
 	}
 	return all, nil
 }
+
+// Sound loads those that make sound of sound tokens.
+func (d *Device) Sound() (map[string]Func, error) {
+	return d.some(map[string][]string{
+		"sound":         {"sound_rows", "sound_last", "sound_put", "sound_mix", "sound_gate", "sound_act", "sound_snake", "sound_attend"},
+		"vision":        {"vision_norm", "vision_gelu"},
+		"gemm_f16_tc80": {"gemm_f16f32_tc80", "linear_f16_rows"},
+	})
+}
