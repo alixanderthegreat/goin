@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // A live conversation goes on in units of a second. In each the model hears a second of sound, may see a picture and read what a call gave,
@@ -195,6 +197,7 @@ type live struct {
 
 	turn    bool   // the model has not said all it wants to
 	partial string // the first bytes of a character
+	last    rune   // that was told of the turn
 	calling bool   // it is in a call
 	call    []byte // as far as it is written
 	owed    bool   // the end of a call that the last unit had no room for
@@ -383,7 +386,7 @@ func (l *live) speak(ctx context.Context, hush bool) error {
 		return err
 	}
 	var words []word
-	for said := false; ; {
+	for said, told := false, false; ; {
 		var id int
 		switch {
 		case hush:
@@ -413,10 +416,28 @@ func (l *live) speak(ctx context.Context, hush bool) error {
 		said = true
 		var text string
 		if text, l.partial = wholeRunes(l.partial + l.t.piece(id)); text != "" {
+			first, _ := utf8.DecodeRuneInString(text)
+			if going && !told && spaced(l.last, first) {
+				l.out.text(" ")
+			}
+			told = true
+			l.last, _ = utf8.DecodeLastRuneInString(text)
 			l.out.text(text)
 		}
 	}
 	return l.utter(words, !l.turn)
+}
+
+// spaced tells whether a space is missing where a second's words meet the next ones. The model leaves it out there, and has been seen
+// to go from one second to the next only between words.
+func spaced(last, next rune) bool {
+	if unicode.Is(unicode.Han, last) || unicode.Is(unicode.Han, next) {
+		return false
+	}
+	if unicode.IsDigit(next) {
+		return unicode.IsLetter(last)
+	}
+	return unicode.IsLetter(next) && (unicode.IsLetter(last) || unicode.IsDigit(last) || strings.ContainsRune(",.;:!?)", last))
 }
 
 // utter makes words heard, while the model goes on. ends tells whether the turn ends with them.

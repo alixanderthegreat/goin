@@ -15,6 +15,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestThinner(t *testing.T) {
@@ -399,6 +400,10 @@ func TestLive(t *testing.T) {
 	const open = "<unit><user_audio_slot>~~</user_audio_slot><ai_spoken_slot>"
 	const shut = "</ai_non_spoken_slot></unit>"
 	first := string(l.show(say(long)[:liveWords-1]))
+	gap := " "
+	if strings.HasSuffix(first, " ") {
+		gap = ""
+	}
 	for i, x := range []struct {
 		lines []int
 		news  []liveNews
@@ -416,6 +421,8 @@ func TestLive(t *testing.T) {
 				"<|listen|></ai_spoken_slot><ai_non_spoken_slot><|no_action|>" + shut},
 		{lines: append(line(m.speak), append(say(long)[:liveWords-1], 5, m.nothing)...), // more than a unit takes
 			want: open + "<|speak|>" + first + "<|chunk_eos|></ai_spoken_slot><ai_non_spoken_slot><|no_action|>" + shut, told: "[" + first},
+		{lines: line(m.speak, "and on", m.slotEnd, m.nothing), // the space between two units' words is only told
+			want: open + "<|speak|>and on<|chunk_eos|></ai_spoken_slot><ai_non_spoken_slot><|no_action|>" + shut, told: gap + "and on"},
 		{lines: []int{m.listen, m.pad, m.nothing}, // it can't listen before its turn ends, but may say nothing
 			want: open + "<|speak|><|tts_pad|><|chunk_eos|></ai_spoken_slot><ai_non_spoken_slot><|no_action|>" + shut},
 		{lines: []int{0, 0, 0, m.nothing}, hush: true,
@@ -450,12 +457,29 @@ func TestLive(t *testing.T) {
 		t.Errorf("a long call ends its unit with %q", got[len(got)-80:])
 	}
 	// Without the first units, the rest stays as it was, and so does the engine's idea of it.
-	rest := string(l.show(l.ids[l.units[4]:]))
-	if err := l.anew(t.Context(), 4); err != nil {
+	rest := string(l.show(l.ids[l.units[5]:]))
+	if err := l.anew(t.Context(), 5); err != nil {
 		t.Fatal(err)
 	}
 	if got := string(l.show(l.ids)); got != head+rest || len(l.units) != 5 || l.units[0] != l.system || len(l.seen) != 5 || len(l.k.ids) != len(l.ids) {
 		t.Errorf("%d units, %d sounds and %d tokens are left of it: %q", len(l.units), len(l.seen), len(l.k.ids), got)
+	}
+}
+
+func TestSpaced(t *testing.T) {
+	for _, x := range []struct {
+		one, two string
+		want     bool
+	}{
+		{"couch", "looking", true}, {"ModelBest,", "and", true}, {"at", "9", true}, {"9", "in", true}, {"done.", "Yes", true},
+		{"couch ", "looking", false}, {"couch", " looking", false}, {"couch", ".", false}, {"don", "'t", false}, {"don'", "t", false},
+		{"10,", "000", false}, {"1", "0", false}, {"你好", "吗", false}, {"", "Yes", false},
+	} {
+		last, _ := utf8.DecodeLastRuneInString(x.one)
+		next, _ := utf8.DecodeRuneInString(x.two)
+		if spaced(last, next) != x.want {
+			t.Errorf("between %q and %q: %v", x.one, x.two, !x.want)
+		}
 	}
 }
 
