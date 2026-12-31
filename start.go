@@ -292,7 +292,7 @@ func (s *server) loadChat(o chatOptions) error {
 	if kind == museType {
 		engines, drafts, err = s.loadMuse(o, cards, layers)
 	} else {
-		engines, drafts, err = s.loadQwen(o, cards, layers)
+		engines, drafts, err = s.loadQwen(o, kind, cards, layers)
 	}
 	if err != nil {
 		return err
@@ -362,13 +362,18 @@ func (s *server) loadMuse(o chatOptions, cards, layers []int) ([]engine, int, er
 	return engines, min(o.draft, a.checks-1), nil
 }
 
-// loadQwen does so for Qwen4, and gives how many tokens it can guess at once.
-func (s *server) loadQwen(o chatOptions, cards, layers []int) ([]engine, int, error) {
-	t, err := loadTokenizer(o.dir)
+// loadQwen does so for Qwen4 and MiniCPM-o, and gives how many tokens it can guess at once.
+func (s *server) loadQwen(o chatOptions, kind string, cards, layers []int) (_ []engine, _ int, err error) {
+	if kind == omniType {
+		if s.t, err = loadOmniTokenizer(filepath.Join(o.dir, "tokenizer.json")); err == nil {
+			s.format = omniFormat(s.t)
+		}
+	} else if s.t, err = loadTokenizer(o.dir); err == nil {
+		s.format = qwenFormat(s.t)
+	}
 	if err != nil {
 		return nil, 0, err
 	}
-	s.t, s.format = t, qwenFormat(t)
 	m, err := load(o.dir)
 	if err != nil {
 		return nil, 0, err
