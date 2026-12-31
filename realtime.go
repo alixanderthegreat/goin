@@ -52,9 +52,10 @@ type liveEvent struct {
 		Call    string `json:"call_id"`
 		Output  string `json:"output"`
 		Content []struct {
-			Type  string `json:"type"`
-			Text  string `json:"text"`
-			Image string `json:"image_url"`
+			Type   string `json:"type"`
+			Text   string `json:"text"`
+			Image  string `json:"image_url"`
+			Detail string `json:"detail"`
 		} `json:"content"`
 	} `json:"item"`
 }
@@ -71,7 +72,7 @@ type liveTalk struct {
 	rate    int // of the sound that comes in
 	thin    thinner
 	waiting []float32
-	frame   *picture
+	frame   *liveFrame
 	news    []liveNews
 	hush    bool
 	asked   []string // the calls without an answer
@@ -274,11 +275,14 @@ func (t *liveTalk) add(x *liveEvent) error {
 				if !ok || !e.sees {
 					return badRequest("this server takes no pictures")
 				}
-				p, err := e.scene(c.Image, 1)
+				if c.Detail != "" && !slices.Contains([]string{"auto", "low", "high"}, c.Detail) {
+					return badRequest("detail: it is auto, low or high, and not %q", c.Detail)
+				}
+				rgb, w, h, err := readImage(c.Image)
 				if err != nil {
 					return badRequest("image_url: %v", err)
 				}
-				t.frame = p
+				t.frame = newLiveFrame(rgb, w, h, c.Detail, e.marks)
 			default:
 				return badRequest("content of type %q isn't supported", c.Type)
 			}

@@ -90,7 +90,8 @@ are guessed ahead while it speaks. `tools/talker_fixtures.py` makes what the tal
 time. The conversation goes on in units of a second (`live.go`). In each the model hears a second of sound, sees the last picture it was
 sent, and reads what a function gave. Then it decides by itself whether to listen or to speak, writes the words for the next second, and
 may write a part of a call. So nothing else has to tell when somebody has stopped talking. The ears remember up to 29 seconds
-(`ears_live.go`), and the model up to 32,768 tokens, of which the older half goes when they are full.
+(`ears_live.go`), and the model up to 32,768 tokens, of which the older half goes when they are full. A large picture is seen in slices
+once it has changed, and as one small view in the seconds after (`live_frame.go`).
 
 Send sound with `input_audio_buffer.append`, as 16-bit samples, 24,000 or 16,000 a second. Pictures, what a function gave, and news in words
 go in `conversation.item.create`. `response.cancel` ends what it is saying. `input_audio_buffer.commit` and `response.create` do nothing,
