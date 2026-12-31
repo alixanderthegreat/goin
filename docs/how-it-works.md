@@ -96,6 +96,9 @@ Send sound with `input_audio_buffer.append`, as 16-bit samples, 24,000 or 16,000
 go in `conversation.item.create`. `response.cancel` ends what it is saying. `input_audio_buffer.commit` and `response.create` do nothing,
 as the model decides that. Whoever plays the sound through a speaker has to keep it out of the microphone.
 
+`goin talk` is a client for it (`talk.go`), on Linux with PipeWire. It passes on the microphone and, if asked to, a picture a second from the
+camera. A reply waits 0.3 seconds before it is heard, as its first piece is shorter than the wait for the second.
+
 Its chats (`omni_prompt.go`) are Qwen's too, with other blank lines, results in a turn of the user's, and thinking only when asked for.
 Tokens are compared with what the makers' `tokenizer.json` and `chat_template.jinja` give (`tools/omni_text_fixtures.py`). One thing
 differs on purpose: a control token's name in a message stays text, so no message can end its own turn.

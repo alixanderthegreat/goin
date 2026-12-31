@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
 	"math"
 	"net"
@@ -243,7 +244,7 @@ func TestSocket(t *testing.T) {
 	expect(0x80|wsText, string(long))
 	c.Write(masked(0x80|wsClose, []byte{3, 232}))
 	expect(0x80|wsClose, "\x03\xe8bye")
-	if err := <-ended; err != errClosed {
+	if err := <-ended; !errors.Is(err, errClosed) {
 		t.Error(err)
 	}
 }

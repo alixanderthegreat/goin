@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"strings"
@@ -33,12 +34,20 @@ const (
 
 var errClosed = errors.New("the other side closed the connection")
 
-// socket is the server's end of a WebSocket. One goroutine may read while others write.
+// socket is one end of a WebSocket. One goroutine may read while others write.
 type socket struct {
 	c  net.Conn
 	r  *bufio.Reader
 	mu sync.Mutex // for writing
 	at time.Duration
+
+	client bool // this is the client's end, which masks what it sends
+}
+
+// wsAccept is the answer to a client's key.
+func wsAccept(key string) string {
+	sum := sha1.Sum([]byte(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+	return base64.StdEncoding.EncodeToString(sum[:])
 }
 
 // upgrade turns a request into a WebSocket. protocol is the one that the client offers and gets, if it does.
@@ -62,8 +71,7 @@ func upgrade(w http.ResponseWriter, r *http.Request, protocol string) (*socket, 
 	if err != nil {
 		return nil, err
 	}
-	sum := sha1.Sum([]byte(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
-	head := "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + base64.StdEncoding.EncodeToString(sum[:]) + "\r\n"
+	head := "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + wsAccept(key) + "\r\n"
 	if has("Sec-WebSocket-Protocol", protocol) {
 		head += "Sec-WebSocket-Protocol: " + protocol + "\r\n"
 	}
@@ -93,9 +101,19 @@ func (s *socket) send(kind byte, data []byte) error {
 	default:
 		frame = binary.BigEndian.AppendUint64(append(frame, 127), uint64(n))
 	}
+	start := len(frame)
+	if s.client {
+		frame[1] |= 0x80
+		frame = binary.NativeEndian.AppendUint32(frame, rand.Uint32())
+		start = len(frame)
+	}
+	frame = append(frame, data...)
+	if s.client {
+		wsMask(frame[start:], frame[start-4:start])
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.write(append(frame, data...))
+	return s.write(frame)
 }
 
 // close says why, and ends the connection.
@@ -118,6 +136,9 @@ func (s *socket) receive() (kind byte, data []byte, err error) {
 		case op >= wsClose && (!last || len(body) > 125):
 			return 0, nil, errors.New("a control frame in parts")
 		case op == wsClose:
+			if len(body) > 2 {
+				return 0, nil, fmt.Errorf("%w: %s", errClosed, body[2:])
+			}
 			return 0, nil, errClosed
 		case op == wsPing:
 			if err := s.send(wsPong, body); err != nil {
@@ -163,8 +184,9 @@ func (s *socket) frame(most int) (first byte, body []byte, err error) {
 	if _, err := io.ReadFull(s.r, head[:2]); err != nil {
 		return 0, nil, err
 	}
-	if head[1]&0x80 == 0 {
-		return 0, nil, errors.New("a frame without a mask")
+	masked := head[1]&0x80 != 0
+	if masked == s.client {
+		return 0, nil, errors.New("a frame without a mask, or one from a server with it")
 	}
 	n := uint64(head[1] & 0x7f)
 	if more := map[uint64]int{126: 2, 127: 8}[n]; more > 0 {
@@ -180,15 +202,22 @@ func (s *socket) frame(most int) (first byte, body []byte, err error) {
 		return 0, nil, errors.New("the message is too long")
 	}
 	var mask [4]byte
-	if _, err := io.ReadFull(s.r, mask[:]); err != nil {
-		return 0, nil, err
+	if masked {
+		if _, err := io.ReadFull(s.r, mask[:]); err != nil {
+			return 0, nil, err
+		}
 	}
 	body = make([]byte, n)
 	if _, err := io.ReadFull(s.r, body); err != nil {
 		return 0, nil, err
 	}
-	for i := range body {
-		body[i] ^= mask[i%4]
-	}
+	wsMask(body, mask[:])
 	return head[0], body, nil
+}
+
+// wsMask puts a mask on data, or takes it off.
+func wsMask(data, mask []byte) {
+	for i := range data {
+		data[i] ^= mask[i%4]
+	}
 }
