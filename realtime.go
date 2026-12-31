@@ -28,7 +28,8 @@ type liveSession struct {
 	Tools        []json.RawMessage `json:"tools"`
 	Audio        struct {
 		Input struct {
-			Format liveFormat `json:"format"`
+			Format  liveFormat      `json:"format"`
+			Speaker json.RawMessage `json:"speaker"` // ours: whose voice is the only one that is heard, or null
 		} `json:"input"`
 		Output struct {
 			Format liveFormat `json:"format"`
@@ -76,7 +77,11 @@ type liveTalk struct {
 	news    []liveNews
 	hush    bool
 	asked   []string // the calls without an answer
-	written bool     // it answers in text
+	only    *keeper  // if only one voice is heard
+	heard   int      // samples that came
+
+	speaking string // the name of what that voice says
+	written  bool   // it answers in text
 
 	reply, item string // the turn's names
 	said        strings.Builder
@@ -136,6 +141,7 @@ func (t *liveTalk) run(ctx context.Context) (units int, err error) {
 	events, gone := make(chan liveEvent, liveBehind), make(chan error, 1)
 	go func() { gone <- t.listen(ctx, events) }()
 	defer t.w.c.Close()
+	defer func() { t.only.stop() }()
 
 	t.l.seen = pictures{}
 	t.l.ids = t.l.prefix()
@@ -164,6 +170,8 @@ func (t *liveTalk) run(ctx context.Context) (units int, err error) {
 			return units, ctx.Err()
 		case err := <-gone:
 			return units, err
+		case h := <-t.only.pieces():
+			t.passed(h)
 		case x := <-events:
 			if err := t.take(ctx, x); err != nil {
 				var known *apiError
@@ -234,14 +242,25 @@ func (t *liveTalk) take(ctx context.Context, x liveEvent) error {
 		if err != nil || len(data)%2 != 0 {
 			return badRequest("audio: it isn't pcm16 in base64")
 		}
-		samples := make([]float32, len(data)/2)
-		for i := range samples {
-			samples[i] = float32(int16(binary.LittleEndian.Uint16(data[2*i:]))) / 32768
-		}
+		samples := samplesOf(data)
 		if t.rate == voiceRate {
 			samples = t.thin.add(samples)
 		}
-		t.waiting = append(t.waiting, samples...)
+		t.heard += len(samples)
+		if t.only == nil {
+			t.waiting = append(t.waiting, samples...)
+			break
+		}
+		for sent := false; !sent; {
+			select {
+			case t.only.in <- samples:
+				sent = true
+			case h := <-t.only.out:
+				t.passed(h)
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
 	case "input_audio_buffer.clear":
 		t.waiting = nil
 	case "response.cancel":
@@ -253,6 +272,15 @@ func (t *liveTalk) take(ctx context.Context, x liveEvent) error {
 		return badRequest("the event %q isn't supported", x.Type)
 	}
 	return nil
+}
+
+// samplesOf reads pcm16.
+func samplesOf(data []byte) []float32 {
+	x := make([]float32, len(data)/2)
+	for i := range x {
+		x[i] = float32(int16(binary.LittleEndian.Uint16(data[2*i:]))) / 32768
+	}
+	return x
 }
 
 // add takes what is no sound: what a call gave, a picture, or words.
@@ -319,16 +347,31 @@ func (t *liveTalk) update(x *liveSession) error {
 	if written != t.written && t.begun {
 		return badRequest("output_modalities can't change in a conversation")
 	}
+	only, keep := t.only, true
+	if raw := x.Audio.Input.Speaker; raw != nil {
+		var err error
+		if only, err = t.keepTo(raw, rate); err != nil {
+			return err
+		}
+		keep = false
+	}
 	tools := t.l.tools
 	if x.Tools != nil {
 		tools = nil
 		for i, raw := range x.Tools {
 			f, err := readLiveTool(raw)
 			if err != nil {
+				if !keep {
+					only.stop()
+				}
 				return badRequest("tools: tool %d: %v", i, err)
 			}
 			tools = append(tools, f)
 		}
+	}
+	if !keep {
+		t.only.stop()
+		t.only = only
 	}
 	t.rate, t.written, t.l.tools = rate, written, tools
 	if x.Instructions != nil {
@@ -342,11 +385,30 @@ func (t *liveTalk) session() any {
 	for _, x := range t.l.tools {
 		tools = append(tools, json.RawMessage(x.raw))
 	}
+	input := map[string]any{"format": liveFormat{"audio/pcm", t.rate}}
+	if t.s.voice.lock != nil {
+		input["speaker"] = nil
+		if t.only != nil {
+			input["speaker"] = map[string]any{"set": true}
+		}
+	}
 	return map[string]any{"type": "realtime", "id": t.id, "object": "realtime.session", "model": t.s.name, "instructions": t.l.who, "tools": tools,
 		"output_modalities": []string{map[bool]string{false: "audio", true: "text"}[t.written]},
 		"audio": map[string]any{
-			"input":  map[string]any{"format": liveFormat{"audio/pcm", t.rate}},
+			"input":  input,
 			"output": map[string]any{"format": liveFormat{"audio/pcm", voiceRate}, "voice": "default"}}}
+}
+
+// passed takes a piece that the voice's filter is done with.
+func (t *liveTalk) passed(h letIn) {
+	t.waiting = append(t.waiting, h.sound...)
+	switch {
+	case h.began:
+		t.speaking = "item_" + strings.ToLower(rand.Text())
+		t.send(map[string]any{"type": "input_audio_buffer.speech_started", "audio_start_ms": h.ms, "item_id": t.speaking})
+	case h.ended:
+		t.send(map[string]any{"type": "input_audio_buffer.speech_stopped", "audio_end_ms": h.ms, "item_id": t.speaking})
+	}
 }
 
 // send writes an event. If it can't, the conversation is over.

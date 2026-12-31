@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -339,15 +340,22 @@ func (e *actor) feed(ctx context.Context, ids []int, want bool) ([]float32, int,
 	return logits, len(ids), nil
 }
 
-type diary struct{ strings.Builder }
-
-func (d *diary) begin()            { d.WriteString("[") }
-func (d *diary) text(s string)     { d.WriteString(s) }
-func (d *diary) sound(x []float32) {}
-func (d *diary) end()              { d.WriteString("]") }
-func (d *diary) called(c liveCall) {
-	d.WriteString("{" + c.id + " " + c.name + " " + c.arguments + "}")
+type diary struct {
+	mu sync.Mutex // a turn's end is told beside the rest
+	strings.Builder
 }
+
+func (d *diary) note(s string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.WriteString(s)
+}
+
+func (d *diary) begin()            { d.note("[") }
+func (d *diary) text(s string)     { d.note(s) }
+func (d *diary) sound(x []float32) {}
+func (d *diary) end()              { d.note("]") }
+func (d *diary) called(c liveCall) { d.note("{" + c.id + " " + c.name + " " + c.arguments + "}") }
 
 // TestLive plays a conversation, and compares its tokens with the protocol's.
 func TestLive(t *testing.T) {

@@ -97,6 +97,16 @@ Send sound with `input_audio_buffer.append`, as 16-bit samples, 24,000 or 16,000
 go in `conversation.item.create`. `response.cancel` ends what it is saying. `input_audio_buffer.commit` and `response.create` do nothing,
 as the model decides that. Whoever plays the sound through a speaker has to keep it out of the microphone.
 
+**It can keep to one voice** (`voicelock.go`, `voicelock_stream.go`), with VoxLock's weights in the folder `lock` of the model's. One
+network learns the voice from three seconds of a sample. Another makes a mask for the spectrum every 8 ms, on the processor. It gives what the
+original's ONNX files give, but for rounding (the difference is 119 dB below the sound). In that network six LSTMs remember what came before in each of 32
+bands, and six pass on what the bands know. So many products share their weights, and `dot4x3` does twelve at a time: one by one, each would
+fetch the weights again, and it took three times as long.
+
+That alone only turns others down, by 10 to 40 dB, and the model still answers them. So a gate follows (`voicelock_gate.go`) that opens for the voice
+and passes silence otherwise. It goes by how much the lock took away, which is nearly nothing from the voice and a lot from
+others, and by how loud the voice usually is. The model's work doesn't wait for any of this: it runs beside it.
+
 `goin talk` is a client for it (`talk.go`), on Linux with PipeWire. It passes on the microphone and, if asked to, a picture a second from the
 camera. A reply waits 0.3 seconds before it is heard, as its first piece is shorter than the wait for the second.
 

@@ -27,8 +27,9 @@ type voice struct {
 	config  *talkerConfig
 	sounder *sounder
 	turn    *turnSaid
-	sample  *picture // a recording of it, for the model to hear, or nil
-	live    bool     // it may speak in a live conversation
+	sample  *picture   // a recording of it, for the model to hear, or nil
+	live    bool       // it may speak in a live conversation
+	lock    *voiceLock // keeps a live conversation to one voice, or nil
 }
 
 // loadVoice puts the voice of the checkpoint in dir on a card, or gives nil if it has none. A sound is made of noise in steps.
