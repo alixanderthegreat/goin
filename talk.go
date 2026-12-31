@@ -50,6 +50,7 @@ type headset struct {
 	earpiece earpiece
 	deaf     bool // the microphone counts for nothing while the model is heard
 	screen   io.Writer
+	only     []byte // a sample of whom the model hears, or nil for everybody
 }
 
 func talking(args []string) error {
@@ -60,6 +61,7 @@ func talking(args []string) error {
 	model := f.String("model", "", "the model's `name` (default the server's)")
 	mic := f.String("mic", "", "the PipeWire `node` to hear with (default the system's)")
 	speaker := f.String("speaker", "", "the PipeWire `node` to sound from (default the system's)")
+	only := f.String("only", "", "a WAV `recording` of your voice, three seconds or more at 16,000 samples a second: the model hears nobody else")
 	header := http.Header{}
 	f.Func("header", "a `line` to add to the request, such as \"X-Client: me\"; more than one can be given", func(line string) error {
 		name, value, ok := strings.Cut(line, ":")
@@ -80,6 +82,18 @@ func talking(args []string) error {
 	}
 	if key := os.Getenv("GOIN_API_KEY"); key != "" {
 		header.Set("Authorization", "Bearer "+key)
+	}
+	var sample []byte
+	if *only != "" {
+		data, err := os.ReadFile(*only)
+		if err != nil {
+			return err
+		}
+		x, err := readWAV(data)
+		if err != nil {
+			return fmt.Errorf("%s: %w", *only, err)
+		}
+		sample = shorts(x)
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
@@ -122,7 +136,7 @@ func talking(args []string) error {
 		}
 		pictures = p
 	}
-	t := &headset{s: s, deaf: *speakers, screen: os.Stdout}
+	t := &headset{s: s, only: sample, deaf: *speakers, screen: os.Stdout}
 	return t.run(ctx, *who, in, out, pictures, os.Stdin)
 }
 
@@ -168,8 +182,12 @@ func (h *helpers) stop() {
 
 // run holds the conversation until ctx ends, the server hangs up or something fails. pictures and keys may be nil.
 func (t *headset) run(ctx context.Context, who string, mic io.Reader, speaker io.Writer, pictures, keys io.Reader) error {
+	input := map[string]any{"format": liveFormat{"audio/pcm", soundRate}}
+	if t.only != nil {
+		input["speaker"] = map[string]any{"sample": base64.StdEncoding.EncodeToString(t.only)}
+	}
 	if err := t.send(map[string]any{"type": "session.update", "session": map[string]any{"type": "realtime", "instructions": who,
-		"audio": map[string]any{"input": map[string]any{"format": liveFormat{"audio/pcm", soundRate}}}}}); err != nil {
+		"audio": map[string]any{"input": input}}}); err != nil {
 		return err
 	}
 	ctx, cancel := context.WithCancel(ctx)
