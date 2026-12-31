@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -112,8 +113,11 @@ func TestHeadset(t *testing.T) {
 	picture := "\xff\xd8picture\xff\xd9"
 	type event struct {
 		Type, Audio string
-		Session     struct{ Instructions string }
-		Item        struct {
+		Session     struct {
+			Instructions string
+			Audio        struct{ Output struct{ Voice string } }
+		}
+		Item struct {
 			Content []struct {
 				Type  string
 				Image string `json:"image_url"`
@@ -121,7 +125,7 @@ func TestHeadset(t *testing.T) {
 		}
 	}
 	var got []event
-	done := make(chan struct{})
+	done, changed := make(chan struct{}), make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer close(done)
 		if r.URL.String() != "/v1/realtime?model=m" || r.Header.Get("X-Client") != "me" {
@@ -152,7 +156,11 @@ func TestHeadset(t *testing.T) {
 			got = append(got, x)
 			switch x.Type {
 			case "session.update":
-				say(map[string]any{"type": "session.updated"})
+				voice := map[string]any{"voice": cmp.Or(x.Session.Audio.Output.Voice, "default"), "voices": []string{"default", "ada"}}
+				say(map[string]any{"type": "session.updated", "session": map[string]any{"audio": map[string]any{"output": voice}}})
+				if x.Session.Audio.Output.Voice == "ada" {
+					close(changed)
+				}
 			case "input_audio_buffer.append":
 				sound = true
 			case "conversation.item.create":
@@ -183,6 +191,8 @@ func TestHeadset(t *testing.T) {
 	keys, enter := io.Pipe()
 	go func() {
 		<-heard.came
+		enter.Write([]byte("ada\n"))
+		<-changed
 		enter.Write([]byte("\n"))
 	}()
 	var screen strings.Builder
@@ -192,14 +202,14 @@ func TestHeadset(t *testing.T) {
 		t.Errorf("it ended with %v", err)
 	}
 	<-done
-	if !strings.HasSuffix(screen.String(), "\nHello.\n") {
+	if s := screen.String(); !strings.Contains(s, "type its name and Enter: default, ada.\nHello.") || !strings.HasSuffix(s, "it speaks as ada.\n\n") {
 		t.Errorf("the screen has %q", screen.String())
 	}
 	kinds := map[string]event{}
 	for _, x := range got {
 		kinds[x.Type] = x
 	}
-	if len(got) != 4 || kinds["session.update"].Session.Instructions != "Be kind." ||
+	if len(got) != 5 || got[0].Session.Instructions != "Be kind." || kinds["session.update"].Session.Audio.Output.Voice != "ada" ||
 		kinds["input_audio_buffer.append"].Audio != base64.StdEncoding.EncodeToString(mic) || len(kinds["conversation.item.create"].Item.Content) != 1 ||
 		kinds["conversation.item.create"].Item.Content[0].Image != "data:image/jpeg;base64,"+base64.StdEncoding.EncodeToString([]byte(picture)) {
 		t.Errorf("the server got %+v", got)
