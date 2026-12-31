@@ -28,7 +28,7 @@ type tokenizer struct {
 }
 
 // textFiles are the files of a checkpoint that a tokenizer is made of.
-var textFiles = []string{"tiktoken.model", "tokenizer_config.json"}
+var textFiles = []string{"tiktoken.model", "tokenizer_config.json", "tokenizer.json"}
 
 // loadTokenizer reads the files of a released checkpoint.
 func loadTokenizer(dir string) (*tokenizer, error) {
@@ -133,18 +133,24 @@ func (t *tokenizer) text(ids []int, s string) []int {
 // markup adds s to ids with its control tokens as such.
 func (t *tokenizer) markup(ids []int, s string) []int {
 	for {
-		at, found := len(s), ""
-		for name := range t.special {
-			if i := strings.Index(s, name); i >= 0 && i < at {
-				at, found = i, name
-			}
-		}
+		at, found := t.control(s)
 		ids = t.text(ids, s[:at])
 		if found == "" {
 			return ids
 		}
 		ids, s = append(ids, t.special[found]), s[at+len(found):]
 	}
+}
+
+// control finds the first control token's name in s, or gives the end of s and no name.
+func (t *tokenizer) control(s string) (at int, found string) {
+	at = len(s)
+	for name := range t.special {
+		if i := strings.Index(s, name); i >= 0 && i < at {
+			at, found = i, name
+		}
+	}
+	return at, found
 }
 
 // piece gives a token's bytes, which may be only part of a character.

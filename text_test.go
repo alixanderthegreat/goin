@@ -27,6 +27,12 @@ func TestText(t *testing.T) {
 		dir = filepath.Join("testdata", "text")
 	}
 	k := mustTokenizer(t, dir)
+	checkText(t, dir, k, k.prompt, func(s string) string { return s }, 100)
+}
+
+// checkText compares with a golden.json of at least so many texts and chats. normal is what the reference does to a text first.
+func checkText(t *testing.T, dir string, k *tokenizer, prompt func(*chat) ([]int, int, error), normal func(string) string, least int) {
+	t.Helper()
 	data, err := os.ReadFile(filepath.Join(dir, "golden.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -44,16 +50,16 @@ func TestText(t *testing.T) {
 	if err := json.Unmarshal(data, &g); err != nil {
 		t.Fatal(err)
 	}
-	if len(g.Texts) < 100 || len(g.Chats) < 100 {
+	if len(g.Texts) < least || len(g.Chats) < least {
 		t.Fatalf("only %d texts and %d chats", len(g.Texts), len(g.Chats))
 	}
 	wrong := 0
 	for _, x := range g.Texts {
-		if got := k.text(nil, x.Text); !slices.Equal(got, x.IDs) {
+		if got := k.text(nil, normal(x.Text)); !slices.Equal(got, x.IDs) {
 			t.Errorf("%q: got %v, want %v", x.Text, got, x.IDs)
 			wrong++
 		}
-		if got := k.markup(nil, x.Text); !slices.Equal(got, x.Markup) {
+		if got := k.markup(nil, normal(x.Text)); !slices.Equal(got, x.Markup) {
 			t.Errorf("%q as markup: got %v, want %v", x.Text, got, x.Markup)
 			wrong++
 		}
@@ -61,7 +67,7 @@ func TestText(t *testing.T) {
 		for _, id := range x.IDs {
 			b.WriteString(k.piece(id))
 		}
-		if b.String() != x.Text {
+		if b.String() != normal(x.Text) {
 			t.Errorf("%q came back as %q", x.Text, b.String())
 		}
 		if wrong > 5 {
@@ -73,7 +79,7 @@ func TestText(t *testing.T) {
 		if err := json.Unmarshal(x.Chat, &c); err != nil {
 			t.Fatal(err)
 		}
-		got, system, err := k.prompt(&c)
+		got, system, err := prompt(&c)
 		if err != nil {
 			t.Fatalf("chat %d: %v", i, err)
 		}
@@ -90,7 +96,7 @@ func TestText(t *testing.T) {
 			}
 			t.Fatalf("chat %d differs at token %d:\n got %q\nwant %q", i, at, show(got), show(x.IDs))
 		}
-		if system < 5 || system >= len(got) || got[system] != k.special[imStart] {
+		if system > 0 && system < 5 || system >= len(got) || got[system] != k.special[imStart] {
 			t.Errorf("chat %d: the system's part is %d of %d tokens", i, system, len(got))
 		}
 	}
@@ -140,7 +146,7 @@ func TestChatErrors(t *testing.T) {
 }
 
 // collect feeds a reply its tokens, and joins what comes out.
-func collect(r *reply, ids []int) (all delta, calls []*toolCall) {
+func collect(r replyReader, ids []int) (all delta, calls []*toolCall) {
 	take := func(d delta) {
 		all.reasoning += d.reasoning
 		all.content += d.content
@@ -151,7 +157,7 @@ func collect(r *reply, ids []int) (all delta, calls []*toolCall) {
 	for _, id := range ids {
 		take(r.add(id))
 	}
-	if !r.done {
+	if !r.ended() {
 		take(r.end())
 	}
 	return all, calls
