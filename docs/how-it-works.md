@@ -57,9 +57,10 @@ It has 40 layers. Each has a mixer of tokens and then a mixture of experts:
 
 Weights are int4, with a 16-bit scale for every 32. The inputs of a product are int8, and keys and values 16-bit floats.
 
-**The language half of MiniCPM-o 5.5** runs in this engine too, on the CPU only so far. It is a Qwen3.5 model: the same linear layers
-and experts, but one stream with a norm before each block, attention to every token, and no index, table or layer that guesses. In the
-code such a model is `plain`. Its eyes, ears and voice are in the checkpoint, and left alone.
+**The language half of MiniCPM-o 5.5** runs in this engine too, with `goin run` only so far. It is a Qwen3.5 model: the same linear
+layers and experts, but one stream with a norm before each block, attention to every token, and no index, table or layer that
+guesses. In the code such a model is `plain`. On the cards it takes Qwen4's kernels: a mixer that is only a norm, and a budget of
+blocks that is never full, so that all are looked at. Its eyes, ears and voice are in the checkpoint, and left alone.
 
 ## Muse Glimmer
 

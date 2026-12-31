@@ -513,13 +513,6 @@ func TestPlainRefuses(t *testing.T) {
 			t.Errorf("%s: got error %v, want one about %q", c[1], err, c[2])
 		}
 	}
-	c, err := readConfig(filepath.Join("testdata", "plain", "config.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := fits(c); err == nil {
-		t.Error("the cards took a model they can't run")
-	}
 }
 
 func TestKthLargest(t *testing.T) {

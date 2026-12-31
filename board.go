@@ -36,7 +36,7 @@ func (g *board) open(card int, kernels func(*cuda.Device) (map[string]cuda.Func,
 
 // alloc gives room for so many values of 4 bytes.
 func (g *board) alloc(values int) cuda.Buf {
-	if g.err != nil {
+	if g.err != nil || values == 0 {
 		return 0
 	}
 	b, err := g.d.Alloc(4 * values)
@@ -46,7 +46,7 @@ func (g *board) alloc(values int) cuda.Buf {
 
 func (g *board) floats(x []float32) cuda.Buf {
 	b := g.alloc(len(x))
-	if g.err == nil {
+	if g.err == nil && len(x) > 0 {
 		g.err = cuda.Upload(b, x)
 	}
 	return b

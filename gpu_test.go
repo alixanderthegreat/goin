@@ -28,12 +28,32 @@ const gpuConfig = `{"model_type": "qwen4_moe_text", "vocab_size": 96, "hidden_si
 	"rope_parameters": {"rope_type": "default", "rope_theta": 10000, "partial_rotary_factor": 0.5,
 	"mrope_section": [3, 3, 2], "mrope_interleaved": true}}`
 
+// plainConfig is that of a plain model of the same sizes. It leaves the gate to hidden_act, as MiniCPM-o does.
+var plainConfig = strings.NewReplacer(`"qwen4_moe_text"`, `"qwen3_5_moe_text"`, `"output_gate_type": "sigmoid", `, "",
+	"indexed_attention", "full_attention").Replace(gpuConfig)
+
+// plainSeed is the first seed that makes a plain model.
+const plainSeed = 100
+
+// eachKind runs a test for models of both kinds, with so many of a model's layers on each card. Each is a test by itself, so that
+// it gives the card's memory back.
+func eachKind(t *testing.T, layers [][]int, test func(t *testing.T, seed int, layers []int)) {
+	for _, first := range []int{0, plainSeed} {
+		for i, n := range layers {
+			t.Run(fmt.Sprintf("seed %d", first+i), func(t *testing.T) { test(t, first+i, n) })
+		}
+	}
+}
+
 // makeModel writes such a model. The weights the GPU holds as int4 are ones that int4 holds exactly, so that
 // the CPU's f32 products have the same answers.
 func makeModel(t *testing.T, seed uint64) string {
 	t.Helper()
 	dir := t.TempDir()
-	text := gpuConfig
+	text, size := gpuConfig, 1.5
+	if seed >= plainSeed { // larger weights would make rounding differ by more than the tests allow
+		text, size = plainConfig, 0.6
+	}
 	if seed%2 == 1 { // the other gate, and the sizes that some kernels are only for
 		text = strings.NewReplacer(`"output_gate_type": "sigmoid"`, `"output_gate_type": "silu"`,
 			`"linear_key_head_dim": 32, "linear_value_head_dim": 64`, `"linear_key_head_dim": 128, "linear_value_head_dim": 128`).Replace(text)
@@ -73,7 +93,7 @@ func makeModel(t *testing.T, seed uint64) string {
 		add(name, "F32", rows, cols, b)
 	}
 	matrix := func(name string, rows, cols int, q4 bool) {
-		fill(name, rows, cols, q4, func() float64 { return r.NormFloat64() * 1.5 / math.Sqrt(float64(cols)) })
+		fill(name, rows, cols, q4, func() float64 { return r.NormFloat64() * size / math.Sqrt(float64(cols)) })
 	}
 	vector := func(name string, n int, mean, spread float64) {
 		fill(name, 1, n, false, func() float64 { return mean + spread*r.NormFloat64() })
@@ -86,7 +106,11 @@ func makeModel(t *testing.T, seed uint64) string {
 		add(name, "I64", 1, len(x), b)
 	}
 	streams := c.Streams * c.Hidden
-	hyper := func(at string, inject bool) {
+	hyper := func(at, plain string, inject bool) {
+		if c.plain {
+			vector(plain+"weight", c.Hidden, 0, 0.3)
+			return
+		}
 		vector(at+"hc_norm.weight", streams, 0, 0.3)
 		matrix(at+"input_mix_weight_down.weight", c.LowRank, streams, true)
 		matrix(at+"input_mix_weight_up.weight", streams, c.LowRank, true)
@@ -97,11 +121,11 @@ func makeModel(t *testing.T, seed uint64) string {
 
 	fill("model.embed_tokens.weight", c.Vocab, c.Hidden, false, func() float64 { return r.NormFloat64() / 2 })
 	matrix("lm_head.weight", c.Vocab, c.Hidden, true)
-	hyper("model.hyper_connection_mixer.", false)
+	hyper("model.hyper_connection_mixer.", "model.norm.", false)
 	keys, values, heads := c.LinKeyHeads*c.LinKeyDim, c.LinValueHeads*c.LinValueDim, c.Heads*c.HeadDim
 	layer := func(at, kind string) {
-		hyper(at+"attn_hyper_connection.", true)
-		hyper(at+"mlp_hyper_connection.", true)
+		hyper(at+"attn_hyper_connection.", at+"input_layernorm.", true)
+		hyper(at+"mlp_hyper_connection.", at+"post_attention_layernorm.", true)
 		if kind == "linear_attention" {
 			l := at + "linear_attn."
 			matrix(l+"in_proj_qkv.weight", 2*keys+values, c.Hidden, true)
@@ -119,13 +143,17 @@ func makeModel(t *testing.T, seed uint64) string {
 			matrix(a+"k_proj.weight", c.KVHeads*c.HeadDim, c.Hidden, true)
 			matrix(a+"v_proj.weight", c.KVHeads*c.HeadDim, c.Hidden, true)
 			matrix(a+"o_proj.weight", c.Hidden, heads, true)
-			matrix(a+"indexer.index_qk_proj.weight", (c.IndexHeads+1)*c.IndexDim, c.Hidden, false)
+			if !c.plain {
+				matrix(a+"indexer.index_qk_proj.weight", (c.IndexHeads+1)*c.IndexDim, c.Hidden, false)
+			}
 			vector(a+"q_norm.weight", c.HeadDim, 0, 0.3)
 			vector(a+"k_norm.weight", c.HeadDim, 0, 0.3)
-			vector(a+"indexer.q_layernorm.weight", c.IndexDim, 0, 0.3)
-			vector(a+"indexer.k_layernorm.weight", c.IndexDim, 0, 0.3)
+			if !c.plain {
+				vector(a+"indexer.q_layernorm.weight", c.IndexDim, 0, 0.3)
+				vector(a+"indexer.k_layernorm.weight", c.IndexDim, 0, 0.3)
+			}
 		}
-		if at == "model.layers."+strconv.Itoa(c.PLELayers[0]-1)+"." {
+		if !c.plain && at == "model.layers."+strconv.Itoa(c.PLELayers[0]-1)+"." {
 			p, n := at+"ple.", (c.NGram-1)*c.NGramHeads
 			const each = 25
 			var offsets, sizes []int64
@@ -157,12 +185,14 @@ func makeModel(t *testing.T, seed uint64) string {
 	for i, kind := range c.LayerTypes {
 		layer("model.layers."+strconv.Itoa(i)+".", kind)
 	}
-	matrix("mtp.fc_embedding.weight", c.Hidden, c.Hidden, false)
-	matrix("mtp.fc_hidden.weight", c.Hidden, c.Hidden, false)
-	vector("mtp.pre_fc_norm_embedding.weight", c.Hidden, 0, 0.3)
-	vector("mtp.pre_fc_norm_hidden.weight", streams, 0, 0.3)
-	layer("mtp.layers.0.", "indexed_attention")
-	hyper("mtp.hyper_connection_mixer.", false)
+	if !c.plain {
+		matrix("mtp.fc_embedding.weight", c.Hidden, c.Hidden, false)
+		matrix("mtp.fc_hidden.weight", c.Hidden, c.Hidden, false)
+		vector("mtp.pre_fc_norm_embedding.weight", c.Hidden, 0, 0.3)
+		vector("mtp.pre_fc_norm_hidden.weight", streams, 0, 0.3)
+		layer("mtp.layers.0.", "indexed_attention")
+		hyper("mtp.hyper_connection_mixer.", "", false)
+	}
 	names, err := json.Marshal(header)
 	if err != nil {
 		t.Fatal(err)
@@ -250,22 +280,24 @@ func mustSeqs(t *testing.T, m *model, cards, layers []int, size, pool int, exact
 
 // TestMakeModel checks the generated model on the CPU alone, so that it's tried on every machine.
 func TestMakeModel(t *testing.T) {
-	m := mustLoad(t, makeModel(t, 1))
-	if err := fits(m.c); err != nil {
-		t.Fatal(err)
-	}
-	picks := map[int]bool{}
-	for _, id := range testIDs(m.c, 100, 1) {
-		logits := mustStep(t, m, id)
-		for _, x := range logits {
-			if math.IsNaN(float64(x)) || math.IsInf(float64(x), 0) {
-				t.Fatal("a logit isn't a number")
-			}
+	for _, seed := range []uint64{1, plainSeed} {
+		m := mustLoad(t, makeModel(t, seed))
+		if err := fits(m.c); err != nil {
+			t.Fatal(err)
 		}
-		picks[argmax(logits)] = true
-	}
-	if len(picks) < 10 {
-		t.Errorf("only %d different first choices: too dull a model to test with", len(picks))
+		picks := map[int]bool{}
+		for _, id := range testIDs(m.c, 100, 1) {
+			logits := mustStep(t, m, id)
+			for _, x := range logits {
+				if math.IsNaN(float64(x)) || math.IsInf(float64(x), 0) {
+					t.Fatal("a logit isn't a number")
+				}
+			}
+			picks[argmax(logits)] = true
+		}
+		if len(picks) < 10 {
+			t.Errorf("only %d different first choices: too dull a model to test with", len(picks))
+		}
 	}
 }
 
@@ -297,7 +329,7 @@ func gpuDiffers(t *testing.T, g *seq, cpu *model, ids []int) (worst float64, wro
 // many times, and then again after a reset. The layers are on one card, or in parts as if on several.
 func TestGPU(t *testing.T) {
 	index := card(t)
-	for seed, layers := range [][]int{{5}, {5}, {2, 3}, {1, 3, 1}} {
+	eachKind(t, [][]int{{5}, {5}, {2, 3}, {1, 3, 1}}, func(t *testing.T, seed int, layers []int) {
 		dir := makeModel(t, uint64(seed))
 		cards := slices.Repeat([]int{index}, len(layers))
 		g := mustGPUs(t, mustLoad(t, dir), cards, layers, 300, true, 0, false)
@@ -312,18 +344,21 @@ func TestGPU(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-	}
+	})
 }
 
 // TestGPUBites changes one weight of each kind of block and expects the comparison to fail.
 func TestGPUBites(t *testing.T) {
 	index := card(t)
-	for _, name := range []string{
-		"model.layers.0.linear_attn.in_proj_z.weight", "model.layers.1.ple.value_proj.weight",
-		"model.layers.2.self_attn.v_proj.weight", "model.layers.4.self_attn.indexer.index_qk_proj.weight",
-		"model.layers.3.mlp.shared_expert.up_proj.weight", "model.hyper_connection_mixer.input_mix_weight_up.weight",
-	} {
-		cpu, dir := mustLoad(t, makeModel(t, 0)), makeModel(t, 0) // two files, as a loaded model is a view of its own
+	of := map[uint64][]string{
+		0: {"model.layers.0.linear_attn.in_proj_z.weight", "model.layers.1.ple.value_proj.weight",
+			"model.layers.2.self_attn.v_proj.weight", "model.layers.4.self_attn.indexer.index_qk_proj.weight",
+			"model.layers.3.mlp.shared_expert.up_proj.weight", "model.hyper_connection_mixer.input_mix_weight_up.weight"},
+		plainSeed: {"model.layers.0.linear_attn.in_proj_z.weight", "model.layers.2.self_attn.v_proj.weight",
+			"model.layers.3.mlp.shared_expert.up_proj.weight", "model.layers.4.post_attention_layernorm.weight", "model.norm.weight"},
+	}
+	bites := func(seed uint64, name string) {
+		cpu, dir := mustLoad(t, makeModel(t, seed)), makeModel(t, seed) // two files, as a loaded model is a view of its own
 		l, err := open(dir)
 		if err != nil {
 			t.Fatal(err)
@@ -342,13 +377,18 @@ func TestGPUBites(t *testing.T) {
 			t.Errorf("%s: a changed weight moved the logits by only %v", name, worst)
 		}
 	}
+	for seed, names := range of {
+		for _, name := range names {
+			bites(seed, name)
+		}
+	}
 }
 
 // TestGPUQuantized runs the kernels that real use does. Rounding every vector to int8 moves the logits, so
 // this holds them only to being close to the CPU's.
 func TestGPUQuantized(t *testing.T) {
 	index := card(t)
-	for seed := range uint64(3) {
+	for _, seed := range []uint64{0, 1, 2, plainSeed, plainSeed + 1} {
 		dir := makeModel(t, seed)
 		cpu := mustLoad(t, dir)
 		g := mustGPUs(t, mustLoad(t, dir), []int{index}, []int{5}, 300, false, 0, false)

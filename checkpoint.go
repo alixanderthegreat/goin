@@ -164,7 +164,8 @@ func (c *config) check() error {
 	}
 	if c.plain {
 		c.Streams, c.LowRank, c.PLELayers = 1, 0, nil
-		c.IndexHeads, c.IndexKVHeads, c.IndexDim, c.Budget, c.Block = 0, 0, 0, 0, 0
+		c.IndexHeads, c.IndexKVHeads, c.IndexDim, c.NGram = 0, 0, 0, 0
+		c.Block, c.Budget = 32, 1<<30 // for the cards, whose kernels take blocks of tokens: here all of them
 	} else {
 		for name, n := range map[string]int{"hc_count": c.Streams, "hc_lowrank": c.LowRank,
 			"indexer_n_heads": c.IndexHeads, "indexer_kv_heads": c.IndexKVHeads, "indexer_head_dim": c.IndexDim,

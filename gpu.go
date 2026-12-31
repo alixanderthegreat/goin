@@ -114,7 +114,7 @@ func (g *gpu) newSeq() (gpuSeq, error) {
 	for _, l := range g.layers {
 		var blocks cuda.Buf
 		if l.lin == nil {
-			blocks = g.alloc(index)
+			blocks = g.alloc(index) // none for a plain model
 		}
 		own.blocks = append(own.blocks, blocks)
 	}
@@ -166,7 +166,7 @@ func (g *gpu) kept() (list []span) {
 		if l.lin != nil {
 			add(&l.lin.past, (c.LinConv-1)*(2*keys+values))
 			add(&l.lin.state, values*c.LinKeyDim)
-		} else {
+		} else if !c.plain {
 			add(&l.attn.filling, c.Block*c.IndexDim)
 		}
 	}
@@ -332,6 +332,10 @@ func (g *gpu) norms(x, scale, y cuda.Buf) {
 func (g *gpu) mix(h *gpuHyper) {
 	c, s, part := g.c, g.s, 1/float32(g.c.Streams)
 	streams := c.Streams * c.Hidden
+	if c.plain {
+		g.norms(g.x, h.scale, g.in)
+		return
+	}
 	g.norms(g.x, h.scale, g.normed)
 	g.mulF(&h.down, g.normed, g.low)
 	s.Launch(g.k["q4_hc_down_act"], cuda.Over(c.LowRank, 64), g.low, c.LowRank, part)
@@ -406,24 +410,12 @@ func (g *gpu) turnAt(to cuda.Buf, pos, n int) (turns [3]cuda.Buf, starts cuda.Bu
 	return turns, starts, cuda.Upload(to, x)
 }
 
-func (g *gpu) attention(t *gpuAttention, turns [3]cuda.Buf, starts cuda.Buf) {
-	c, s, d, pos := g.c, g.s, g.c.HeadDim, g.pos
-	heads, half := c.Heads*d, c.rotaryDim/2
-	g.quantize(g.input, c.Hidden)
-	g.mul(&t.q, g.input, g.qg)
-	s.Launch(g.k["delta_qsplit"], cuda.Over(heads, 256), g.qg, g.q, g.gate, heads, d)
-	g.mul(&t.k, g.input, g.key)
-	g.mul(&t.v, g.input, g.value)
-	s.Launch(g.k["qk_norm"], cuda.Grid{X: c.Heads + c.KVHeads, Block: 128, Shared: 128 * 8},
-		g.q, g.key, t.normQ, t.normK, c.Heads, c.KVHeads, d, float32(c.Eps), 1)
+// index computes this token's query of the index, its key's part in the block being filled, and the scores of the full blocks.
+func (g *gpu) index(t *gpuAttention, turns [3]cuda.Buf, starts cuda.Buf, full int) {
+	c, s, pos, half := g.c, g.s, g.pos, g.c.rotaryDim/2
 	byRow, byCol := 3*c.Rope.Section[1], 3*c.Rope.Section[2]
-	s.Launch(g.k["rope_kv_mrope_batched"], cuda.Over(c.Heads*half+c.KVHeads*(d-half), 256), g.q, g.key, g.value, g.freq, t.keys, t.values, g.table,
-		c.Heads, c.KVHeads, d, pos, half, 1, float32(1), turns[0], turns[1], turns[2], byRow, byCol, 1)
-
-	// The index: this token's query, its key's part in the block being filled, and the best blocks.
 	n, wide := c.IndexDim, (c.IndexHeads+1)*c.IndexDim
 	at := c.IndexHeads * n
-	full, keep := (pos+1)/c.Block, c.Budget/c.Block
 	g.mulPlain(t.index, wide, c.Hidden, g.in, g.iqk)
 	s.Launch(g.k["qsa_idx_query"], cuda.Grid{X: 1, Block: at}, g.iqk, wide, t.normIQ, g.indexFreq, c.IndexHeads, n, half, pos, c.Eps, 1, 1.0,
 		g.iq, turns[0], turns[1], turns[2], byRow, byCol, 1)
@@ -440,6 +432,27 @@ func (g *gpu) attention(t *gpuAttention, turns [3]cuda.Buf, starts cuda.Buf) {
 			name, grid = "qsa_idx_scores_row", cuda.Over(full, threads)
 		}
 		s.Launch(g.k[name], grid, g.iq, t.blocks, c.IndexHeads, n, c.Block, pos, 1, float32(1/math.Sqrt(float64(n))), full, g.scores)
+	}
+}
+
+func (g *gpu) attention(t *gpuAttention, turns [3]cuda.Buf, starts cuda.Buf) {
+	c, s, d, pos := g.c, g.s, g.c.HeadDim, g.pos
+	heads, half := c.Heads*d, c.rotaryDim/2
+	g.quantize(g.input, c.Hidden)
+	g.mul(&t.q, g.input, g.qg)
+	s.Launch(g.k["delta_qsplit"], cuda.Over(heads, 256), g.qg, g.q, g.gate, heads, d)
+	g.mul(&t.k, g.input, g.key)
+	g.mul(&t.v, g.input, g.value)
+	s.Launch(g.k["qk_norm"], cuda.Grid{X: c.Heads + c.KVHeads, Block: 128, Shared: 128 * 8},
+		g.q, g.key, t.normQ, t.normK, c.Heads, c.KVHeads, d, float32(c.Eps), 1)
+	byRow, byCol := 3*c.Rope.Section[1], 3*c.Rope.Section[2]
+	s.Launch(g.k["rope_kv_mrope_batched"], cuda.Over(c.Heads*half+c.KVHeads*(d-half), 256), g.q, g.key, g.value, g.freq, t.keys, t.values, g.table,
+		c.Heads, c.KVHeads, d, pos, half, 1, float32(1), turns[0], turns[1], turns[2], byRow, byCol, 1)
+
+	full, keep := (pos+1)/c.Block, c.Budget/c.Block
+	const threads = 256
+	if !c.plain {
+		g.index(t, turns, starts, full)
 	}
 	words, one := (full+32)/32, cuda.Grid{X: 1, Block: threads}
 	s.Launch(g.k["qsa_topk"], one, g.scores, max(full, 1), pos, c.Block, keep, words, g.chosen)
