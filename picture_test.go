@@ -360,12 +360,12 @@ func TestTower(t *testing.T) {
 	x, got := []float32{-9, -3, -1.5, -0.7, -0.1, 0, 0.2, 1, 2.5, 8}, make([]float32, 10)
 	for exact := range 2 {
 		err := q.on(0, func(g *gpu) error {
-			g.s.Upload(q.tower.x, x)
-			g.gelu(q.tower.x, len(x), exact)
+			g.s.Upload(q.tower.(*tower).x, x)
+			g.gelu(q.tower.(*tower).x, len(x), exact)
 			if err := g.s.Sync(); err != nil {
 				return err
 			}
-			return cuda.Download(got, q.tower.x)
+			return cuda.Download(got, q.tower.(*tower).x)
 		})
 		if err != nil {
 			t.Fatal(err)

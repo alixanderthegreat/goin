@@ -260,8 +260,10 @@ func (t *tower) block(b *towerBlock, rows int) {
 	t.g.gemm(&b.q, t.normed, t.q, rows, false)
 	t.g.gemm(&b.k, t.normed, t.k, rows, false)
 	t.g.gemm(&b.val, t.normed, t.val, rows, false)
-	for _, x := range []cuda.Buf{t.q, t.k} {
-		s.Launch(t.g.k["vision_rope"], cuda.Over(n, 256), x, t.cos, t.sin, c.Heads, visionHead/2, n)
+	if t.cos != 0 { // MiniCPM-o's know the places from the patches' vectors alone
+		for _, x := range []cuda.Buf{t.q, t.k} {
+			s.Launch(t.g.k["vision_rope"], cuda.Over(n, 256), x, t.cos, t.sin, c.Heads, visionHead/2, n)
+		}
 	}
 	const tile, shared = 128, 2 * (64*(80+8) + 80*(64+8)) // of the kernel's keys and values, padded
 	s.Launch(t.g.k["attn_vit_hd72_bm128"], cuda.Grid{X: c.Heads, Y: (rows + tile - 1) / tile, Block: 256, Shared: shared},

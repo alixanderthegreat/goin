@@ -18,7 +18,7 @@ size = size or full
 file["model"]["vocab"] = {k: i for k, i in vocab.items() if i < size}
 file["model"]["merges"] = [m for m in file["model"]["merges"] if vocab["".join(m if isinstance(m, list) else m.split(" "))] < size]
 if size < full:
-    file["added_tokens"] = [x for x in file["added_tokens"] if x["content"] in template or x["content"] in ("<|endoftext|>", "<|audio_start|>", "<|audio_end|>")]
+    file["added_tokens"] = [x for x in file["added_tokens"] if x["content"] in template or x["content"] in ("<|endoftext|>", "<|audio_start|>", "<|audio_end|>", "<slice>", "</slice>", "<image_id>", "</image_id>")]
 for i, x in enumerate(file["added_tokens"]):
     x["id"] = size + i
 file["post_processor"] = None

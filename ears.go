@@ -1,14 +1,10 @@
 package main
 
 import (
-	"encoding/base64"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -41,20 +37,12 @@ func isPart(name string) bool {
 
 // loadEars puts the ears of the checkpoint in dir on a card. It gives nil if it has none.
 func loadEars(dir string, on *board, out int) (*ears, error) {
-	path := filepath.Join(dir, "config.json")
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
 	var file struct {
 		Ears  *whisperConfig `json:"audio_config"`
 		Pool  int            `json:"audio_pool_step"`
 		Chunk float64        `json:"audio_chunk_length"`
 	}
-	if err := json.Unmarshal(data, &file); err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
-	}
-	l, err := openFiles(dir)
+	l, err := openParts(dir, &file)
 	if err != nil {
 		return nil, err
 	}
@@ -64,14 +52,7 @@ func loadEars(dir string, on *board, out int) (*ears, error) {
 	}
 	if c.ModelType != "whisper" || c.Act != "gelu" || c.Scaled || c.Mels != 80 || c.Frames != windowFrames/2 || c.EncLayers < 1 || c.EncHeads < 1 ||
 		c.Hidden != c.EncHeads*whisperHead || c.EncInner < 1 || file.Pool != earsPool || file.Chunk != 1 {
-		return nil, fmt.Errorf("%s: unsupported ears", path)
-	}
-	for name, t := range l.tensors {
-		if !isPart(name) {
-			delete(l.tensors, name)
-		} else if size := map[string]int{"BF16": 2, "F16": 2, "F32": 4}[t.dtype]; size == 0 || len(t.data) != t.rows*t.cols*size {
-			return nil, fmt.Errorf("%s: %s has an unsupported type, %s, or the wrong size", t.path, name, t.dtype)
-		}
+		return nil, fmt.Errorf("%s: unsupported ears", dir)
 	}
 	e := &ears{whisper: whisper{c: c, g: &board{d: on.d, s: on.s}}}
 	err = on.d.Do(func() (err error) {
@@ -115,29 +96,6 @@ func newSound(samples []float32) (*picture, error) {
 		binary.Write(w, binary.LittleEndian, samples)
 	})
 	return p, nil
-}
-
-// omniSenses make what the model takes in from what a chat has.
-type omniSenses struct{}
-
-func (omniSenses) picture(string) (*picture, error) {
-	return nil, errors.New("this server takes no pictures")
-}
-func (omniSenses) video([]string, float64) (*video, error) {
-	return nil, errors.New("this server takes no pictures")
-}
-
-// hear takes a WAV file in base64.
-func (omniSenses) hear(data string) (*picture, error) {
-	file, err := base64.StdEncoding.DecodeString(data)
-	if err != nil {
-		return nil, err
-	}
-	samples, err := readWAV(file)
-	if err != nil {
-		return nil, err
-	}
-	return newSound(samples)
 }
 
 // soundFrames is how many frames so many samples have, and soundPlaces how many places the encoder makes of them.

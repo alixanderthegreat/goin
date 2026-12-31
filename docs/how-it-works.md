@@ -61,12 +61,17 @@ Weights are int4, with a 16-bit scale for every 32. The inputs of a product are 
 layers and experts, but one stream with a norm before each block, attention to every token, and no index, table or layer that
 guesses. In the code such a model is `plain`. On the cards it takes Qwen4's kernels: a mixer that is only a norm, and a budget of
 blocks that is never full, so that all are looked at. `goin pack` copies its eyes, ears and voice as they are, to
-`parts.safetensors`. goin has no use for the eyes and the voice yet.
+`parts.safetensors`. goin has no use for the voice yet.
 
 **It hears** with a Whisper encoder (`ears.go`) that runs on the first card beside the language model. A place in the sound looks at
 its own second and all before it, never ahead. Two layers and a mean over five places make ten tokens a second. In a prompt a sound is
 like a picture of one row, with token ids made from its samples, but its tokens have the positions of text. Sounds longer than 30
 seconds are heard 30 at a time. `tools/ears_fixtures.py` makes what the vectors are compared with.
+
+**It sees** with a tower on the first card (`omni_eyes.go`). A picture becomes a view of the whole of about 448 pixels squared and, if it is
+larger, up to nine slices (`scene.go`). After seven blocks every four patches become one, and behind the tower four of those a token, so a
+view has about 64. All views of a picture lie on one canvas: they share a time, and a token's row and column say where on the canvas it
+is. A video is a view of every frame, without slices. `tools/omni_eyes_fixtures.py` makes what all this is compared with.
 
 Its chats (`omni_prompt.go`) are Qwen's too, with other blank lines, results in a turn of the user's, and thinking only when asked for.
 Tokens are compared with what the makers' `tokenizer.json` and `chat_template.jinja` give (`tools/omni_text_fixtures.py`). One thing
