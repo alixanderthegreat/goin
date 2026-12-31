@@ -149,18 +149,12 @@ func (t *liveTalk) run(ctx context.Context) (units int, err error) {
 	if err != nil {
 		return 0, err
 	}
-	defer t.s.talks.give(k)
-	defer k.show(nil)
-	drafts := k.drafts
-	k.drafts = 0
-	defer func() { k.drafts = drafts }()
-	e, ok := k.e.(liveEars)
-	if !ok {
-		return 0, errors.New("the engine can't hear a live sound")
+	if err := t.l.hold(k); err != nil {
+		t.s.talks.give(k)
+		return 0, err
 	}
-	e.mind(true)
-	defer e.mind(false)
-	t.l.k = k
+	defer t.l.leave() // another talk may be the conversation's by then
+	defer t.l.forgo()
 	defer t.l.stop()
 
 	t.send(map[string]any{"type": "session.created", "session": t.session()})
@@ -232,7 +226,8 @@ func (t *liveTalk) take(ctx context.Context, x liveEvent) error {
 			return err
 		}
 		if t.begun {
-			if err := t.l.anew(ctx, 0); err != nil {
+			blind, drop := t.l.spare()
+			if err := t.l.anew(ctx, blind, drop); err != nil {
 				return err
 			}
 		}

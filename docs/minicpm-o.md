@@ -166,7 +166,8 @@ asked to. The slowest second took 0.77 s of work, so it never fell behind.
 
 ## What it doesn't do
 
-- **One live conversation at a time**, of an hour at most. It remembers up to 32,768 tokens and then forgets the older half.
+- **One live conversation at a time**, of an hour at most. It remembers its pictures for one to about six minutes, and what was said
+  for 20 minutes or more. With `-talks 1` or a small `-size` it is less, and the talk stops for a moment each time it forgets.
 - **No thinking and no `grammar` in a spoken answer.** In writing it thinks only when asked, with `reasoning_effort` or `enable_thinking`.
 - **Sound in a chat:** 16 kHz WAV, up to 20 minutes. Only English and Chinese speech have been tried.
 - **Not tried yet:** a noisy room, and several people talking at once.

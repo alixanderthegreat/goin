@@ -336,7 +336,7 @@ func (e *actor) listen(*hearing, []float32) (*picture, error) {
 func (e *actor) reset() error { e.read = nil; return e.tape.reset() }
 
 func (e *actor) feed(ctx context.Context, ids []int, want bool) ([]float32, int, error) {
-	if _, _, err := e.tape.feed(ctx, ids, want); err != nil {
+	if _, _, err := e.tape.feed(ctx, ids, false); err != nil {
 		return nil, 0, err
 	}
 	e.read = append(e.read, ids...)
@@ -367,8 +367,9 @@ func (d *diary) sound(x []float32) {}
 func (d *diary) end()              { d.note("]") }
 func (d *diary) called(c liveCall) { d.note("{" + c.id + " " + c.name + " " + c.arguments + "}") }
 
-// TestLive plays a conversation, and compares its tokens with the protocol's.
-func TestLive(t *testing.T) {
+// liveWriter gives a small vocabulary with all of the protocol's tokens.
+func liveWriter(t *testing.T) (*tokenizer, liveMarks) {
+	t.Helper()
 	k := mustOmniTokenizer(t, omniTextDir)
 	next := 249000
 	for _, name := range strings.Fields("<unit> </unit> <user_video_slot> </user_video_slot> <user_audio_slot> </user_audio_slot> <input_event_slot> </input_event_slot> " +
@@ -384,6 +385,12 @@ func TestLive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return k, m
+}
+
+// TestLive plays a conversation, and compares its tokens with the protocol's.
+func TestLive(t *testing.T) {
+	k, m := liveWriter(t)
 	e := &actor{tape: newTape()}
 	out := &diary{}
 	now, _ := readLiveTool([]byte(`{"name":"now"}`))
@@ -476,7 +483,7 @@ func TestLive(t *testing.T) {
 	}
 	// Without the first units, the rest stays as it was, and so does the engine's idea of it.
 	rest := string(l.show(l.ids[l.units[5]:]))
-	if err := l.anew(t.Context(), 5); err != nil {
+	if err := l.anew(t.Context(), 0, 5); err != nil {
 		t.Fatal(err)
 	}
 	if got := string(l.show(l.ids)); got != head+rest || len(l.units) != 5 || l.units[0] != l.system || len(l.seen) != 5 || len(l.k.ids) != len(l.ids) {
