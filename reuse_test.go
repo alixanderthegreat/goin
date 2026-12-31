@@ -294,7 +294,7 @@ func same(a, b []int) (n int) {
 // each request whole.
 func TestReuse(t *testing.T) {
 	index := card(t)
-	for seed, layers := range [][]int{{5}, {2, 3}, {1, 3, 1}} {
+	eachKind(t, [][]int{{5}, {2, 3}, {1, 3, 1}}, func(t *testing.T, seed int, layers []int) {
 		dir := makeModel(t, uint64(seed))
 		cards := slices.Repeat([]int{index}, len(layers))
 		engines := [2]*seq{}
@@ -332,7 +332,7 @@ func TestReuse(t *testing.T) {
 				got, want = must(k.step(t.Context(), id))(t), must(whole.step(id, true))(t)
 			}
 		}
-	}
+	})
 }
 
 // TestReuseBites spoils one saved buffer at a time and expects other logits: a mark holds nothing that isn't needed.

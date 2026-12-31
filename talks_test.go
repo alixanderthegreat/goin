@@ -240,7 +240,7 @@ type stepper interface {
 // every logit, by its bits, with an engine that has a card and a pool to itself.
 func TestTogether(t *testing.T) {
 	index := card(t)
-	for seed, layers := range [][]int{{5}, {2, 3}, {1, 3, 1}} {
+	eachKind(t, [][]int{{5}, {2, 3}, {1, 3, 1}}, func(t *testing.T, seed int, layers []int) {
 		dir := makeModel(t, uint64(seed))
 		cards := slices.Repeat([]int{index}, len(layers))
 		alone := mustGPUs(t, mustLoad(t, dir), cards, layers, 640, false, 64, false)
@@ -250,7 +250,7 @@ func TestTogether(t *testing.T) {
 		}
 		t.Logf("layers %v", layers)
 		testTogether(t, alone, engines, 640, 768, 0, func(who int) []int { return testIDs(alone.parts[0].c, 600, uint64(10*seed+who)) })
-	}
+	})
 }
 
 // TestMuseTogether does so for Muse Glimmer, whose batches may be cut anywhere.

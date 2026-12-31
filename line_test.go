@@ -49,7 +49,7 @@ func TestLine(t *testing.T) {
 // gives alone. On one card something of the first happens between every two layers of the prompt's batches.
 func TestBeside(t *testing.T) {
 	index := card(t)
-	for seed, layers := range [][]int{{5}, {2, 3}, {1, 3, 1}} {
+	eachKind(t, [][]int{{5}, {2, 3}, {1, 3, 1}}, func(t *testing.T, seed int, layers []int) {
 		dir := makeModel(t, uint64(seed))
 		a := mustDrafts(t, mustLoad(t, dir), slices.Repeat([]int{index}, len(layers)), layers, 640, 10, 2)
 		long, reply := a.seqs[0], a.seqs[1]
@@ -182,5 +182,5 @@ func TestBeside(t *testing.T) {
 		both.Wait()
 		same("the prompt", got, wantRead)
 		same("the reply", said, wantSaid)
-	}
+	})
 }

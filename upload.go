@@ -10,9 +10,6 @@ import (
 
 // fits refuses the sizes the kernels don't take. They read weights in whole groups of 32.
 func fits(c *config) error {
-	if c.plain {
-		return errors.New("a Qwen3.5 model, as in MiniCPM-o, only runs on the CPU so far")
-	}
 	for name, n := range map[string]int{
 		"hidden_size": c.Hidden, "hc_lowrank": c.LowRank, "head_dim": c.HeadDim, "indexer_head_dim": c.IndexDim,
 		"linear_value_head_dim": c.LinValueDim, "moe_intermediate_size": c.ExpertDim,
@@ -115,6 +112,9 @@ func toF16(x float32) uint16 {
 }
 
 func (g *gpu) hyper(h *hyper) gpuHyper {
+	if g.c.plain {
+		return gpuHyper{scale: g.offsets(h.scale)}
+	}
 	y := gpuHyper{scale: g.offsets(h.scale), down: g.weight(h.down), up: g.weight(h.up)}
 	if h.inject != nil {
 		y.inject = g.plain(h.inject)
@@ -159,9 +159,12 @@ func (g *gpu) layer(y *layer) gpuLayer {
 	} else {
 		t := y.attn
 		l.attn = &gpuAttention{
-			q: g.weight(t.q), k: g.weight(t.k), v: g.weight(t.v), o: g.weight(t.o), index: g.plain(&t.index),
-			normQ: g.offsets(t.normQ), normK: g.offsets(t.normK), normIQ: g.offsets(t.normIQ), normIK: g.offsets(t.normIK),
+			q: g.weight(t.q), k: g.weight(t.k), v: g.weight(t.v), o: g.weight(t.o),
+			normQ: g.offsets(t.normQ), normK: g.offsets(t.normK),
 			keys: g.alloc(cache), values: g.alloc(cache),
+		}
+		if !c.plain {
+			l.attn.index, l.attn.normIQ, l.attn.normIK = g.plain(&t.index), g.offsets(t.normIQ), g.offsets(t.normIK)
 		}
 	}
 	return l
@@ -205,7 +208,8 @@ func (g *gpu) upload() {
 	g.qg, g.q, g.gate, g.key, g.value = g.alloc(2*heads), g.alloc(heads), g.alloc(heads), g.alloc(kv), g.alloc(kv)
 	g.iqk, g.iq = g.alloc((c.IndexHeads+1)*c.IndexDim), g.alloc(c.IndexHeads*c.IndexDim)
 	g.scores, g.chosen = g.alloc(blocks), g.alloc(blocks/32+1)
-	g.entries, g.masks, g.entryCount = g.alloc(c.Budget/c.Block+1), g.alloc(c.Budget/c.Block+1), g.alloc(1)
+	room := min(c.Budget/c.Block, blocks) + 1
+	g.entries, g.masks, g.entryCount = g.alloc(room), g.alloc(room), g.alloc(1)
 	g.parts = g.alloc(maxSplits * (heads + 2*c.Heads))
 	g.freq = g.floats(m.freq)
 	wide := make([]float64, len(m.freq))
@@ -220,5 +224,8 @@ func (g *gpu) upload() {
 	g.sharedPair, g.shared, g.sharedOut, g.sh = g.alloc(2*c.SharedDim), g.vec(c.SharedDim), g.alloc(c.Hidden), g.alloc(1)
 	if g.err == nil {
 		g.err = cuda.Upload(g.indexFreq, wide)
+	}
+	if g.err == nil {
+		g.s.Clear(g.inject, c.Streams) // of a plain model it stays so: a block's whole output is added
 	}
 }

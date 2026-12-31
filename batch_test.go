@@ -10,7 +10,7 @@ import (
 // logit must have the same bits, then and for the tokens after, which depend on all the state left behind.
 func TestBatch(t *testing.T) {
 	index := card(t)
-	for seed, layers := range [][]int{{5}, {5}, {2, 3}, {1, 3, 1}} {
+	eachKind(t, [][]int{{5}, {5}, {2, 3}, {1, 3, 1}}, func(t *testing.T, seed int, layers []int) {
 		dir := makeModel(t, uint64(seed))
 		cards := slices.Repeat([]int{index}, len(layers))
 		one := mustGPUs(t, mustLoad(t, dir), cards, layers, 640, false, 0, false)
@@ -55,7 +55,7 @@ func TestBatch(t *testing.T) {
 				}
 			}
 		}
-	}
+	})
 }
 
 func must[T any](x T, err error) func(*testing.T) T {

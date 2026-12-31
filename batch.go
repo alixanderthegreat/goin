@@ -61,8 +61,13 @@ func (g *gpu) newBatch(rows int, fast bool) (*batch, error) {
 	b := &batch{gpu: g, most: rows, fast: fast} // without what own makes
 	streams, heads, kv := c.Streams*c.Hidden, c.Heads*c.HeadDim, c.KVHeads*c.HeadDim
 	keys, values := c.LinKeyHeads*c.LinKeyDim, c.LinValueHeads*c.LinValueDim
-	b.norm, b.up, b.down = g.alloc(rows*streams), g.alloc(rows*streams), g.alloc(rows*c.LowRank)
+	if !c.plain {
+		b.norm, b.up, b.down = g.alloc(rows*streams), g.alloc(rows*streams), g.alloc(rows*c.LowRank)
+	}
 	b.in, b.linOut, b.attnOut = g.rowVec(rows, c.Hidden), g.rowVec(rows, values), g.rowVec(rows, heads)
+	if c.plain {
+		b.norm = b.in.f
+	}
 	if fast {
 		b.sums = g.alloc(c.Streams * rows * c.LowRank)
 	}
@@ -112,6 +117,9 @@ func (b *batch) own(rows int, fast bool) (*batch, error) {
 	o.most, o.fast = rows, fast
 	o.hyper, o.sub = b.alloc(rows*c.Streams*c.Hidden), b.alloc(rows*c.Hidden)
 	o.inj, o.turns = b.alloc(rows*c.Streams), b.alloc(turnsFor(c, rows))
+	if b.err == nil {
+		b.gpu.s.Clear(o.inj, rows*c.Streams) // of a plain model it stays so
+	}
 	return &o, b.err
 }
 
@@ -246,6 +254,9 @@ func (b *batch) pre(embedded cuda.Buf, h *gpuHyper) {
 func (b *batch) mix(h *gpuHyper, embedded cuda.Buf) {
 	c, s, part := b.c, b.gpu.s, 1/float32(b.c.Streams)
 	b.pre(embedded, h)
+	if c.plain { // b.norm is b.in.f
+		return
+	}
 	if b.quick() {
 		s.Launch(b.k["mix_down"], cuda.Grid{X: (c.LowRank + 63) / 64, Y: (b.rows + 63) / 64, Z: c.Streams, Block: 256},
 			h.down.codes, h.down.scales, b.norm, c.LowRank, h.down.cols, b.rows, c.Streams, b.sums)
@@ -372,15 +383,9 @@ func (b *batch) splits(tiles, room int) int {
 	return max(1, min((2*b.d.Units+blocks-1)/blocks, room*c.Block/64, maxSplits))
 }
 
-func (b *batch) attention(t *gpuAttention, turns [3]cuda.Buf, starts cuda.Buf) {
-	c, s, d, m, pos := b.c, b.gpu.s, b.c.HeadDim, b.rows, b.start
-	heads := c.Heads * d
-	b.quantize(b.in, c.Hidden)
-	b.mul(&t.q, b.in, b.qg)
-	s.Launch(b.k["delta_qsplit"], cuda.Over(m*heads, 256), b.qg, b.q, b.gate, m*heads, d)
-	b.remember(t, turns, starts)
-
-	n, full, keep := c.IndexDim, (pos+m)/c.Block, c.Budget/c.Block
+// index scores the full blocks of tokens for every row.
+func (b *batch) index(t *gpuAttention, turns [3]cuda.Buf, full int) {
+	c, s, m, pos, n := b.c, b.gpu.s, b.rows, b.start, b.c.IndexDim
 	s.Launch(b.k["qsa_idx_query"], cuda.Grid{X: m, Block: c.IndexHeads * n}, b.iqk, (c.IndexHeads+1)*n, t.normIQ, b.indexFreq, c.IndexHeads, n,
 		c.rotaryDim/2, pos, c.Eps, 1, 1.0, b.iq, turns[0], turns[1], turns[2], 3*c.Rope.Section[1], 3*c.Rope.Section[2], 1)
 	const threads = 256
@@ -398,6 +403,21 @@ func (b *batch) attention(t *gpuAttention, turns [3]cuda.Buf, starts cuda.Buf) {
 		}
 		s.Launch(b.k[name], grid, b.iq, t.blocks, c.IndexHeads, n, c.Block,
 			pos, m, float32(1/math.Sqrt(float64(n))), full, b.scores)
+	}
+}
+
+func (b *batch) attention(t *gpuAttention, turns [3]cuda.Buf, starts cuda.Buf) {
+	c, s, d, m, pos := b.c, b.gpu.s, b.c.HeadDim, b.rows, b.start
+	heads := c.Heads * d
+	b.quantize(b.in, c.Hidden)
+	b.mul(&t.q, b.in, b.qg)
+	s.Launch(b.k["delta_qsplit"], cuda.Over(m*heads, 256), b.qg, b.q, b.gate, m*heads, d)
+	b.remember(t, turns, starts)
+
+	full, keep := (pos+m)/c.Block, c.Budget/c.Block
+	const threads = 256
+	if !c.plain {
+		b.index(t, turns, full)
 	}
 	words := (full + 32) / 32
 	s.Launch(b.k["qsa_topk"], cuda.Grid{X: m, Block: threads}, b.scores, max(full, 1), pos, c.Block, keep, words, b.chosen)
@@ -463,6 +483,9 @@ func (b *batch) remember(t *gpuAttention, turns [3]cuda.Buf, starts cuda.Buf) {
 		b.q, b.key, b.value, b.freq, t.keys, t.values, b.table, c.Heads, c.KVHeads, d, pos, half, m, float32(1),
 		turns[0], turns[1], turns[2], byRow, byCol, 1)
 
+	if c.plain {
+		return
+	}
 	n, wide := c.IndexDim, (c.IndexHeads+1)*c.IndexDim
 	first, full := pos/c.Block, (pos+m)/c.Block
 	b.mulPlain(t.index, wide, c.Hidden, b.in.f, b.iqk)
@@ -476,6 +499,9 @@ func (b *batch) remember(t *gpuAttention, turns [3]cuda.Buf, starts cuda.Buf) {
 // fill keeps the index keys of the block that the rows leave unfinished.
 func (b *batch) fill(t *gpuAttention, iqk cuda.Buf) {
 	c, n := b.c, b.c.IndexDim
+	if c.plain {
+		return
+	}
 	if row := max((b.start+b.rows)/c.Block*c.Block-b.start, 0); row < b.rows {
 		b.gpu.s.Launch(b.k["qsa_idx_tail"], cuda.Grid{X: b.rows - row, Block: n}, iqk, (c.IndexHeads+1)*n, c.IndexHeads*n, n, c.Block, b.start, row, t.filling)
 	}

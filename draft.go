@@ -177,6 +177,9 @@ func (q *seq) keep(rows []int) error {
 	start := q.at[0] - len(q.checked)
 	copy(q.recent, q.before)
 	for _, id := range q.checked[:n] {
+		if len(q.recent) == 0 { // a plain model has no table
+			break
+		}
 		copy(q.recent[1:], q.recent)
 		q.recent[0] = q.parts[0].c.word(id)
 	}
