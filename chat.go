@@ -296,6 +296,16 @@ func parts(raw json.RawMessage, e eyes) (all []part, err error) {
 					return nil, fmt.Errorf("a picture: %w", err)
 				}
 				all = append(all, part{picture: p})
+			case kind == "input_audio":
+				l, ok := e.(hearer)
+				if !ok {
+					return nil, errors.New("this server takes no sound")
+				}
+				p, err := l.hear(x.fields["input_audio"].fields["data"].text)
+				if err != nil {
+					return nil, fmt.Errorf("a sound: %w", err)
+				}
+				all = append(all, part{picture: p})
 			case kind == "video":
 				v, err := videoPart(x, e)
 				if err != nil {

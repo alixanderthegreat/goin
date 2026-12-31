@@ -21,6 +21,7 @@ type gpus struct {
 	seqs   []*seq
 	paces  paces
 	tower  *tower // on the first card, or nil
+	ears   *ears  // there too, or nil
 }
 
 // seq is a sequence on the cards. It shares nothing with the others but the weights and the pool that its keys and
@@ -192,10 +193,17 @@ func (q *seq) show(p pictures) { q.seen = p }
 // look has the tower see the pictures among ids, if it hasn't yet.
 func (q *seq) look(ctx context.Context, ids []int) error {
 	return q.seen.look(ctx, ids, func(p *picture) error {
+		on := func(f func() error) error { return q.on(0, func(*gpu) error { return f() }) }
+		if p.sound != nil {
+			if q.ears == nil {
+				return errors.New("nothing here can hear a sound")
+			}
+			return q.ears.hear(p, on)
+		}
 		if q.tower == nil {
 			return errors.New("nothing here can see a picture")
 		}
-		return q.tower.see(p, func(f func() error) error { return q.on(0, func(*gpu) error { return f() }) })
+		return q.tower.see(p, on)
 	})
 }
 
@@ -243,6 +251,13 @@ func (a *gpus) see(pixels int) error {
 		a.tower, err = g.newTower(g.m.vision, pixels)
 		return err
 	})
+}
+
+// hear lets the sequences take sounds, if the checkpoint in dir has what it takes. It tells whether it has.
+func (a *gpus) hear(dir string) (ok bool, err error) {
+	g := a.parts[0]
+	a.ears, err = loadEars(dir, &g.board, g.c.Hidden)
+	return a.ears != nil, err
 }
 
 // batches makes prompts run up to rows tokens at a time, on the tensor cores if fast is set and the cards have them.

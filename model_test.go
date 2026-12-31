@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"math"
@@ -182,8 +183,14 @@ func TestPack(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(after.tensors) != len(before.plan) {
-				t.Errorf("%d tensors packed, want %d", len(after.tensors), len(before.plan))
+			parts := before.parts()
+			if len(after.tensors) != len(before.plan)+len(parts) || (len(parts) > 0) != before.c.plain {
+				t.Errorf("%d tensors packed, want %d and %d of other parts", len(after.tensors), len(before.plan), len(parts))
+			}
+			for _, name := range parts {
+				if x, y := before.tensors[name], after.tensors[name]; y == nil || x.dtype != y.dtype || !bytes.Equal(x.data, y.data) {
+					t.Errorf("%s isn't as it was", name)
+				}
 			}
 			for i, p := range before.plan {
 				checkPacked(t, p, after.plan[i], after.tensors[p.name])

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode"
 
@@ -13,6 +14,8 @@ import (
 const (
 	resultOpen  = "<tool_response>"
 	resultClose = "</tool_response>"
+	soundOpen   = "<|audio_start|>"
+	soundClose  = "<|audio_end|>"
 )
 
 // loadOmniTokenizer reads MiniCPM-o's tokenizer.json. It has the pattern of the small Qwen3 models.
@@ -21,7 +24,7 @@ func loadOmniTokenizer(path string) (*tokenizer, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := t.controls(path, imStart, imEnd, endOfText, thinkOpen, thinkClose, callOpen, callClose, resultOpen, resultClose); err != nil {
+	if err := t.controls(path, imStart, imEnd, endOfText, thinkOpen, thinkClose, callOpen, callClose, resultOpen, resultClose, soundOpen, soundClose); err != nil {
 		return nil, err
 	}
 	t.ends = []int{t.special[imEnd], t.special[endOfText]}
@@ -46,9 +49,25 @@ func omniThinks(c *chat) bool {
 // omniWriter writes a chat as tokens. The text between two control tokens is tokenized as one, as the reference does it. What a
 // message says stays text: there the reference would make control tokens of their names.
 type omniWriter struct {
-	t    *tokenizer
-	ids  []int
-	open strings.Builder
+	t        *tokenizer
+	ids      []int
+	open     strings.Builder
+	pictures pictures
+}
+
+func (w *omniWriter) say(all []part) {
+	for _, x := range all {
+		if x.picture == nil {
+			w.text(x.text)
+			continue
+		}
+		w.pictures[x.picture.id] = x.picture
+		w.markup(soundOpen)
+		for i := range x.picture.cols {
+			w.ids = append(w.ids, x.picture.id+i)
+		}
+		w.markup(soundClose)
+	}
 }
 
 func (w *omniWriter) text(s string) { w.open.WriteString(s) }
@@ -86,22 +105,30 @@ func (t *tokenizer) omniPrompt(c *chat) (ids []int, system int, err error) {
 		return nil, 0, err
 	}
 	all := orderResults(c.Messages)
-	texts := make([]string, len(all))
+	c.pictures = pictures{}
+	contents, texts := make([][]part, len(all)), make([]string, len(all)) // a text is that of a message that is all text
 	for i, m := range all {
-		if texts[i], err = omniText(m.Content); err != nil {
+		if contents[i], err = omniParts(m.Content, c.eyes); err != nil {
 			return nil, 0, fmt.Errorf("message %d: %w", i, err)
+		}
+		switch says := contents[i]; {
+		case len(says) == 1 && says[0].picture == nil:
+			texts[i] = says[0].text
+		case len(says) > 0 && m.Role != "user" && m.Role != "system" && m.Role != "developer":
+			return nil, 0, fmt.Errorf("message %d: a sound from the %s", i, m.Role)
 		}
 	}
 	// The template takes one system message, the first. Several at the start become one.
-	var said []string
+	var said []part
 	first := 0
 	for ; first < len(all) && (all[first].Role == "system" || all[first].Role == "developer"); first++ {
-		if texts[first] != "" {
-			said = append(said, texts[first])
+		if len(said) > 0 && len(contents[first]) > 0 {
+			said = append(said, part{text: "\n\n"})
 		}
+		said = append(said, contents[first]...)
 	}
-	w := &omniWriter{t: t}
-	if err := w.system(strings.Join(said, "\n\n"), first > 0, c.Tools); err != nil {
+	w := &omniWriter{t: t, pictures: c.pictures}
+	if err := w.system(said, first > 0, c.Tools); err != nil {
 		return nil, 0, err
 	}
 	w.flush()
@@ -121,7 +148,7 @@ func (t *tokenizer) omniPrompt(c *chat) (ids []int, system int, err error) {
 		switch m := &all[i]; m.Role {
 		case "user":
 			w.markup(imStart + "user\n")
-			w.text(texts[i])
+			w.say(contents[i])
 			w.markup(imEnd + "\n")
 		case "assistant":
 			if err := w.reply(m, texts[i], i > last); err != nil {
@@ -152,11 +179,11 @@ func (t *tokenizer) omniPrompt(c *chat) (ids []int, system int, err error) {
 }
 
 // system writes the system's message, if there is one, and what the model may call.
-func (w *omniWriter) system(said string, any bool, tools []json.RawMessage) error {
+func (w *omniWriter) system(said []part, any bool, tools []json.RawMessage) error {
 	if len(tools) == 0 {
 		if any {
 			w.markup(imStart + "system\n")
-			w.text(said)
+			w.say(said)
 			w.markup(imEnd + "\n")
 		}
 		return nil
@@ -170,8 +197,9 @@ func (w *omniWriter) system(said string, any bool, tools []json.RawMessage) erro
 		w.text("\n" + v.String())
 	}
 	w.markup(omniTools)
-	if said != "" {
-		w.text("\n\n" + said)
+	if len(said) > 0 {
+		w.text("\n\n")
+		w.say(said)
 	}
 	w.markup(imEnd + "\n")
 	return nil
@@ -245,17 +273,35 @@ func omniArgument(v value) string {
 	}
 }
 
-// omniText gives what a message says, its parts a line each.
-func omniText(raw json.RawMessage) (string, error) {
-	all, err := parts(raw, nil)
+// omniParts gives what a message says, its parts a line each, trimmed as one text. Text that isn't cut by a sound is one part.
+func omniParts(raw json.RawMessage, e eyes) (all []part, err error) {
+	some, err := parts(raw, e)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	texts := make([]string, len(all))
-	for i, x := range all {
-		texts[i] = x.text
+	for i, x := range some {
+		if i > 0 {
+			all = append(all, part{text: "\n"})
+		}
+		all = append(all, x)
 	}
-	return strings.TrimFunc(strings.Join(texts, "\n"), pySpace), nil
+	joined := all[:0:0]
+	for _, x := range all {
+		if n := len(joined); x.picture == nil && n > 0 && joined[n-1].picture == nil {
+			joined[n-1].text += x.text
+		} else {
+			joined = append(joined, x)
+		}
+	}
+	if n := len(joined); n > 0 {
+		if joined[0].picture == nil {
+			joined[0].text = strings.TrimLeftFunc(joined[0].text, pySpace)
+		}
+		if joined[n-1].picture == nil {
+			joined[n-1].text = strings.TrimRightFunc(joined[n-1].text, pySpace)
+		}
+	}
+	return slices.DeleteFunc(joined, func(x part) bool { return x.picture == nil && x.text == "" }), nil
 }
 
 // omniReply reads a reply. The empty lines between its parts belong to none of them.

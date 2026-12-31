@@ -749,7 +749,7 @@ func makeWhisper(t *testing.T, g *speechGolden, dtype string) string {
 	config, _ := json.Marshal(map[string]any{"model_type": "whisper", "activation_function": "gelu", "d_model": d, "num_mel_bins": 80, "vocab_size": vocab,
 		"max_source_positions": 1500, "max_target_positions": 448, "encoder_layers": 2, "decoder_layers": 2, "encoder_attention_heads": 2,
 		"decoder_attention_heads": 2, "encoder_ffn_dim": enc, "decoder_ffn_dim": dec})
-	header, data := map[string]any{}, []byte(nil)
+	f := formulas{dtype: dtype}
 	for i, name := range g.Model.Names {
 		inner := enc
 		if strings.Contains(name, "decoder") {
@@ -779,37 +779,57 @@ func makeWhisper(t *testing.T, g *speechGolden, dtype string) string {
 		default:
 			shape = []int{d, d}
 		}
-		n, scale, add := 1, 0.4, 0.0
-		for _, x := range shape {
-			n *= x
-		}
-		if norm || len(shape) == 1 {
-			scale = 0.5
-		} else if strings.Contains(name, "embed") {
-			scale = 0.6
-		}
-		if norm && !bias {
-			add = 1
-		}
-		from := len(data)
-		for j := range n {
-			h := toF16(float32((float64((j*j%65521*31+j*7919+1000*i)%65521)/65521-0.5)*scale + add))
-			if dtype == "F16" {
-				data = binary.LittleEndian.AppendUint16(data, h)
-			} else {
-				data = binary.LittleEndian.AppendUint32(data, math.Float32bits(fromF16(h)))
-			}
-		}
-		header[name] = map[string]any{"dtype": dtype, "shape": shape, "data_offsets": []int{from, len(data)}}
-	}
-	names, _ := json.Marshal(header)
-	for len(names)%8 != 0 {
-		names = append(names, ' ')
+		f.add(i, name, shape)
 	}
 	dir := t.TempDir()
 	write(t, filepath.Join(dir, "config.json"), config)
-	write(t, filepath.Join(dir, "model.safetensors"), append(append(binary.LittleEndian.AppendUint64(nil, uint64(len(names))), names...), data...))
+	f.write(t, filepath.Join(dir, "model.safetensors"))
 	return dir
+}
+
+// formulas are tensors whose values the fixtures' tools compute too.
+type formulas struct {
+	dtype  string
+	header map[string]any
+	data   []byte
+}
+
+func (f *formulas) add(i int, name string, shape []int) {
+	n, scale, add := 1, 0.4, 0.0
+	for _, x := range shape {
+		n *= x
+	}
+	norm := strings.Contains(name, "layer_norm")
+	if norm || len(shape) == 1 {
+		scale = 0.5
+	} else if strings.Contains(name, "embed") {
+		scale = 0.6
+	}
+	if norm && strings.HasSuffix(name, ".weight") {
+		add = 1
+	}
+	from := len(f.data)
+	for j := range n {
+		h := toF16(float32((float64((j*j%65521*31+j*7919+1000*i)%65521)/65521-0.5)*scale + add))
+		if f.dtype == "F16" {
+			f.data = binary.LittleEndian.AppendUint16(f.data, h)
+		} else {
+			f.data = binary.LittleEndian.AppendUint32(f.data, math.Float32bits(fromF16(h)))
+		}
+	}
+	if f.header == nil {
+		f.header = map[string]any{}
+	}
+	f.header[name] = map[string]any{"dtype": f.dtype, "shape": shape, "data_offsets": []int{from, len(f.data)}}
+}
+
+func (f *formulas) write(t *testing.T, path string) {
+	t.Helper()
+	names, _ := json.Marshal(f.header)
+	for len(names)%8 != 0 {
+		names = append(names, ' ')
+	}
+	write(t, path, append(append(binary.LittleEndian.AppendUint64(nil, uint64(len(names))), names...), f.data...))
 }
 
 func TestWhisperGPU(t *testing.T) {

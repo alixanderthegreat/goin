@@ -14,6 +14,7 @@ import (
 	_ "image/gif"
 	_ "image/jpeg"
 	_ "image/png"
+	"io"
 	"math"
 	"strings"
 )
@@ -39,6 +40,7 @@ type picture struct {
 	rgb        []uint8
 	second     []uint8   // a video's later frame of the two, or nil
 	vectors    []float32 // what its tokens are to the model, once the tower has seen it
+	sound      []float32 // its samples if it is no picture but a sound, whose tokens are in one row
 }
 
 // lens is how a model's tower takes a picture apart.
@@ -57,6 +59,11 @@ var qwenLens = lens{patch: patchSide, token: tokenSide}
 type eyes interface {
 	picture(url string) (*picture, error)
 	video(frames []string, rate float64) (*video, error)
+}
+
+// hearer is an eyes that takes sounds too.
+type hearer interface {
+	hear(data string) (*picture, error)
 }
 
 // qwenEyes is the most pixels in a picture, or in a video's frame.
@@ -83,15 +90,24 @@ func newFrames(rgb, second []uint8, rows, cols int) *picture {
 }
 
 func (l lens) frames(rgb, second []uint8, rows, cols int) *picture {
-	h, first := sha256.New(), firstPicture
+	first := firstPicture
 	if second != nil {
 		first = firstFrames
 	}
-	fmt.Fprintln(h, rows, cols)
-	h.Write(rgb)
-	h.Write(second)
+	id := idOf(first, func(w io.Writer) {
+		fmt.Fprintln(w, rows, cols)
+		w.Write(rgb)
+		w.Write(second)
+	})
+	return &picture{id: id, rows: rows, cols: cols, lens: l, rgb: rgb, second: second}
+}
+
+// idOf gives the first token's id of what write writes.
+func idOf(first int, write func(io.Writer)) int {
+	h := sha256.New()
+	write(h)
 	bits := int(binary.LittleEndian.Uint64(h.Sum(nil)) % (1 << 61))
-	return &picture{id: first + bits/pictureTokens*pictureTokens, rows: rows, cols: cols, lens: l, rgb: rgb, second: second}
+	return first + bits/pictureTokens*pictureTokens
 }
 
 // pictures are those of a prompt, by their first token's id.
@@ -137,6 +153,9 @@ func (a pictures) next(last spot, id int, c *config) (spot, error) {
 	p, at := a.of(id)
 	if p == nil || at >= p.rows*p.cols || len(p.vectors) != p.rows*p.cols*c.Hidden {
 		return spot{}, fmt.Errorf("token id %d is outside the vocabulary of %d", id, c.Vocab)
+	}
+	if p.sound != nil {
+		return spot{n, n, n}, nil // as text
 	}
 	if at > 0 {
 		n = last[0]
