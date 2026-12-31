@@ -31,10 +31,11 @@ type sounder struct {
 	inner int
 	vocoder
 
-	tokens  []float32 // the vector of every sound token, on the host
-	speaker []float32 // what the voice adds to a frame
-	sample  int       // the frames of the voice's sample
-	noise   []float32
+	tokens    []float32 // the vector of every sound token, on the host
+	speaker   []float32 // what the voice adds to a frame
+	sample    int       // the frames of the voice's sample
+	recording []float32 // and its samples, or nil
+	noise     []float32
 
 	embeds       [2]soundEmbed // for the tokens, and for the frames they become
 	ahead, after halfMat       // the convolutions that look at the next tokens
@@ -127,6 +128,9 @@ func loadSounder(dir string, on *board, steps int) (*sounder, error) {
 		return nil, fmt.Errorf("%s: not a sound model with a voice", dir)
 	}
 	s := &sounder{g: &board{d: on.d, s: on.s}, n: words.cols, inner: ffn.rows, sample: mels.rows, tokens: words.floats()}
+	if t := l.tensors["voice.samples"]; t != nil {
+		s.recording = t.floats()
+	}
 	err = on.d.Do(func() (err error) {
 		if s.g.k, err = s.g.d.Sound(); err != nil {
 			return fmt.Errorf("sound: %w", err)

@@ -27,6 +27,8 @@ type voice struct {
 	config  *talkerConfig
 	sounder *sounder
 	turn    *turnSaid
+	sample  *picture // a recording of it, for the model to hear, or nil
+	live    bool     // it may speak in a live conversation
 }
 
 // loadVoice puts the voice of the checkpoint in dir on a card, or gives nil if it has none. A sound is made of noise in steps.
@@ -46,6 +48,11 @@ func loadVoice(dir, sounds string, g *gpu, steps int) (*voice, error) {
 		g.line.lock(0)
 		defer g.line.unlock()
 		return g.d.Do(f)
+	}
+	if x := v.sounder.recording; x != nil {
+		if v.sample, err = newSound(x); err != nil {
+			return nil, err
+		}
 	}
 	v.turn, err = t.open(nil)
 	return v, err

@@ -6,6 +6,7 @@
 It runs the makers' stepaudio2 and s3tokenizer (minicpmo-utils): do that where there is no network.
 """
 import os, sys, time
+import librosa
 import numpy as np
 import torch
 from safetensors.torch import save_file
@@ -27,6 +28,7 @@ if len(sys.argv) == 4:
         g, v = out.pop(k), out.pop(k[:-1] + "1")
         out[k.replace("parametrizations.weight.original0", "weight")] = (v * (g / v.flatten(1).norm(dim=1).view(-1, *[1] * (v.dim() - 1)))).contiguous()
     out["voice.tokens"], out["voice.mels"], out["voice.speaker"] = tokens[0].float(), mels[0].clone(), speaker[0].clone()
+    out["voice.samples"] = torch.from_numpy(librosa.load(sys.argv[2], sr=16000, mono=True)[0].copy())  # what the model hears of the voice in a live talk
     save_file(out, sys.argv[3])
     for k, v in out.items():
         print(k, tuple(v.shape))

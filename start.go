@@ -412,6 +412,12 @@ func (s *server) loadQwen(o chatOptions, kind string, cards, layers []int) (_ []
 			if s.voice, err = loadVoice(o.dir, filepath.Join(o.dir, "voice"), g.parts[len(g.parts)-1], o.voice); err != nil {
 				return nil, 0, fmt.Errorf("%w (-voice 0 does without one)", err)
 			}
+			if s.voice != nil && g.ears != nil {
+				if err := g.ears.stay(); err != nil {
+					return nil, 0, fmt.Errorf("a live conversation: %w (-voice 0 does without one)", err)
+				}
+				s.voice.live = true
+			}
 		}
 	}
 	g.drafts(o.draft + 1)
