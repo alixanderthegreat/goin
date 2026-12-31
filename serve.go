@@ -35,6 +35,7 @@ type server struct {
 	talks    *talks
 	eyes     eyes       // nil if it takes no pictures
 	voice    *voice     // nil if it can't speak
+	live     sync.Mutex // held by a live conversation: there is one at a time
 	failed   chan error // the engine's first error: what it holds after that can't be trusted
 	log      *log.Logger
 	closers  []func() error // give the cards back, in the order the models were loaded
@@ -104,6 +105,9 @@ func (s *server) handler() http.Handler {
 	})
 	if s.talks != nil {
 		mux.HandleFunc("POST /v1/chat/completions", s.complete)
+		if s.voice != nil && s.voice.live {
+			mux.HandleFunc("GET /v1/realtime", s.realtime)
+		}
 	}
 	for _, x := range s.small() {
 		mux.HandleFunc("POST "+x.path, x.answer)

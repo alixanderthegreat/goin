@@ -86,6 +86,16 @@ One thing differs on purpose: the makers' flow slowly forgets the sample as it s
 seconds of speech. So the first three seconds are the same as theirs, and later ones only sound the same. No tokens
 are guessed ahead while it speaks. `tools/talker_fixtures.py` makes what the talker is compared with.
 
+**It talks live** over a WebSocket at `GET /v1/realtime`, with the events of OpenAI's live sessions (`realtime.go`), one conversation at a
+time. The conversation goes on in units of a second (`live.go`). In each the model hears a second of sound, sees the last picture it was
+sent, and reads what a function gave. Then it decides by itself whether to listen or to speak, writes the words for the next second, and
+may write a part of a call. So nothing else has to tell when somebody has stopped talking. The ears remember up to 29 seconds
+(`ears_live.go`), and the model up to 32,768 tokens, of which the older half goes when they are full.
+
+Send sound with `input_audio_buffer.append`, as 16-bit samples, 24,000 or 16,000 a second. Pictures, what a function gave, and news in words
+go in `conversation.item.create`. `response.cancel` ends what it is saying. `input_audio_buffer.commit` and `response.create` do nothing,
+as the model decides that. Whoever plays the sound through a speaker has to keep it out of the microphone.
+
 Its chats (`omni_prompt.go`) are Qwen's too, with other blank lines, results in a turn of the user's, and thinking only when asked for.
 Tokens are compared with what the makers' `tokenizer.json` and `chat_template.jinja` give (`tools/omni_text_fixtures.py`). One thing
 differs on purpose: a control token's name in a message stays text, so no message can end its own turn.

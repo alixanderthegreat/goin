@@ -208,6 +208,14 @@ func (q *seq) look(ctx context.Context, ids []int) error {
 	})
 }
 
+// listen gives the next second of a live sound as a picture whose vectors are known.
+func (q *seq) listen(h *hearing, second []float32) (*picture, error) {
+	if q.ears == nil || q.ears.live == nil {
+		return nil, errors.New("nothing here can hear a live sound")
+	}
+	return q.ears.listen(h, second, func(f func() error) error { return q.on(0, func(*gpu) error { return f() }) })
+}
+
 // lay finds the spots of the next tokens.
 func (q *seq) lay(ids []int) error {
 	if err := q.room(len(ids)); err != nil {
