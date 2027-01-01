@@ -291,34 +291,46 @@ func (g *museCard) cache(l *museCardLayer) (keys, values, table cuda.Buf) {
 
 // attend sets attn to what the tokens' queries find, times their gates.
 func (g *museCard) attend(l *museCardLayer, pos, n int, forks cuda.Buf) {
-	c, s, d, half := g.m.c, g.s, g.m.c.HeadDim, btoi(!g.exact)
-	none, stride := cuda.Buf(0), 2*(c.Heads+c.KVHeads)*d
+	c, d, none := g.m.c, g.m.c.HeadDim, cuda.Buf(0)
 	keys, values, table := g.cache(l)
-	s.Launch(g.k["muse_heads"], cuda.Grid{X: c.Heads + c.KVHeads, Y: n, Block: d}, g.heads, keys, values, table, g.freq,
-		none, none, c.Heads, c.Heads, c.KVHeads, d, pos, float32(c.Eps), float32(c.QueryScale), btoi(l.turns), half, forks)
-	first, scale := 0, float32(1/math.Sqrt(float64(d)))
+	g.s.Launch(g.k["muse_heads"], cuda.Grid{X: c.Heads + c.KVHeads, Y: n, Block: d}, g.heads, keys, values, table, g.freq,
+		none, none, c.Heads, c.Heads, c.KVHeads, d, pos, float32(c.Eps), float32(c.QueryScale), btoi(l.turns), btoi(!g.exact), forks)
+	first := 0 // the page that the first of them starts to look at
 	if l.window > 0 {
 		first = max(0, pos-l.window+1) / pageTokens
 	}
-	pages := (pos+n-1)/pageTokens + 1
-	if !g.exact {
-		first = first / museStretch * museStretch // the same stretches in any batch
-		stretches := stretchesOf(pages - first)
-		grid := cuda.Grid{X: stretches, Y: (n + 3) / 4, Z: c.KVHeads, Block: 128}
-		args := []any{g.heads, keys, values, table, g.parts, g.ends, c.Heads, c.KVHeads, d, stride, pos, n, first, l.window, 0, 0, scale}
-		if forks == 0 {
-			s.Launch(g.k["muse_attend"], grid, args...)
-		} else {
-			s.Launch(g.k["muse_attend_forks"], grid, append(args, forks)...)
-		}
-		s.Launch(g.k["muse_join"], cuda.Over(n*c.Heads*d, 256), g.parts, g.ends, g.heads, g.attn.f, stretches, c.Heads, d, stride, n)
-		return
+	if g.exact {
+		g.findExact(l, pos, n, first)
+	} else {
+		g.find(l, pos, n, first, forks)
 	}
+}
+
+// find is the rest of attend: each stretch of pages by itself, and then what all of them gave.
+func (g *museCard) find(l *museCardLayer, pos, n, first int, forks cuda.Buf) {
+	c, s, d := g.m.c, g.s, g.m.c.HeadDim
+	keys, values, table := g.cache(l)
+	first = first / museStretch * museStretch // the same stretches in any batch
+	stretches, stride := stretchesOf((pos+n-1)/pageTokens+1-first), 2*(c.Heads+c.KVHeads)*d
+	kernel, args := "muse_attend", []any{g.heads, keys, values, table, g.parts, g.ends, c.Heads, c.KVHeads, d, stride, pos, n, first, l.window, 0, 0, headScale(d)}
+	if forks != 0 {
+		kernel, args = "muse_attend_forks", append(args, forks)
+	}
+	s.Launch(g.k[kernel], cuda.Grid{X: stretches, Y: (n + 3) / 4, Z: c.KVHeads, Block: 128}, args...)
+	s.Launch(g.k["muse_join"], cuda.Over(n*c.Heads*d, 256), g.parts, g.ends, g.heads, g.attn.f, stretches, c.Heads, d, stride, n)
+}
+
+// findExact is find with exact set: all the scores, as the CPU engine has them.
+func (g *museCard) findExact(l *museCardLayer, pos, n, first int) {
+	c, s, d := g.m.c, g.s, g.m.c.HeadDim
+	keys, values, table := g.cache(l)
 	first &^= 3 // as muse_softmax wants it
-	pages -= first
+	pages := (pos+n-1)/pageTokens + 1 - first
 	s.Launch(g.k["muse_scores"], cuda.Grid{X: pages, Y: n, Z: c.KVHeads, Block: 256}, g.heads, keys, table, g.scores,
-		c.Heads, c.KVHeads, d, pos, first, l.window, scale)
+		c.Heads, c.KVHeads, d, pos, first, l.window, headScale(d))
 	s.Launch(g.k["muse_softmax"], cuda.Grid{X: n * c.Heads, Block: 256}, g.scores, pages*pageTokens)
 	s.Launch(g.k["muse_gather"], cuda.Grid{X: c.Heads, Y: n, Block: d}, g.scores, values, table, g.heads, g.attn.f,
 		c.Heads, c.KVHeads, d, pos, first, l.window, pages)
 }
+
+func headScale(d int) float32 { return float32(1 / math.Sqrt(float64(d))) }

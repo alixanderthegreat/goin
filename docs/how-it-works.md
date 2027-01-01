@@ -33,7 +33,7 @@ Whisper (`speech.go`, `transcribe.go`, `whisper.go`, `sound.go`), the embedder a
 | On the cards | `gpu.go`, `batch.go`, `upload.go` | `muse_gpu.go`, `trellis_gpu.go` | `board.go`: a card's memory, uploads and f16 products |
 | A conversation on the cards | `gpus.go` (`seq`) | `muse_seq.go`, `muse_ring.go` | `pages.go`, `pipe.go`, `line.go`, `talks.go`, `reuse.go` |
 | Guessing | `mtp.go` | `dflash.go`, `dflash_gpu.go` | `draft.go` |
-| Pictures and video | `vision.go` | `muse_vision.go` | `picture.go`, `video.go` |
+| Pictures and video | `vision.go` | `muse_vision.go`, `muse_eyes.go`, `muse_tower.go` | `picture.go`, `video.go` |
 
 **A model has two engines.** The one on the CPU is there to be right. `testdata/` has small random models with the logits that
 the reference code gives for them, and this engine is held to those. The one on the cards is there to be fast. Its tests run small

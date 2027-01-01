@@ -196,20 +196,10 @@ func (q *museSeq) run(i int, ids []int, want bool, in, out []float32) error {
 // pass is run with the logits after the last rows tokens, which stay on the card in after. Without that the last ones go to q.logits.
 func (q *museSeq) pass(i int, ids []int, rows int, after cuda.Buf, in, out []float32) error {
 	g, n, left := q.parts[i], len(ids), int(q.left.Load())
-	c := g.m.c
 	if i == 0 {
 		in = q.host
-		par(n, func(j int) {
-			row := in[j*c.Hidden:][:c.Hidden]
-			if p, at := q.seen.of(ids[j]); p != nil {
-				copy(row, p.vectors[at*c.Hidden:])
-				return
-			}
-			g.m.embed.row(ids[j], row)
-			rmsNorm(row, row, g.m.ones[:c.Hidden], c.Eps)
-		})
+		q.embed(ids, in)
 	}
-	ranks := g.last && rows > 0 && after != 0 && q.draft != nil
 	g.line.lock(left)
 	defer g.line.unlock()
 	return g.d.Do(func() error {
@@ -224,57 +214,94 @@ func (q *museSeq) pass(i int, ids []int, rows int, after cuda.Buf, in, out []flo
 			}
 		}
 		q.wrote(i, q.at[i]+n)
-		s := g.s
-		s.Upload(g.x, in[:n*c.Hidden])
-		sums, some := q.own[i].sums, g.tapped
-		if some {
-			s.Upload(sums, in[n*c.Hidden:][:n*c.Hidden])
-		}
-		for j := range g.layers {
-			if j > 0 && left > 0 && len(q.paces) > 1 {
-				if err := s.Sync(); err != nil { // or all layers would be under way before anyone could ask
-					return err
-				}
-				if g.line.yield(left) {
-					if err := q.use(i); err != nil {
-						return err
-					}
-				}
-			}
-			g.layer(&g.layers[j], q.at[i], n, forks)
-			if g.layers[j].tap.rows > 0 {
-				g.tap(&g.layers[j], sums, some, n)
-				some = true
-			}
+		if err := q.layers(i, n, left, in, forks); err != nil {
+			return err
 		}
 		if g.last && rows > 0 {
 			g.answer(n-rows, rows, cmp.Or(after, g.logits))
-			if ranks {
-				s.Launch(g.k["dflash_best"], cuda.Grid{X: rows, Block: 256}, after, q.rowsBest, c.Vocab, min(mostRanked, c.Vocab), draftRoom)
+			if after != 0 && q.draft != nil {
+				vocab := g.m.c.Vocab
+				g.s.Launch(g.k["dflash_best"], cuda.Grid{X: rows, Block: 256}, after, q.rowsBest, vocab, min(mostRanked, vocab), draftRoom)
 			}
 		}
 		if g.last && g.draft != nil {
-			g.draft.learn(g, &q.learned, sums, q.at[i], n, forks)
+			g.draft.learn(g, &q.learned, q.own[i].sums, q.at[i], n, forks)
 		}
-		if err := s.Sync(); err != nil {
+		if err := g.s.Sync(); err != nil {
 			return err
 		}
 		q.at[i] += n
-		switch {
-		case !g.last:
-			if some {
-				if err := cuda.Download(out[n*c.Hidden:][:n*c.Hidden], sums); err != nil {
+		if g.last {
+			return q.fetch(rows, after)
+		}
+		return q.passOn(i, n, out)
+	})
+}
+
+// embed gives the first layer's input: a row for each token, or the vector of a part of a picture.
+func (q *museSeq) embed(ids []int, in []float32) {
+	m := q.parts[0].m
+	c := m.c
+	par(len(ids), func(j int) {
+		row := in[j*c.Hidden:][:c.Hidden]
+		if p, at := q.seen.of(ids[j]); p != nil {
+			copy(row, p.vectors[at*c.Hidden:])
+			return
+		}
+		m.embed.row(ids[j], row)
+		rmsNorm(row, row, m.ones[:c.Hidden], c.Eps)
+	})
+}
+
+// layers runs a card's layers on n tokens, and sums what they make for the drafter. Of a longer prompt, left
+// tokens are still to come after it: others that wait have the card between two layers.
+func (q *museSeq) layers(i, n, left int, in []float32, forks cuda.Buf) error {
+	g, s, wide := q.parts[i], q.parts[i].s, n*q.parts[i].m.c.Hidden
+	s.Upload(g.x, in[:wide])
+	sums, some := q.own[i].sums, g.tapped
+	if some {
+		s.Upload(sums, in[wide:][:wide])
+	}
+	for j := range g.layers {
+		if j > 0 && left > 0 && len(q.paces) > 1 {
+			if err := s.Sync(); err != nil { // or all layers would be under way before anyone could ask
+				return err
+			}
+			if g.line.yield(left) {
+				if err := q.use(i); err != nil {
 					return err
 				}
 			}
-			return cuda.Download(out[:n*c.Hidden], g.x)
-		case ranks:
-			return cuda.Download(q.ranked[:rows*2*(1+draftRoom)], q.rowsBest)
-		case rows > 0 && after == 0:
-			return cuda.Download(q.logits, g.logits)
 		}
-		return nil
-	})
+		g.layer(&g.layers[j], q.at[i], n, forks)
+		if g.layers[j].tap.rows > 0 {
+			g.tap(&g.layers[j], sums, some, n)
+			some = true
+		}
+	}
+	return nil
+}
+
+// fetch gets what the last card made of its rows: the likeliest tokens of a check, or the logits after the last.
+func (q *museSeq) fetch(rows int, after cuda.Buf) error {
+	switch {
+	case rows > 0 && after == 0:
+		return cuda.Download(q.logits, q.parts[len(q.parts)-1].logits)
+	case rows > 0 && q.draft != nil:
+		return cuda.Download(q.ranked[:rows*2*(1+draftRoom)], q.rowsBest)
+	}
+	return nil
+}
+
+// passOn gets what the next card needs: the streams after n tokens, and the sums for the drafter.
+func (q *museSeq) passOn(i, n int, out []float32) error {
+	g, wide := q.parts[i], n*q.parts[i].m.c.Hidden
+	if g.tapped || slices.ContainsFunc(g.layers, func(l museCardLayer) bool { return l.tap.rows > 0 }) {
+		if err := cuda.Download(out[wide:][:wide], q.own[i].sums); err != nil {
+			return err
+		}
+	}
+	return cuda.Download(out[:wide], g.x)
 }
 
 // answer makes the logits after n of a batch's rows.
