@@ -32,9 +32,9 @@ const (
 	fitWidth = 1.244 // the spread of weights that the codes are made for, about
 )
 
-// newTrellisFit prepares a matrix. It changes neither the weights nor the gram.
-func newTrellisFit(weights []float32, rows, cols, rate int, g *gram, seed uint64) (*trellisFit, error) {
-	if rows%trellisBlock != 0 || cols%trellisBlock != 0 || g.n != cols || len(weights) != rows*cols {
+// newTrellisFit finds the scales of a matrix, which it doesn't change.
+func newTrellisFit(weights []float32, rows, cols, rate int, seed uint64) (*trellisFit, error) {
+	if rows%trellisBlock != 0 || cols%trellisBlock != 0 || len(weights) != rows*cols {
 		return nil, errors.New("a matrix that a trellis can't hold")
 	}
 	f := &trellisFit{rows: rows, cols: cols, rate: rate, weights: weights, in: make([]float32, cols), out: make([]float32, rows), scale: 1}
@@ -74,9 +74,6 @@ func newTrellisFit(weights []float32, rows, cols, rate int, g *gram, seed uint64
 			sum += float64(s[j])
 		}
 		f.in[j] = sign(max(float32(math.Sqrt(sum/float64(rows))), float32(mean)*1e-3) / fitWidth)
-	}
-	if err := f.factor(g); err != nil {
-		return nil, err
 	}
 	return f, nil
 }
@@ -123,8 +120,8 @@ func (f *trellisFit) inner(block int) []float32 {
 	return x
 }
 
-// factor makes pull from the gram of the inputs as the tiles see them, which is L times its transpose: an error e costs the squares of e*L.
-func (f *trellisFit) factor(g *gram) error {
+// turned gives the gram of the inputs as the tiles see them, with fitDamp added.
+func (f *trellisFit) turned(g *gram) []float32 {
 	n := f.cols
 	a := make([]float32, n*n)
 	par(n, func(i int) {
@@ -140,6 +137,12 @@ func (f *trellisFit) factor(g *gram) error {
 	for i := range n {
 		a[i*n+i] += float32(fitDamp * mean)
 	}
+	return a
+}
+
+// factor makes pull from that gram, which is L times its transpose: an error e costs the squares of e*L. It uses a up.
+func (f *trellisFit) factor(a []float32) error {
+	n := f.cols
 	if err := cholesky(a, n); err != nil {
 		return err
 	}
@@ -277,44 +280,69 @@ func (f *trellisFit) scales() []byte {
 }
 
 // rowScales gives the scales of a block's rows, each the best for the weights that were written: tiles is what writeBlock gave, and is used up.
-func (f *trellisFit) rowScales(block int, tiles []float32, g *gram) []byte {
-	hadamardRows(tiles, f.cols)
-	in := f.scales()
-	got := make([]uint16, trellisBlock)
-	damp := 0.0
-	for i := range f.cols {
-		damp += float64(g.sum[i*f.cols+i]) * fitDamp / float64(f.cols)
-	}
+// It also gives the squares of what the products with the inputs are off by then, and those of the products.
+func (f *trellisFit) rowScales(block int, tiles []float32, g *gram) (b []byte, lost, all float64) {
+	n := f.cols
+	hadamardRows(tiles, n)
+	in, want := f.scales(), f.weights[block*trellisBlock*n:][:trellisBlock*n]
 	par(trellisBlock, func(i int) {
-		row, want := tiles[i*f.cols:][:f.cols], f.weights[(block*trellisBlock+i)*f.cols:][:f.cols]
+		row := tiles[i*n:][:n]
 		hadamard(row)
 		for j := range row {
 			row[j] *= scaleAt(in, j)
 		}
-		scale := float64(f.out[block*trellisBlock+i])
-		var with, own float64
-		for j, v := range row {
-			d := float64(dot(g.sum[j*f.cols:][:f.cols], row)) + damp*float64(v)
-			with, own = with+d*float64(want[j]), own+d*float64(v)
-		}
-		if best := with / own; own > 0 && best/scale > 0.25 && best/scale < 4 {
-			scale = best
-		}
-		got[i] = toF16(float32(scale))
 	})
-	var b []byte
-	for _, v := range got {
-		b = binary.LittleEndian.AppendUint16(b, v)
+	both := make([]float32, 2*trellisBlock*n) // times the gram: the rows, and what they should be
+	par((n+tileRows-1)/tileRows, func(k int) {
+		first := k * tileRows
+		rows := min(tileRows, n-first)
+		for i, x := range [][]float32{tiles, want} {
+			addProducts(both[i*trellisBlock*n+first:], 1, n, g.sum[first*n:], n, rows, x, n, trellisBlock, n)
+		}
+	})
+	damp := f.damp(g)
+	got, losts, alls := make([]uint16, trellisBlock), make([]float64, trellisBlock), make([]float64, trellisBlock)
+	par(trellisBlock, func(i int) {
+		q, d, w, own := tiles[i*n:][:n], both[i*n:][:n], want[i*n:][:n], both[(trellisBlock+i)*n:][:n]
+		dw, dq := float64(dot(d, w)), float64(dot(d, q))
+		had := float64(f.out[block*trellisBlock+i])
+		got[i] = toF16(float32(nearestScale(dw+damp*float64(dot(q, w)), dq+damp*float64(dot(q, q)), had)))
+		s := float64(fromF16(got[i]))
+		alls[i] = float64(dot(own, w))
+		losts[i] = alls[i] - 2*s*dw + s*s*dq
+	})
+	for i, v := range got {
+		b, lost, all = binary.LittleEndian.AppendUint16(b, v), lost+losts[i], all+alls[i]
 	}
-	return b
+	return b, lost, all
 }
 
-// write makes the blocks from first on, count of them, into a matrix of that many rows.
-func (f *trellisFit) write(first, count int, g *gram) (mat, error) {
+// damp is what turned adds, as the gram has it before it is turned.
+func (f *trellisFit) damp(g *gram) float64 {
+	sum := 0.0
+	for i := range f.cols {
+		sum += float64(g.sum[i*f.cols+i]) * fitDamp / float64(f.cols)
+	}
+	return sum
+}
+
+// nearestScale is the best for a row, if its products with itself and with what it should be say so, and isn't far from the one it had.
+func nearestScale(with, own, had float64) float64 {
+	if best := with / own; own > 0 && best/had > 0.25 && best/had < 4 {
+		return best
+	}
+	return had
+}
+
+// write makes the blocks from first on, count of them, as newTrellis takes a matrix of that many rows. It also gives the error of the products
+// with the inputs of the gram, as a part of their own squares.
+func (f *trellisFit) write(first, count int, g *gram) (data []byte, off float64) {
 	size := trellisBlock * f.cols / 128 * f.rate
 	codes, out := make([]byte, size*count), []byte{}
+	var lost, all float64
 	for b := range count {
-		out = append(out, f.rowScales(first+b, f.writeBlock(first+b, codes[b*size:][:size]), g)...)
+		scales, l, a := f.rowScales(first+b, f.writeBlock(first+b, codes[b*size:][:size]), g)
+		out, lost, all = append(out, scales...), lost+l, all+a
 	}
-	return newTrellis(count*trellisBlock, f.cols, f.rate, append(append(codes, f.scales()...), out...))
+	return append(append(codes, f.scales()...), out...), lost / all
 }

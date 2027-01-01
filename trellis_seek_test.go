@@ -26,18 +26,18 @@ func TestTrellisSeek(t *testing.T) {
 		codes, c, size := make([]byte, many*2*rate), codeOf(rate), 2*rate
 		var took time.Duration
 		if err := g.d.Do(func() error {
-			in, to, out, back := g.floats(want), g.alloc(len(codes)/4), g.alloc(len(got)), g.alloc(many*trellisPairs*2048/2)
+			in, to, out, off, back := g.floats(want), g.alloc(len(codes)/4), g.alloc(len(got)), g.alloc(len(got)), g.alloc(many*trellisPairs*seekStates/2)
 			if g.err != nil {
 				return g.err
 			}
 			defer func() {
-				for _, b := range []cuda.Buf{in, to, out, back} {
+				for _, b := range []cuda.Buf{in, to, out, off, back} {
 					g.d.Free(b)
 				}
 			}()
 			for range 2 {
 				start := time.Now()
-				g.s.Launch(g.k["trellis_seek"], cuda.Grid{X: many, Block: 256}, in, to, out, back, rate, int(c.mult), c.turn, int(c.first), int(c.second))
+				g.s.Launch(g.k["trellis_seek"], cuda.Grid{X: many, Block: 256}, in, in, out, off, to, back, trellisTile, rate, rate, int(c.mult), c.turn, int(c.first), int(c.second))
 				if err := g.s.Sync(); err != nil {
 					return err
 				}
@@ -54,14 +54,16 @@ func TestTrellisSeek(t *testing.T) {
 		par(some, func(i int) {
 			var x, y, read trellisWeights
 			for a := range x {
-				copy(x[a][:], want[i*256+a*16:])
+				for b := range x[a] {
+					x[a][b] = want[i*256+b*16+a]
+				}
 			}
 			newTrellisWriter(rate).write(&x, make([]byte, size), &y)
 			m := &trellis{rate: rate, codes: append(codes[i*size:][:size:size], make([]byte, 3*size)...)}
 			m.tile(0, 0, 32, &read)
 			for a := range x {
 				for b, v := range x[a] {
-					mine := got[i*256+a*16+b]
+					mine := got[i*256+b*16+a]
 					if mine != read[a][b] {
 						t.Errorf("rate %d: tile %d reads back other weights", rate, i)
 						return

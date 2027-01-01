@@ -15,7 +15,8 @@ const usage = `usage: goin run [-gpus LAYERS,...] DIR N ID...
        goin serve [-gpus LAYERS,...] [-whisper DIR] [flags] [DIR]
        goin bench [flags] URL
        goin talk [flags] URL
-       goin pack SRC DST`
+       goin pack SRC DST
+       goin make -teacher INT4 -text DIR (-like PACK | -rates FILE) [flags] SRC DST.basalt`
 
 func main() {
 	args := os.Args[1:]
@@ -33,6 +34,8 @@ func main() {
 		err = talking(args[1:])
 	case len(args) == 3 && args[0] == "pack":
 		err = pack(args[1], args[2])
+	case len(args) >= 1 && args[0] == "make":
+		err = makeMuse(args[1:])
 	default:
 		fmt.Fprintln(os.Stderr, usage)
 		os.Exit(2)

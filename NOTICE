@@ -41,7 +41,7 @@ License, and follows its reference, src/kernels/cpu/stq_pair_cpu.cpp, which also
 stq_pair_common.cuh, stq_dense.cu and stq_dense_ws.cu. The format and
 its codebook are sushi's (github.com/beamivalice/sushi), Copyright (c) 2026 Theinruj Toranavikrai and David Dalcu, and build on EXL3 of
 ExLlamaV3 (github.com/turboderp-org/exllamav3), Copyright (c) 2025 Turboderp, both MIT License; see LICENSE-basalt.
-trellis_write.go, trellis_fit.go and cuda/kernels/seek.cu write such weights. The code is goin's. The way is that of the encoder of sushi
+trellis_write.go, trellis_fit.go, trellis_card.go, muse_make.go, muse_make_slow.go and cuda/kernels/seek.cu write such weights. The code is goin's. The way is that of the encoder of sushi
 (github.com/beamivalice/sushi), Copyright (c) 2026 Theinruj Toranavikrai and David Dalcu, MIT License; see LICENSE-sushi.
 goin was made to fit, and is measured, with the packs of Muse Glimmer by florian862-art
 (huggingface.co/florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt), Apache License 2.0. They are not part of goin.

@@ -11,7 +11,8 @@ import (
 type trellisWriter struct {
 	rate   int
 	pairs  *[1 << 16][2]float32
-	before []float32 // for every state, the least error so far
+	flat   *[2][1 << 16]float32 // the same by halves
+	before []float32            // for every state, the least error so far
 	now    []float32
 	back   [trellisPairs][]uint16 // for every state after a pair, the bits that its window drops
 }
@@ -19,7 +20,7 @@ type trellisWriter struct {
 const trellisPairs = trellisTile * trellisTile / 2
 
 func newTrellisWriter(rate int) *trellisWriter {
-	w := &trellisWriter{rate: rate, pairs: codeOf(rate).windows()}
+	w := &trellisWriter{rate: rate, pairs: codeOf(rate).windows(), flat: codeOf(rate).flat}
 	states := 1 << (16 - rate/8) // the most: where the next window has the fewest new bits
 	w.before, w.now = make([]float32, states), make([]float32, states)
 	for i := range w.back {
@@ -100,21 +101,22 @@ func (w *trellisWriter) step(j int, x, y float32, before, now []float32) {
 	for i := range now {
 		now[i] = math.MaxFloat32
 	}
-	run := 1 << min(k, keeps) // windows in a row that come from one state
+	run := 1 << k // windows in a row that come from one state
 	for top := range 1 << (16 - keeps) {
-		all := w.pairs[top<<keeps:][:1<<keeps]
-		for from := 0; from < len(all); from += run {
-			sum := before[(top<<keeps+from)>>k]
-			if sum == math.MaxFloat32 {
-				continue
-			}
-			some, least, drops := all[from:][:run], now[from:][:run], back[from:][:run]
-			for i := range some {
-				a, b := some[i][0]-x, some[i][1]-y
-				if e := sum + a*a + b*b; e < least[i] {
-					least[i], drops[i] = e, uint16(top)
-				}
-			}
-		}
+		first := top << keeps
+		seekRow8(&seekRow{xs: &w.flat[0][first], ys: &w.flat[1][first], before: &before[first>>k], least: &now[0], drops: &back[0],
+			run: run, runs: len(now) / run, x: x, y: y, top: uint16(top)})
 	}
 }
+
+// seekRow is what seekRow8 takes, in its order.
+type seekRow struct {
+	xs, ys, before, least *float32
+	drops                 *uint16
+	run, runs             int
+	x, y                  float32
+	top                   uint16
+}
+
+//go:noescape
+func seekRow8(a *seekRow)

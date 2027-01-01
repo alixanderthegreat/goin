@@ -38,6 +38,7 @@ type trellisCode struct {
 
 	once  sync.Once
 	pairs *[1 << 16][2]float32 // what every window stands for, once windows made it
+	flat  *[2][1 << 16]float32 // the same, first all first weights and then all second ones
 }
 
 // trellisCodes has a code for each rate, which codeOf finds, and is pair1-w16-v1 of Basalt's stq_pair_cpu.cpp.
@@ -79,9 +80,10 @@ func (c *trellisCode) pair(window uint32) [2]float32 {
 // windows gives what every window stands for.
 func (c *trellisCode) windows() *[1 << 16][2]float32 {
 	c.once.Do(func() {
-		c.pairs = new([1 << 16][2]float32)
+		c.pairs, c.flat = new([1 << 16][2]float32), new([2][1 << 16]float32)
 		for w := range c.pairs {
 			c.pairs[w] = c.pair(uint32(w))
+			c.flat[0][w], c.flat[1][w] = c.pairs[w][0], c.pairs[w][1]
 		}
 	})
 	return c.pairs

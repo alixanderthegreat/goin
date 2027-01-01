@@ -521,3 +521,50 @@ d43loop:
 	VMOVUPS X8, 32(DX)
 	VZEROUPPER
 	RET
+
+// func seekRow8(a *seekRow)
+// For every window i of count runs: e = before[i/run] + (xs[i]-x)^2 + (ys[i]-y)^2, and where that is below least[i], it goes there and top to
+// drops[i]. run is a multiple of 8.
+TEXT ·seekRow8(SB), NOSPLIT, $0-8
+	MOVQ a+0(FP), AX
+	MOVQ 0(AX), SI
+	MOVQ 8(AX), DI
+	MOVQ 16(AX), R8
+	MOVQ 24(AX), R9
+	MOVQ 32(AX), R10
+	MOVQ 40(AX), R11
+	MOVQ 48(AX), R12
+	VBROADCASTSS 56(AX), Y0
+	VBROADCASTSS 60(AX), Y1
+	VPBROADCASTW 64(AX), X2
+sknext:
+	VBROADCASTSS (R8), Y3
+	ADDQ $4, R8
+	MOVQ R11, BX
+skloop:
+	VMOVUPS (SI), Y4
+	VSUBPS Y0, Y4, Y4
+	VMOVUPS (DI), Y5
+	VSUBPS Y1, Y5, Y5
+	VMOVAPS Y3, Y6
+	VFMADD231PS Y4, Y4, Y6
+	VFMADD231PS Y5, Y5, Y6
+	VMOVUPS (R9), Y7
+	VCMPPS $1, Y7, Y6, Y8
+	VMINPS Y7, Y6, Y7
+	VMOVUPS Y7, (R9)
+	VEXTRACTI128 $1, Y8, X9
+	VPACKSSDW X9, X8, X8
+	VMOVDQU (R10), X9
+	VPBLENDVB X8, X2, X9, X9
+	VMOVDQU X9, (R10)
+	ADDQ $32, SI
+	ADDQ $32, DI
+	ADDQ $32, R9
+	ADDQ $16, R10
+	SUBQ $8, BX
+	JG   skloop
+	DECQ R12
+	JG   sknext
+	VZEROUPPER
+	RET

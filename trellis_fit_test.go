@@ -59,15 +59,16 @@ func TestTrellisFit(t *testing.T) {
 	}
 	g := madeGram(cols, 2000, random)
 	fit := func(by *gram) []float32 {
-		f, err := newTrellisFit(w, rows, cols, rate, by, 1)
+		f, err := newTrellisFit(w, rows, cols, rate, 1)
 		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.factor(f.turned(by)); err != nil {
 			t.Fatal(err)
 		}
 		f.fitScale()
-		m, err := f.write(0, 1, by)
-		if err != nil {
-			t.Fatal(err)
-		}
+		data, _ := f.write(0, 1, by)
+		m := must(newTrellis(rows, cols, rate, data))(t)
 		got := make([]float32, len(w))
 		par(rows, func(i int) { m.row(i, got[i*cols:][:cols]) })
 		return got
