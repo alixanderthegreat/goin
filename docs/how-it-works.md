@@ -155,7 +155,7 @@ With `-trellis`, the layers come from one of Basalt's packs, with weights in **S
 - **A SwiGLU is one kernel between its products** (`trellis_glu`), as what it reads and writes on the way went through the card's memory
   four times. Long prompts take 5% less time.
 
-goin can also **write** this form, though no command does it for a whole model yet. `trellis_write.go` finds a tile's bits by Viterbi's search
+goin can also **write** this form: see [below](#making-weights-in-35-bits). `trellis_write.go` finds a tile's bits by Viterbi's search
 over the ring, and `cuda/kernels/seek.cu` does the same on a card, at 29,000 tiles a second on an RTX 5060 Ti. `trellis_fit.go` makes a matrix,
 and doesn't aim for the nearest weights but for the nearest products with the inputs that the matrix really gets: each tile makes up for the
 errors of those before it, as GPTQ and QTIP do.
@@ -168,6 +168,27 @@ On a part of the conversations of `TestMuseQuality` (20,894 places), the mean KL
 with Meta's int4, and the likeliest token is the same at 94.0%, against 90.8% (2026-12-29).
 
 The embeddings, the last matrix and the picture reader still come from the model's folder, and the drafter from its own.
+
+### Making weights in 3.5 bits
+
+`goin make` (`muse_make.go`) makes a whole pack, one layer after another:
+
+1. **A sample of text goes through the int4 model**, 160 texts of 2,048 tokens, every other one made into a chat. What a layer's matrices
+   get as inputs adds up to their gram matrices: which inputs are large, and which come together. The int4 model stands in for the
+   original here, which doesn't fit on a card.
+2. **Each of the five matrices is written from the original weights**, so that its products with those inputs are as near as they can be.
+   The four that make attention's queries, gates, keys and values share their inputs, and are one matrix. On a card that is
+   `trellis_card.go`; on the processor it is `trellis_fit.go`, with `products.go` for the large products.
+3. **The layer becomes a file** in `DST.parts`, and the next layer gets the int4 model's output, not that of the new weights. So a layer
+   doesn't depend on how the ones before it were written. `plan.json` there has the rates and the tokens, and goin refuses to go on with others.
+4. **At the end the files are joined** into a `.basalt`, with the norms from the original.
+
+With `-gpu -1` (`muse_make_slow.go`) what is between two layers is on disk too, in two files of 9 GB at most, so 10 GB of memory are enough.
+
+It prints how far each matrix's products are off, as a part of their own squares: over all rows on the processor, but over the first 512 on
+a card, so don't compare the two. That number finds mistakes. Whether a pack is any good, only `TestMuseQuality` says, over the whole model.
+
+**Take texts that you may publish**, and none that you measure with: the weights are fitted to them.
 
 ### Messages have an address
 

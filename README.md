@@ -123,6 +123,30 @@ They come back when they go on, and aren't read again. A token takes 14 KB.
 
 **Without the third download** it is 18 GB: leave out `-trellis`, and goin serves Meta's int4 as it is. That takes a gigabyte more of the cards.
 
+### Make the 3.5-bit weights yourself
+
+`goin make` writes such a file from Meta's unquantized weights. It needs those (56 GB), Meta's int4 model, and a folder with a few megabytes
+of text in `*.utf8` files, of the kinds that the model will work with:
+
+```sh
+hf download meta-models/Muse-Glimmer-1.5-30B --local-dir Muse-Glimmer-1.5-30B
+goin make -teacher Muse-Glimmer-1.5-30B-INT4 -text texts \
+  -like Muse-Glimmer-STQ/Muse-Glimmer-1.5-30B-STQ-3.50bpw-Attn4.00.basalt \
+  Muse-Glimmer-1.5-30B mine.basalt
+```
+
+- **`-like`** gives each matrix as many bits as it has in another file. `-rates FILE` takes your own choice instead: a JSON list with five
+  numbers for each layer, in sixteenths of a bit, for attention's inputs and output and the MLP's gate, up and down. They are even, from 40
+  to 64: `[64, 64, 56, 56, 56]` is 4 bits for attention and 3.5 for the rest.
+- **It takes about two minutes a layer** on an RTX 5060 Ti, so under two hours for all 52. Stop `goin serve` meanwhile.
+  `-gpu 1` takes the second card.
+- **`-gpu -1` needs no card**, but 10 GB of memory, 18 GB of disk for the time being, and a lot of patience: on two threads of a desktop's processor a layer takes 55 minutes,
+  and the whole model two days.
+- **You can stop it at any time.** Finished layers are in `mine.basalt.parts`, and the same command goes on from there. `-for 30m` starts
+  no new layer after half an hour. Delete that folder once you have the file.
+
+We haven't measured a whole model made this way yet, so for now take the download above.
+
 ### Muse Glimmer on one 16 GB card
 
 In 3.5 bits all 52 layers fit on one card, with the drafter. It takes the same three downloads:
