@@ -46,6 +46,8 @@ type talk struct {
 	tried  int   // the guesses since the last read, and how many were right
 	right  int
 
+	returned int // how many tokens the last read got back from the shelf
+
 	in    *talks
 	pages []int32
 	used  time.Time // when the last request ended
@@ -74,7 +76,7 @@ func (t *talk) read(ctx context.Context, ids []int, cuts ...int) (logits []float
 		return nil, 0, err
 	}
 	t.tried, t.right = 0, 0
-	if err = t.in.claim(ctx, t, len(ids), true); err != nil {
+	if err = t.room(ctx, ids); err != nil {
 		return nil, 0, err
 	}
 	if reused, err = t.rewind(ids); err != nil {

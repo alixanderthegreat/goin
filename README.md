@@ -118,6 +118,9 @@ goin serve -gpus 26,26 -talks 8 -size 131072 -pool 524288 -model chat -effort lo
 The model has 52 layers, and `-gpus` says how many go on each card. `-effort low` is there because the model, left to itself, thinks for a
 thousand tokens even about a small question. Leave out `-talks`, `-size` and `-pool` for two conversations and 21 GB on the cards, not 27.
 
+**With more conversations than the cards have room for,** add `-park 16`: 16 GB of the computer's memory for those that lose their place.
+They come back when they go on, and aren't read again. A token takes 14 KB.
+
 **Without the third download** it is 18 GB: leave out `-trellis`, and goin serves Meta's int4 as it is. That takes a gigabyte more of the cards.
 
 ### Muse Glimmer on one 16 GB card
