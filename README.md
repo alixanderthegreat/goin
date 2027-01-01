@@ -7,12 +7,14 @@ It runs a few models, not any model:
 
 | For | Model | Endpoint |
 |---|---|---|
-| chat, tools, pictures and video | [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) | `/v1/chat/completions` |
-| the same | [Muse-Glimmer-1.5-30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4), in Meta's int4 or in 3.5 bits | `/v1/chat/completions` |
+| chat, tools, pictures and video | [Muse Glimmer 1.5 30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4), in Meta's int4 or [in 3.5 bits](https://huggingface.co/florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt) | `/v1/chat/completions` |
+| the same | [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) | `/v1/chat/completions` |
 | the same, and it hears, speaks and [talks live](docs/minicpm-o.md) | [MiniCPM-o 5.5](https://huggingface.co/openbmb/MiniCPM-o-5_5) | `/v1/chat/completions`, `/v1/realtime` |
 | speech to text | [Whisper](https://huggingface.co/openai/whisper-small), the multilingual ones | `/v1/audio/transcriptions` |
 | embeddings | [EmbeddingGemma 2](https://huggingface.co/google/embeddinggemma-2) | `/v1/embeddings` |
 | reranking | [Qwen3-Reranker-0.6B](https://huggingface.co/Qwen/Qwen3-Reranker-0.6B) | `/v1/systemone` |
+
+**Muse Glimmer is the one we use ourselves,** every day, for coding and for our agents: [this is how we run it](#muse-glimmer-as-we-run-it).
 
 It reads the original checkpoints from Hugging Face, not GGUF files. If you want another chat model,
 [llama.cpp](https://github.com/ggml-org/llama.cpp) runs far more of them, and
@@ -22,10 +24,10 @@ It reads the original checkpoints from Hugging Face, not GGUF files. If you want
 
 - **Linux on x86-64**, with NVIDIA's driver. That is all goin has been run on. It was made with driver 620.
 - **An RTX 30 series card or newer** (Ampere). Pictures, video and Whisper need its tensor cores.
-- **For chat, two 16 GB cards, or one for Muse Glimmer in [3.5 bits](#or-all-of-muse-glimmer-on-one-16-gb-card)** without pictures.
-  Both models have been run on two, where Qwen4 takes 27 GB as below and Muse Glimmer 22 GB. Qwen4 takes 22 GB with
-  `-pixels 0 -talks 1 -size 32768`, so one 24 GB card may do, but nobody has tried.
-- **For chat, disk:** 18 GB for Muse Glimmer, or 35 GB in 3.5 bits, and 66 GB for Qwen4.
+- **For chat, two 16 GB cards, or one for Muse Glimmer in [3.5 bits](#muse-glimmer-on-one-16-gb-card)** without pictures.
+  Both models have been run on two, where each takes 27 GB as below. Muse Glimmer takes 21 GB with room for two conversations, not eight.
+  Qwen4 takes 22 GB with `-pixels 0 -talks 1 -size 32768`, so one 24 GB card may do, but nobody has tried.
+- **For chat, disk:** 35 GB for Muse Glimmer in 3.5 bits, or 18 GB in Meta's int4, and 66 GB for Qwen4.
 - **Go 1.27**, if you build it yourself. An older Go, from 1.21 on, fetches that by itself.
 
 Whisper, the embedder and the reranker are small: all three together take 3.4 GB of a card, with Whisper large-v3-turbo.
@@ -72,27 +74,68 @@ curl http://127.0.0.1:11435/v1/audio/transcriptions -F model=whisper-small -F fi
 There are two chat models for work, and [MiniCPM-o 5.5](docs/minicpm-o.md) for talking. goin serves one of
 them at a time, and callers don't have to know which:
 
-| | Qwen4-35B-A3B | Muse Glimmer 1.5 30B |
+| | Muse Glimmer 1.5 30B | Qwen4-35B-A3B |
 |---|---|---|
-| Download | 66 GB, 42 of it a table that is read from the disk | 18 GB |
-| On the cards, as below | 27 GB | 22 GB |
-| [Speed](#how-fast) | faster, at reading above all | about half as fast at prose, and three quarters at editing code |
-| Thinking | can be turned off | always some, if only 20 to 60 tokens |
-| `reasoning_effort` | `low`, `high`, `xhigh` | also `medium` |
+| Download | 35 GB in 3.5 bits, or 18 GB in Meta's int4 | 66 GB, 42 of it a table that is read from the disk |
+| On the cards, as below | 27 GB for eight conversations, 21 GB for two | 27 GB |
+| [Speed](#how-fast) | about half as fast at prose, and three quarters at editing code | faster, at reading above all |
+| Thinking | always some, if only 20 to 60 tokens | can be turned off |
+| `reasoning_effort` | `low`, `medium`, `high`, `xhigh` | `low`, `high`, `xhigh` |
 
-**Take Muse Glimmer for coding and agents, and Qwen4 for long prompts and quick prose.** We had both work 23 of our own finished Go
+**Take Muse Glimmer for coding and agents, as we do, and Qwen4 for long prompts and quick prose.** We had both work 23 of our own finished Go
 tickets again, once each, with the repos' tests as the judge:
 
-| | Qwen4-35B-A3B | Muse Glimmer 1.5 30B |
+| | Muse Glimmer 1.5 30B | Qwen4-35B-A3B |
 |---|---|---|
-| Passed | 15 of 23 | 18 of 23 |
-| Tokens written, on average | 26,500 | 6,800 |
-| Time for all 23 | 90 minutes | 65 minutes |
+| Passed | 18 of 23 | 15 of 23 |
+| Tokens written, on average | 6,800 | 26,500 |
+| Time for all 23 | 65 minutes | 90 minutes |
 
 So Muse Glimmer is done sooner, though it writes prose at about half the speed. That it passes more could still be luck: there
 were five that only it passed, and two that only Qwen4 did. We haven't compared them at chat or at pictures.
 
-### Get Qwen4 and serve it
+### Muse Glimmer, as we run it
+
+This is on two 16 GB cards, with room for eight conversations at once. It takes three downloads, 35 GB in all:
+
+```sh
+hf download meta-models/Muse-Glimmer-1.5-30B-INT4 --local-dir Muse-Glimmer-1.5-30B-INT4
+hf download meta-models/Muse-Glimmer-1.5-30B-INT4-assistant --local-dir Muse-Glimmer-1.5-30B-INT4-assistant
+hf download florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt Muse-Glimmer-1.5-30B-STQ-3.50bpw-Attn4.00.basalt --local-dir Muse-Glimmer-STQ
+
+goin serve -gpus 26,26 -talks 8 -size 131072 -pool 524288 -model chat -effort low \
+  -trellis Muse-Glimmer-STQ/Muse-Glimmer-1.5-30B-STQ-3.50bpw-Attn4.00.basalt \
+  -drafter Muse-Glimmer-1.5-30B-INT4-assistant Muse-Glimmer-1.5-30B-INT4
+```
+
+- **Meta's int4 model** is the folder that goin serves. The tokenizer, the eyes and everything outside the layers come from there.
+- **Meta's drafter** (1.8 GB) guesses up to 15 tokens at once, and the model checks them in one pass. Without it the replies are the same, but
+  new text comes at 23 to 26 tokens a second.
+- **The layers' weights in 3.5 bits** are by [florian862-art](https://huggingface.co/florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt), made from Meta's
+  unquantized ones for the engine [Basalt](https://github.com/jesdga95/basalt). They are closer to the original than Meta's int4, and
+  prompts are read 6 to 8% faster.
+
+The model has 52 layers, and `-gpus` says how many go on each card. `-effort low` is there because the model, left to itself, thinks for a
+thousand tokens even about a small question. Leave out `-talks`, `-size` and `-pool` for two conversations and 21 GB on the cards, not 27.
+
+**Without the third download** it is 18 GB: leave out `-trellis`, and goin serves Meta's int4 as it is. That takes a gigabyte more of the cards.
+
+### Muse Glimmer on one 16 GB card
+
+In 3.5 bits all 52 layers fit on one card, with the drafter. It takes the same three downloads:
+
+```sh
+goin serve -gpus 52 -talks 1 -size 98304 -pixels 0 -model chat -effort low \
+  -trellis Muse-Glimmer-STQ/Muse-Glimmer-1.5-30B-STQ-3.50bpw-Attn4.00.basalt \
+  -drafter Muse-Glimmer-1.5-30B-INT4-assistant Muse-Glimmer-1.5-30B-INT4
+```
+
+- **It is a tight fit:** one conversation of up to 98,304 tokens, no pictures, and 0.5 GB left. If a desktop uses the card as well, make
+  `-size` smaller: each 10,000 tokens take 0.13 GB.
+- **Pictures need a smaller file or a second card.** With the 3.0-bit file, pictures and 65,536 tokens fit. We haven't measured how
+  much worse its replies are.
+
+### Or Qwen4
 
 Get the model already packed into the 4-bit form that goes on the cards (24 GB), and the 11 of Qwen's own files that hold a large
 table goin reads from there (42 GB). Keep the two folders side by side, with these names:
@@ -114,41 +157,6 @@ You can also pack it yourself, from the whole of Qwen's checkpoint. That takes 1
 hf download Qwen/Qwen4-35B-A3B --local-dir Qwen4-35B-A3B
 goin pack Qwen4-35B-A3B Qwen4-35B-A3B.goin
 ```
-
-### Or get Muse Glimmer and serve it
-
-Meta's int4 checkpoint is served as it is, with nothing to pack. It has 52 layers:
-
-```sh
-hf download meta-models/Muse-Glimmer-1.5-30B-INT4 --local-dir Muse-Glimmer-1.5-30B-INT4
-hf download meta-models/Muse-Glimmer-1.5-30B-INT4-assistant --local-dir Muse-Glimmer-1.5-30B-INT4-assistant
-goin serve -gpus 26,26 -model chat -effort low -drafter Muse-Glimmer-1.5-30B-INT4-assistant Muse-Glimmer-1.5-30B-INT4
-```
-
-The second is Meta's drafter (1.8 GB). It guesses up to 15 tokens at once, and the model checks them in one pass. Without it the
-replies are the same, but new text comes at 23 to 26 tokens a second. `-effort low` is there because the model, left to itself, thinks for a
-thousand tokens even about a small question.
-
-### Or all of Muse Glimmer on one 16 GB card
-
-[florian862-art](https://huggingface.co/florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt) has made the layers' weights smaller, from Meta's
-unquantized ones, for the engine [Basalt](https://github.com/jesdga95/basalt). goin reads the same file. In 3.5 bits a weight it is
-closer to the original than Meta's int4 is, and all 52 layers fit on one card with the drafter. Get the two folders above and this
-file (16 GB), and then:
-
-```sh
-hf download florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt Muse-Glimmer-1.5-30B-STQ-3.50bpw-Attn4.00.basalt --local-dir Muse-Glimmer-STQ
-goin serve -gpus 52 -talks 1 -size 98304 -pixels 0 -model chat -effort low \
-  -trellis Muse-Glimmer-STQ/Muse-Glimmer-1.5-30B-STQ-3.50bpw-Attn4.00.basalt \
-  -drafter Muse-Glimmer-1.5-30B-INT4-assistant Muse-Glimmer-1.5-30B-INT4
-```
-
-- **Meta's folder is still needed.** The layers come from the file, and everything else from there.
-- **It is a tight fit:** one conversation of up to 98,304 tokens, no pictures, and 0.5 GB left. If a desktop uses the card as well, make
-  `-size` smaller: each 10,000 tokens take 0.13 GB.
-- **Pictures need a smaller file or a second card.** With the 3.0-bit file, pictures and 65,536 tokens fit. We haven't measured how
-  much worse its replies are.
-- **On two cards**, give `-trellis` in the command before this one. That takes 21 GB instead of 22, and prompts are read 6 to 8% faster.
 
 ### Ask it something
 
@@ -234,21 +242,21 @@ It speaks plain HTTP, so keep it on a network you trust, or behind something tha
 ## How fast
 
 On two RTX 5060 Ti with 16 GB each, half the layers on each, as `goin bench` measures it (the median; v0.3.0, and two
-runs where there are two numbers):
+runs where there are two numbers). Muse Glimmer was Meta's int4 here, with the drafter:
 
-| | Qwen4-35B-A3B | Muse Glimmer 1.5 30B |
+| | Muse Glimmer 1.5 30B | Qwen4-35B-A3B |
 |---|---|---|
-| First word after 500 tokens of new text | 0.19 s | 0.32 s |
-| 2,000 | 0.44 s | 0.9 to 1.0 s |
-| 16,000 | 2.2 s | 6.4 to 7.0 s |
-| 64,000 | 8.3 s | 31 s |
-| The next turn after those 64,000, which reads only what is new | 0.06 s | 0.20 s |
-| Writing a story, tokens a second | 113 | 59 |
-| An explanation | 132 | 63 |
-| A code edit, where more can be guessed | 215 | 161 |
-| JSON, likewise | 207 | 192 |
-| A reply while 16,000 tokens are read for someone else | 80 | 41 |
-| And how long those 16,000 take then | 4.0 s | 12.5 s |
+| First word after 500 tokens of new text | 0.32 s | 0.19 s |
+| 2,000 | 0.9 to 1.0 s | 0.44 s |
+| 16,000 | 6.4 to 7.0 s | 2.2 s |
+| 64,000 | 31 s | 8.3 s |
+| The next turn after those 64,000, which reads only what is new | 0.20 s | 0.06 s |
+| Writing a story, tokens a second | 59 | 113 |
+| An explanation | 63 | 132 |
+| A code edit, where more can be guessed | 161 | 215 |
+| JSON, likewise | 192 | 207 |
+| A reply while 16,000 tokens are read for someone else | 41 | 80 |
+| And how long those 16,000 take then | 12.5 s | 4.0 s |
 
 Both read the same texts, which are about a tenth fewer tokens for Muse Glimmer. The first word is of its short thought: it has to say
 first whom that is for. Its first word about a picture of 1400x420 comes
