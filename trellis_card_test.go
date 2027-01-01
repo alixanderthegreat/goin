@@ -30,7 +30,8 @@ func TestTrellisCard(t *testing.T) {
 		}
 		pull := make([]float32, cols*cols)
 		f.fitScale()
-		theirs := must(f.write(0, rows/trellisBlock, g))(t)
+		slow, says := f.write(0, rows/trellisBlock, g)
+		theirs := must(newTrellis(rows, cols, rate, slow))(t)
 		var data []byte
 		var off float64
 		if err := c.d.Do(func() (err error) {
@@ -62,7 +63,7 @@ func TestTrellisCard(t *testing.T) {
 		ours := must(newTrellis(rows, cols, rate, data))(t)
 		mine, want := costOf(w, ours.floats(), g), costOf(w, theirs.floats(), g)
 		t.Logf("rate %d: %.4g on the card, %.4g on the CPU, and it says %.4g", rate, mine, want, off)
-		if math.Abs(mine/want-1) > 0.03 || math.Abs(off/mine-1) > 0.01 {
+		if math.Abs(mine/want-1) > 0.03 || math.Abs(off/mine-1) > 0.01 || math.Abs(says/want-1) > 0.01 {
 			t.Errorf("rate %d: another error", rate)
 		}
 	}

@@ -28,13 +28,14 @@ type museMaker struct {
 	c       *museConfig
 	source  *loader // the weights as they were trained
 	teacher *muse   // the int4 model that gives the inputs
-	index   int     // of the card
+	index   int     // of the card, or less than 0 for none
 	rates   [][]int // for each layer, those of its matrices
 	dir     string  // where the finished layers go
 	states  []float32
 	segment int // the tokens of a text
 	fit     *fitCard
 	grams   map[string]*museGram
+	sums    map[string]*gram // the same, without a card
 }
 
 // museGram adds up one kind of inputs.
@@ -77,7 +78,7 @@ func makeMuse(args []string) error {
 	text := f.String("text", "", "a directory with *.utf8 files to sample")
 	like := f.String("like", "", "a .basalt file, to give each matrix the bits it has there")
 	rates := f.String("rates", "", "or a JSON file with five numbers for each layer: sixteenths of a bit for qgkv, output, gate, up and down")
-	gpu := f.Int("gpu", 0, "the card")
+	gpu := f.Int("gpu", 0, "the card, or -1 to do it all on the processor, which takes a day or more")
 	segments := f.Int("segments", 160, "how many texts of 2048 tokens")
 	limit := f.Duration("for", 0, "start no layer after this long")
 	if err := f.Parse(args); err != nil {
@@ -264,6 +265,9 @@ func (k *museMaker) finished(layer int) bool {
 
 // run makes the layers that aren't finished yet, and says whether all are.
 func (k *museMaker) run(ids []int, limit time.Duration) (done bool, err error) {
+	if k.index < 0 {
+		return k.runSlow(ids, limit)
+	}
 	c, start := k.c, time.Now()
 	last := -1
 	for i := range c.Layers {
@@ -437,7 +441,9 @@ func (k *museMaker) layer(layer int) (said string, err error) {
 	var g *gram
 	had := ""
 	for i, w := range k.c.matrices() {
-		if w.inputs != had {
+		if k.index < 0 {
+			g = k.sums[w.inputs]
+		} else if w.inputs != had {
 			on := k.grams[w.inputs]
 			g, had = &gram{n: w.cols, sum: make([]float32, w.cols*w.cols), count: on.count}, w.inputs
 			if err := k.fit.d.Do(func() error { return cuda.Download(g.sum, on.sum) }); err != nil {
@@ -453,13 +459,19 @@ func (k *museMaker) layer(layer int) (said string, err error) {
 			return "", fmt.Errorf("%s: %w", w.name, err)
 		}
 		fit.fitScale()
-		inner, turned := fit.inners(), fit.turned(g)
 		var data []byte
 		var off float64
-		err = k.fit.d.Do(func() (err error) {
-			data, off, err = k.fit.write(fit, inner, turned, k.grams[w.inputs].sum, g)
-			return err
-		})
+		if k.index < 0 {
+			if err = fit.factor(fit.turned(g)); err == nil {
+				data, off = fit.write(0, w.rows/trellisBlock, g)
+			}
+		} else {
+			inner, turned := fit.inners(), fit.turned(g)
+			err = k.fit.d.Do(func() (err error) {
+				data, off, err = k.fit.write(fit, inner, turned, k.grams[w.inputs].sum, g)
+				return err
+			})
+		}
 		if err != nil {
 			return "", fmt.Errorf("%s: %w", w.name, err)
 		}

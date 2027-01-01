@@ -13,7 +13,11 @@ import (
 
 // TestMakeMuse makes a pack of the small Muse, in more than one go, and expects the model to say about the same with it.
 func TestMakeMuse(t *testing.T) {
-	index := card(t)
+	t.Run("card", func(t *testing.T) { testMakeMuse(t, card(t)) })
+	t.Run("processor", func(t *testing.T) { testMakeMuse(t, -1) })
+}
+
+func testMakeMuse(t *testing.T, index int) {
 	small := func() *muse {
 		m := mustLoadMuse(t, filepath.Join("testdata", "muse-int4"))
 		c := m.c
@@ -100,5 +104,41 @@ func TestMakeMuse(t *testing.T) {
 	t.Logf("likeness %.4f", likeness)
 	if !(likeness > 0.98) {
 		t.Error("the pack is of another model")
+	}
+}
+
+// TestLayerOver holds whole texts to one token after another.
+func TestLayerOver(t *testing.T) {
+	m := mustLoadMuse(t, filepath.Join("testdata", "muse-int4"))
+	c, r := m.c, rand.New(rand.NewPCG(1, 3))
+	for i := range m.layers {
+		m.layers[i].window = min(m.layers[i].window, 20) // 0 is everything
+	}
+	m.taps = []int{c.Layers - 1}
+	const n = 50
+	x, want := make([]float32, n*c.Hidden), []float32{}
+	for i := range n {
+		id := r.IntN(c.Vocab)
+		row := x[i*c.Hidden:][:c.Hidden]
+		m.embed.row(id, row)
+		rmsNorm(row, row, m.ones[:c.Hidden], c.Eps)
+		must(m.step(id, false))(t)
+		want = append(want, m.tapped...)
+	}
+	sizes := map[string]int{}
+	for i := range m.layers {
+		m.layerOver(&m.layers[i], x, func(inputs string, x []float32) { sizes[inputs] += len(x) })
+	}
+	var off, all float64
+	for i, v := range want {
+		off, all = off+float64((x[i]-v)*(x[i]-v)), all+float64(v*v)
+	}
+	if off > 1e-8*all {
+		t.Errorf("the tokens are %v away", math.Sqrt(off/all))
+	}
+	for _, w := range c.matrices() {
+		if sizes[w.inputs] != n*c.Layers*w.cols {
+			t.Errorf("%s had %d inputs", w.inputs, sizes[w.inputs])
+		}
 	}
 }

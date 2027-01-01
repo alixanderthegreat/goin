@@ -67,10 +67,8 @@ func TestTrellisFit(t *testing.T) {
 			t.Fatal(err)
 		}
 		f.fitScale()
-		m, err := f.write(0, 1, by)
-		if err != nil {
-			t.Fatal(err)
-		}
+		data, _ := f.write(0, 1, by)
+		m := must(newTrellis(rows, cols, rate, data))(t)
 		got := make([]float32, len(w))
 		par(rows, func(i int) { m.row(i, got[i*cols:][:cols]) })
 		return got
