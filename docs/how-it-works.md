@@ -317,6 +317,8 @@ it gets it back (`shelf.go`, and `muse_park.go` for the cards' side). Without it
 - **When it is full,** the conversation that nobody wanted for the longest goes.
 - **It is pinned,** so that nothing else on the machine can use it. goin refuses more than is free, less 4 GB.
 - **A restart empties it.**
+- **What it brings,** on two RTX 5060 Ti and with conversations that push each other out: the first word after 50,000 tokens comes in 0.2 to
+  0.3 s, where reading them takes 24. Another reply wrote 53 tokens a second while three came and went, and 55 alone (2027-01-01).
 
 In the log, `returned` is how many of a request's `reused` tokens came back this way.
 
