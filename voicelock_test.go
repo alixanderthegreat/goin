@@ -214,6 +214,36 @@ func TestGate(t *testing.T) {
 	}
 }
 
+// TestGateAgain checks that the voice may go on softly after a pause, and that nobody else may, nor the voice much later.
+func TestGateAgain(t *testing.T) {
+	for _, x := range []struct {
+		name       string
+		pause      int
+		came, left float32
+		want       bool
+	}{
+		{"the voice, after a second", 10, 0.035, 0.035, true},
+		{"the voice, much later", 40, 0.035, 0.035, false},
+		{"what is left of somebody else", 10, 0.06, 0.035, false},
+		{"somebody quieter", 10, 0.02, 0.02, false},
+	} {
+		o, opened := &onlyVoice{}, false
+		add := func(n int, came, left float32) {
+			for range n {
+				h := o.judge(slices.Repeat([]float32{came}, gatePiece), slices.Repeat([]float32{left}, gatePiece))
+				opened = opened || h.began
+			}
+		}
+		add(30, 0.1, 0.1)
+		add(x.pause, 0.0001, 0.0001)
+		opened = false
+		add(2, x.came, x.left)
+		if opened != x.want {
+			t.Errorf("%s: it opens: %v, want %v", x.name, opened, x.want)
+		}
+	}
+}
+
 // TestLowCut checks that a constant goes away, whenever it begins, and that a voice stays as it is.
 func TestLowCut(t *testing.T) {
 	c := &lowCut{}
