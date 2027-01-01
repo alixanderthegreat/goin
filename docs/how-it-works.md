@@ -102,7 +102,7 @@ Send sound with `input_audio_buffer.append`, as 16-bit samples, 24,000 or 16,000
 go in `conversation.item.create`. `response.cancel` ends what it is saying. `input_audio_buffer.commit` and `response.create` do nothing,
 as the model decides that. Whoever plays the sound through a speaker has to keep it out of the microphone.
 
-**It can keep to one voice** (`voicelock.go`, `voicelock_stream.go`), with VoxLock's weights in the folder `lock` of the model's. One
+**It can keep to one voice** (`voicelock.go`, `voicelock_load.go`, `voicelock_stream.go`), with VoxLock's weights in the folder `lock` of the model's. One
 network learns the voice from three seconds of a sample. Another makes a mask for the spectrum every 8 ms, on the processor. It gives what the
 original's ONNX files give, but for rounding (the difference is 119 dB below the sound). In that network six LSTMs remember what came before in each of 32
 bands, and six pass on what the bands know. So many products share their weights, and `dot4x3` does twelve at a time: one by one, each would
