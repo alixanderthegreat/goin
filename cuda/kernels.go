@@ -77,6 +77,11 @@ func (d *Device) Trellis() (map[string]Func, error) {
 	return d.some(map[string][]string{"trellis": names})
 }
 
+// Seek loads what finds a trellis's bits.
+func (d *Device) Seek() (map[string]Func, error) {
+	return d.some(map[string][]string{"seek": {"trellis_seek"}})
+}
+
 // MuseTrellis loads both.
 func (d *Device) MuseTrellis() (map[string]Func, error) {
 	all, err := d.Muse()
