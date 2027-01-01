@@ -77,9 +77,9 @@ func (d *Device) Trellis() (map[string]Func, error) {
 	return d.some(map[string][]string{"trellis": names})
 }
 
-// Seek loads what finds a trellis's bits.
+// Seek loads what makes a matrix into a trellis.
 func (d *Device) Seek() (map[string]Func, error) {
-	return d.some(map[string][]string{"seek": {"trellis_seek"}})
+	return d.some(map[string][]string{"seek": {"trellis_seek", "trellis_sums", "trellis_turn"}, "gemm_f16_tc80": {"gemm_f16f32_tc80"}})
 }
 
 // MuseTrellis loads both.

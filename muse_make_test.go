@@ -1,0 +1,104 @@
+package main
+
+import (
+	"bytes"
+	"math"
+	"math/rand/v2"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+	"time"
+)
+
+// TestMakeMuse makes a pack of the small Muse, in more than one go, and expects the model to say about the same with it.
+func TestMakeMuse(t *testing.T) {
+	index := card(t)
+	small := func() *muse {
+		m := mustLoadMuse(t, filepath.Join("testdata", "muse-int4"))
+		c := m.c
+		c.KVHeads = 4 // so that they can be cut from a trellis
+		for i := range m.layers {
+			y := &m.layers[i]
+			y.k, y.v = f4Matrix(128, c.Hidden), f4Matrix(128, c.Hidden)
+			y.keys, y.values = rows{width: 128}, rows{width: 128}
+		}
+		return m
+	}
+	m := small()
+	c := m.c
+	source := &loader{tensors: map[string]*tensor{}}
+	put := func(name string, rows, cols int, x []float32, less float32) {
+		var b []byte
+		for _, v := range x {
+			b = append(b, toBF16(v-less)...)
+		}
+		source.tensors[name+".weight"] = &tensor{dtype: "BF16", rows: rows, cols: cols, data: b}
+	}
+	for i := range m.layers {
+		y, pre := &m.layers[i], "model.layers."+string(rune('0'+i))+"."
+		for name, w := range map[string]*mat{"self_attn.q_proj": &y.q, "self_attn.gate_proj": &y.gate, "self_attn.k_proj": &y.k, "self_attn.v_proj": &y.v,
+			"self_attn.o_proj": &y.o, "mlp.gate_proj": &y.open, "mlp.up_proj": &y.up, "mlp.down_proj": &y.down} {
+			put(pre+name, w.rows, w.cols, w.floats(), 0)
+		}
+		for j, x := range [][]float32{y.before, y.after, y.beforeInner, y.afterDown} {
+			put(pre+museNorms[j][1], 1, c.Hidden, x, 1)
+		}
+	}
+	put("model.norm", 1, c.Hidden, m.norm, 0)
+
+	r := rand.New(rand.NewPCG(1, 9))
+	ids := make([]int, 8*1024)
+	for i := range ids {
+		ids[i] = r.IntN(c.Vocab)
+	}
+	dir := t.TempDir()
+	k := &museMaker{c: c, source: source, teacher: m, index: index, segment: 1024, dir: filepath.Join(dir, "parts"),
+		rates: slices.Repeat([][]int{{64, 64, 62, 62, 64}}, c.Layers)}
+	if err := k.plan(ids); err != nil {
+		t.Fatal(err)
+	}
+	if done, err := k.run(ids, time.Nanosecond); done || err != nil {
+		t.Fatal("no time, and it is done: ", done, err)
+	}
+	if done, err := k.run(ids, 0); !done || err != nil {
+		t.Fatal(done, err)
+	}
+	was := must(os.ReadFile(k.path(1)))(t)
+	if err := os.Remove(k.path(1)); err != nil {
+		t.Fatal(err)
+	}
+	if done, err := k.run(ids, 0); !done || err != nil {
+		t.Fatal(done, err)
+	}
+	if !bytes.Equal(was, must(os.ReadFile(k.path(1)))(t)) {
+		t.Error("a layer comes out another when the one before it was done earlier")
+	}
+	if err := k.plan(ids[1:]); err == nil {
+		t.Error("it goes on with another text")
+	}
+	path := filepath.Join(dir, "a.basalt")
+	if err := k.join(path); err != nil {
+		t.Fatal(err)
+	}
+	if got := must(ratesOf(path, c))(t); !slices.EqualFunc(got, k.rates, slices.Equal) {
+		t.Error("the pack has the rates ", got)
+	}
+	ours, theirs := small(), small()
+	if err := ours.takeTrellis(path); err != nil {
+		t.Fatal(err)
+	}
+	var dot, x2, y2 float64
+	for _, id := range ids[:200] {
+		x, y := must(ours.step(id, true))(t), must(theirs.step(id, true))(t)
+		for j, v := range x {
+			a, b := float64(v), float64(y[j])
+			dot, x2, y2 = dot+a*b, x2+a*a, y2+b*b
+		}
+	}
+	likeness := dot / math.Sqrt(x2*y2)
+	t.Logf("likeness %.4f", likeness)
+	if !(likeness > 0.98) {
+		t.Error("the pack is of another model")
+	}
+}
