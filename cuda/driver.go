@@ -15,7 +15,7 @@ var api struct {
 	init, deviceGet, deviceGetCount, deviceGetName, deviceGetAttribute, contextRetain, contextRelease,
 	contextSetCurrent, memInfo, alloc, free, upload, uploadAsync, copy, download, fill, moduleLoad, moduleUnload,
 	moduleGetFunction, streamCreate, streamDestroy, streamSync, streamWaitEvent, eventCreate, eventDestroy,
-	eventRecord, launch, errorName uintptr
+	eventRecord, launch, errorName, pin, unpin, downloadAsync uintptr
 }
 
 var bind = sync.OnceValue(func() error {
@@ -34,6 +34,7 @@ var bind = sync.OnceValue(func() error {
 		"cuStreamCreate": &api.streamCreate, "cuStreamDestroy_v2": &api.streamDestroy,
 		"cuStreamSynchronize": &api.streamSync, "cuStreamWaitEvent": &api.streamWaitEvent,
 		"cuEventCreate": &api.eventCreate, "cuEventDestroy_v2": &api.eventDestroy,
+		"cuMemHostRegister_v2": &api.pin, "cuMemHostUnregister": &api.unpin, "cuMemcpyDtoHAsync_v2": &api.downloadAsync,
 		"cuEventRecord": &api.eventRecord, "cuLaunchKernel": &api.launch, "cuGetErrorName": &api.errorName,
 	} {
 		if *f, err = purego.Dlsym(lib, name); err != nil {
@@ -208,6 +209,16 @@ func Download[T number](x []T, b Buf) error {
 	return check("cuMemcpyDtoH", call(api.download, uintptr(unsafe.Pointer(&x[0])), uintptr(b), sizeOf(x)))
 }
 
+// Pin keeps x where it is in the host's memory, so that every card can copy to and from it on its own.
+func Pin(x []byte) error {
+	const forAll = 1
+	return check("cuMemHostRegister", call(api.pin, uintptr(unsafe.Pointer(&x[0])), uintptr(len(x)), forAll))
+}
+
+func Unpin(x []byte) error {
+	return check("cuMemHostUnregister", call(api.unpin, uintptr(unsafe.Pointer(&x[0]))))
+}
+
 // Load gives a module's kernels by name.
 func (d *Device) Load(ptx []byte, names ...string) (map[string]Func, error) {
 	text := append(append(make([]byte, 0, len(ptx)+1), ptx...), 0)
@@ -303,6 +314,21 @@ func (s *Stream) Launch(f Func, g Grid, args ...any) {
 func (s *Stream) Upload(b Buf, x []float32) {
 	if s.err == nil && len(x) > 0 {
 		s.err = check("cuMemcpyHtoDAsync", call(api.uploadAsync, uintptr(b), uintptr(unsafe.Pointer(&x[0])), sizeOf(x), s.handle))
+	}
+}
+
+// Put copies x to the card in the stream's order. Neither x nor what Fetch writes to may be touched until Sync, and the garbage
+// collector mustn't own it.
+func (s *Stream) Put(b Buf, x []byte) {
+	if s.err == nil && len(x) > 0 {
+		s.err = check("cuMemcpyHtoDAsync", call(api.uploadAsync, uintptr(b), uintptr(unsafe.Pointer(&x[0])), uintptr(len(x)), s.handle))
+	}
+}
+
+// Fetch copies to x from the card.
+func (s *Stream) Fetch(x []byte, b Buf) {
+	if s.err == nil && len(x) > 0 {
+		s.err = check("cuMemcpyDtoHAsync", call(api.downloadAsync, uintptr(unsafe.Pointer(&x[0])), uintptr(b), uintptr(len(x)), s.handle))
 	}
 }
 

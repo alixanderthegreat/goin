@@ -31,7 +31,7 @@ Whisper (`speech.go`, `transcribe.go`, `whisper.go`, `sound.go`), the embedder a
 | Text, prompts and replies | `token.go`, `chat.go` | `muse_token.go`, `muse_prompt.go`, `muse_tools.go`, `muse_reply.go` | `sample.go`, `grammar.go` |
 | The model on the CPU | `model.go`, `attention.go` | `muse.go`, `basalt.go`, `trellis.go` | `kernels.go`, `checkpoint.go` |
 | On the cards | `gpu.go`, `batch.go`, `upload.go` | `muse_gpu.go`, `trellis_gpu.go` | `board.go`: a card's memory, uploads and f16 products |
-| A conversation on the cards | `gpus.go` (`seq`) | `muse_seq.go`, `muse_ring.go` | `pages.go`, `pipe.go`, `line.go`, `talks.go`, `reuse.go` |
+| A conversation on the cards | `gpus.go` (`seq`) | `muse_seq.go`, `muse_ring.go`, `muse_park.go` | `pages.go`, `pipe.go`, `line.go`, `talks.go`, `reuse.go`, `shelf.go` |
 | Guessing | `mtp.go` | `dflash.go`, `dflash_gpu.go` | `draft.go` |
 | Pictures and video | `vision.go` | `muse_vision.go`, `muse_eyes.go`, `muse_tower.go` | `picture.go`, `video.go` |
 
@@ -304,6 +304,21 @@ from before reading got faster.
 All conversations take pages of 64 tokens from one pool (`-pool`), so one can be long while another is short. A conversation that no
 request is using gives up its end when another needs the pages. If all wait for pages, one that has more than its share gives way,
 and its reply ends with `length`.
+
+### Conversations that lose their place
+
+With `-park`, what a conversation of Muse Glimmer is about to lose is first copied to the host's memory, and a request that goes on from
+it gets it back (`shelf.go`, and `muse_park.go` for the cards' side). Without it, it would be read again.
+
+- **What is copied:** the keys and values of all its tokens in the layers that look at everything, 13 KB a token, the windows of the
+  others before its end and its last marks, and what the drafter knows. Under 1,024 tokens it is quicker to read them again.
+- **The same beginning is there once.** The memory is in chunks of a page of tokens in one layer. As a token gets the same bits whatever
+  batch it is read in, conversations that begin alike share those chunks, and one that went on copies only what is new.
+- **When it is full,** the conversation that nobody wanted for the longest goes.
+- **It is pinned,** so that nothing else on the machine can use it. goin refuses more than is free, less 4 GB.
+- **A restart empties it.**
+
+In the log, `returned` is how many of a request's `reused` tokens came back this way.
 
 ## The packed model
 
