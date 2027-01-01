@@ -1,11 +1,8 @@
 package main
 
 import (
-	"errors"
 	"fmt"
 	"math"
-	"path/filepath"
-	"strconv"
 )
 
 // A voice lock lets one person's voice through and turns everybody else down, on the processor. It is VoxLock: one network learns the voice
@@ -185,128 +182,6 @@ type lockBlock struct {
 	in, out lockConv
 	parts   [lockParts - 1]lockConv
 	squeeze [2]lockMat
-}
-
-// loadVoiceLock reads VoxLock's model.safetensors. It gives nil if the folder has none.
-func loadVoiceLock(dir string) (*voiceLock, error) {
-	if paths, err := filepath.Glob(filepath.Join(dir, "*.safetensors")); err != nil || len(paths) == 0 {
-		return nil, err
-	}
-	l, err := openFiles(dir)
-	if err != nil {
-		return nil, err
-	}
-	const sep, voice = "sep_model.", "spk_ft.context."
-	one := l.tensors[sep+"band_masker.mask.0.0.weight"]
-	if one == nil {
-		return nil, fmt.Errorf("%s: not a voice lock", dir)
-	}
-	v := &voiceLock{n: max(one.rows, one.cols)}
-	n := v.n
-	flat := func(name string, size int) []float32 {
-		t := l.tensors[name]
-		if t == nil || t.dtype != "F32" || t.rows*t.cols != size || len(t.data) != 4*size {
-			l.fail("%s: %s isn't there, or not as large as it must be", dir, name)
-			return make([]float32, size)
-		}
-		return t.floats()
-	}
-	mat := func(name string, in, out int) lockMat {
-		return lockMat{in, out, flat(name+".weight", in*out), flat(name+".bias", out)}
-	}
-	norm := func(name string, n int) lockNorm { return lockNorm{flat(name+".weight", n), flat(name+".bias", n)} }
-	if t := l.tensors[sep+"separator.separation.0.band_rnn.proj.weight"]; t != nil {
-		v.hidden = t.cols
-	}
-	lstm := func(name, way string) lockLSTM {
-		h, in := v.hidden, n+v.hidden
-		m := lockLSTM{lockMat{in, 4 * h, make([]float32, in*4*h), flat(name+".bias_ih_l0"+way, 4*h)}, h}
-		a, b := flat(name+".weight_ih_l0"+way, 4*h*n), flat(name+".weight_hh_l0"+way, 4*h*h)
-		for i := range 4 * h {
-			copy(m.w[i*in:], a[i*n:][:n])
-			copy(m.w[i*in+n:], b[i*h:][:h])
-		}
-		for i, x := range flat(name+".bias_hh_l0"+way, 4*h) {
-			m.b[i] += x
-		}
-		return m
-	}
-	for i, wide := range lockBands {
-		at := strconv.Itoa(i) + "."
-		v.splitNorm = append(v.splitNorm, norm(sep+"subband_norm.BN."+at+"0", 3*wide))
-		v.split = append(v.split, mat(sep+"subband_norm.BN."+at+"1", 3*wide, n))
-		mask := sep + "band_masker.mask." + at
-		v.maskNorm = append(v.maskNorm, norm(mask+"0", n))
-		v.mask1, v.mask2 = append(v.mask1, mat(mask+"1", n, 4*n)), append(v.mask2, mat(mask+"3", 4*n, 4*n))
-		v.mask3 = append(v.mask3, mat(mask+"5", 4*n, 4*wide))
-	}
-	for i := 0; l.tensors[sep+"separator.separation."+strconv.Itoa(i)+".band_rnn.norm.weight"] != nil; i++ {
-		name := sep + "separator.separation." + strconv.Itoa(i) + "."
-		v.layers = append(v.layers, lockLayer{
-			norm: norm(name+"band_rnn.norm", n), across: norm(name+"band_comm.norm", n),
-			time: lstm(name+"band_rnn.rnn", ""), up: lstm(name+"band_comm.rnn", ""), down: lstm(name+"band_comm.rnn", "_reverse"),
-			proj: mat(name+"band_rnn.proj", v.hidden, n), join: mat(name+"band_comm.proj", 2*v.hidden, n)})
-	}
-
-	// The voice's network.
-	conv := func(name, bn string, in, out, span, apart int) lockConv {
-		c := lockConv{lockMat: mat(name, in*span, out), span: span, apart: apart, by: make([]float32, out), plus: make([]float32, out)}
-		w, b := flat(bn+".weight", out), flat(bn+".bias", out)
-		mean, spread := flat(bn+".running_mean", out), flat(bn+".running_var", out)
-		for i := range out {
-			c.by[i] = w[i] / float32(math.Sqrt(float64(spread[i])+1e-5))
-			c.plus[i] = b[i] - mean[i]*c.by[i]
-		}
-		return c
-	}
-	const model = voice + "encoder.spk_model."
-	wide := 0
-	if t := l.tensors[model+"layer1.conv.bias"]; t != nil {
-		wide = t.rows * t.cols
-	}
-	v.first = conv(model+"layer1.conv", model+"layer1.bn", lockMels, wide, 5, 1)
-	for i := range 3 {
-		name := model + "layer" + strconv.Itoa(i+2) + ".se_res2block."
-		b := lockBlock{in: conv(name+"0.conv", name+"0.bn", wide, wide, 1, 1), out: conv(name+"2.conv", name+"2.bn", wide, wide, 1, 1)}
-		for j := range b.parts {
-			at := strconv.Itoa(j)
-			b.parts[j] = conv(name+"1.convs."+at, name+"1.bns."+at, wide/lockParts, wide/lockParts, 3, i+2)
-		}
-		if t := l.tensors[name+"3.linear1.weight"]; t != nil {
-			b.squeeze = [2]lockMat{mat(name+"3.linear1", wide, t.rows), mat(name+"3.linear2", t.rows, wide)}
-		}
-		v.blocks = append(v.blocks, b)
-	}
-
-	// The attention of the sound to the voice: its queries, and what is made of the answer, are for the sound; the rest is for the voice.
-	const fuse = voice + "attenFuse."
-	in, plus := flat(fuse+"multihead_attn.in_proj_weight", 3*n*n), flat(fuse+"multihead_attn.in_proj_bias", 3*n)
-	v.query = lockMat{n, n, in[:n*n], plus[:n]}
-	keys := lockMat{n, 2 * n, in[n*n:], plus[n:]}
-	out, last := mat(fuse+"multihead_attn.out_proj", n, n), mat(voice+"fusionLayer.fc.linear", n, n)
-	v.fuse = joined(&last, &out)
-	for i := range lockBands {
-		m := mat(fuse+"Linear."+strconv.Itoa(i), wide, n)
-		v.tell = append(v.tell, joined(&keys, &m))
-	}
-	if l.err != nil || len(v.layers) == 0 || v.hidden == 0 || wide == 0 || n%(8*lockHeads) != 0 {
-		return nil, errors.Join(l.err, fmt.Errorf("%s: not a voice lock", dir))
-	}
-	v.tables()
-	return v, nil
-}
-
-// joined is one matrix that does what b and then a do.
-func joined(a, b *lockMat) lockMat {
-	m := lockMat{b.in, a.out, make([]float32, b.in*a.out), make([]float32, a.out)}
-	for i := range a.out {
-		row := a.w[i*a.in:][:a.in]
-		for j, k := range row {
-			axpy(m.w[i*b.in:][:b.in], b.w[j*b.in:][:b.in], k)
-		}
-		m.b[i] = a.b[i] + dot(row, b.b)
-	}
-	return m
 }
 
 func (v *voiceLock) tables() {

@@ -66,12 +66,7 @@ func talking(args []string) error {
 	voice := f.String("voice", "", "the `name` of the voice that answers (default the server's); a wrong one lists them")
 	header := http.Header{}
 	f.Func("header", "a `line` to add to the request, such as \"X-Client: me\"; more than one can be given", func(line string) error {
-		name, value, ok := strings.Cut(line, ":")
-		if !ok || strings.TrimSpace(name) == "" {
-			return errors.New("it isn't like \"Name: value\"")
-		}
-		header.Add(strings.TrimSpace(name), strings.TrimSpace(value))
-		return nil
+		return addHeader(header, line)
 	})
 	f.Usage = func() {
 		fmt.Fprint(f.Output(), talkUsage)
@@ -85,17 +80,9 @@ func talking(args []string) error {
 	if key := os.Getenv("GOIN_API_KEY"); key != "" {
 		header.Set("Authorization", "Bearer "+key)
 	}
-	var sample []byte
-	if *only != "" {
-		data, err := os.ReadFile(*only)
-		if err != nil {
-			return err
-		}
-		x, err := readWAV(data)
-		if err != nil {
-			return fmt.Errorf("%s: %w", *only, err)
-		}
-		sample = shorts(x)
+	sample, err := voiceSample(*only)
+	if err != nil {
+		return err
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
@@ -112,34 +99,58 @@ func talking(args []string) error {
 
 	var helpers helpers
 	defer helpers.stop()
-	node := func(name string) []string {
-		if name == "" {
-			return nil
-		}
-		return []string{"--target", name}
-	}
-	raw := func(rate int) []string {
-		return []string{"--raw", "--format", "s16", "--channels", "1", "--rate", fmt.Sprint(rate), "--latency", "20ms"}
-	}
-	out, err := helpers.start(true, "pw-play", append(append(raw(voiceRate), node(*speaker)...), "-")...)
+	out, err := helpers.start(true, "pw-play", pipeWire(voiceRate, *speaker)...)
 	if err != nil {
 		return err
 	}
-	in, err := helpers.start(false, "pw-record", append(append(raw(soundRate), node(*mic)...), "-")...)
+	in, err := helpers.start(false, "pw-record", pipeWire(soundRate, *mic)...)
 	if err != nil {
 		return err
 	}
 	var pictures io.Reader
 	if *camera != "" {
-		p, err := helpers.start(false, "ffmpeg", "-v", "error", "-nostdin", "-f", "v4l2", "-video_size", "640x480", "-i", *camera,
-			"-vf", "fps=5", "-c:v", "mjpeg", "-q:v", "4", "-f", "image2pipe", "-")
-		if err != nil {
+		if pictures, err = helpers.start(false, "ffmpeg", "-v", "error", "-nostdin", "-f", "v4l2", "-video_size", "640x480", "-i", *camera,
+			"-vf", "fps=5", "-c:v", "mjpeg", "-q:v", "4", "-f", "image2pipe", "-"); err != nil {
 			return err
 		}
-		pictures = p
 	}
 	t := &headset{s: s, only: sample, voice: *voice, deaf: *speakers, screen: os.Stdout}
 	return t.run(ctx, *who, in, out, pictures, os.Stdin)
+}
+
+// addHeader adds a line such as "Name: value".
+func addHeader(h http.Header, line string) error {
+	name, value, ok := strings.Cut(line, ":")
+	if !ok || strings.TrimSpace(name) == "" {
+		return errors.New("it isn't like \"Name: value\"")
+	}
+	h.Add(strings.TrimSpace(name), strings.TrimSpace(value))
+	return nil
+}
+
+// voiceSample reads the recording of whom the model hears, as it is sent. Without a name there is none.
+func voiceSample(name string) ([]byte, error) {
+	if name == "" {
+		return nil, nil
+	}
+	data, err := os.ReadFile(name)
+	if err != nil {
+		return nil, err
+	}
+	x, err := readWAV(data)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	return shorts(x), nil
+}
+
+// pipeWire has the arguments of pw-play and pw-record for plain sound through a node, or through the system's.
+func pipeWire(rate int, node string) []string {
+	args := []string{"--raw", "--format", "s16", "--channels", "1", "--rate", fmt.Sprint(rate), "--latency", "20ms"}
+	if node != "" {
+		args = append(args, "--target", node)
+	}
+	return append(args, "-")
 }
 
 // helpers are the programs that a conversation runs beside it.

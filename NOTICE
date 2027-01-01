@@ -65,7 +65,7 @@ sound_flow.go and sound_vocoder.go follow the stepaudio2 package of minicpmo-uti
 Copyright (c) 2024 Alibaba Inc (authors: Xiang Lyu, Kai Hu), 2025 Tsinghua Univ. (authors: Xingchen Song), 2021 Mobvoi Inc (Binbin Zhang,
 Di Wu) and 2019 Shigeki Karita, all Apache License 2.0.
 
-voicelock.go and voicelock_stream.go follow VoxLock 1.4.0 (github.com/arbazsiddiqui/voxlock), Copyright 2026 Arbaz Siddiqui, Apache License 2.0,
+voicelock.go, voicelock_load.go and voicelock_stream.go follow VoxLock 1.4.0 (github.com/arbazsiddiqui/voxlock), Copyright 2026 Arbaz Siddiqui, Apache License 2.0,
 and through it the WeSep model code of the REAL-TSE challenge baseline (github.com/REAL-TSE/wesep-real-tse), Copyright (c) 2025 Ke Zhang,
 Apache License 2.0. VoxLock's weights are fine-tuned from that baseline's, which Ke Zhang trained. They are not part of goin.
 
