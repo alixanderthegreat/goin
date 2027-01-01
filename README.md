@@ -9,7 +9,7 @@ It runs a few models, not any model:
 |---|---|---|
 | chat, tools, pictures and video | [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) | `/v1/chat/completions` |
 | the same | [Muse-Glimmer-1.5-30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4), in Meta's int4 or in 3.5 bits | `/v1/chat/completions` |
-| the same, and it hears, speaks and [talks live](docs/minicpm-o.md) | [MiniCPM-o 5.5](https://huggingface.co/openbmb/MiniCPM-o-5_5), new and not in a release yet | `/v1/chat/completions`, `/v1/realtime` |
+| the same, and it hears, speaks and [talks live](docs/minicpm-o.md) | [MiniCPM-o 5.5](https://huggingface.co/openbmb/MiniCPM-o-5_5) | `/v1/chat/completions`, `/v1/realtime` |
 | speech to text | [Whisper](https://huggingface.co/openai/whisper-small), the multilingual ones | `/v1/audio/transcriptions` |
 | embeddings | [EmbeddingGemma 2](https://huggingface.co/google/embeddinggemma-2) | `/v1/embeddings` |
 | reranking | [Qwen3-Reranker-0.6B](https://huggingface.co/Qwen/Qwen3-Reranker-0.6B) | `/v1/systemone` |
@@ -76,7 +76,7 @@ them at a time, and callers don't have to know which:
 |---|---|---|
 | Download | 66 GB, 42 of it a table that is read from the disk | 18 GB |
 | On the cards, as below | 27 GB | 22 GB |
-| [Speed](#how-fast) | faster at reading, and at writing prose | as fast at editing code |
+| [Speed](#how-fast) | faster, at reading above all | about half as fast at prose, and three quarters at editing code |
 | Thinking | can be turned off | always some, if only 20 to 60 tokens |
 | `reasoning_effort` | `low`, `high`, `xhigh` | also `medium` |
 
@@ -89,7 +89,7 @@ tickets again, once each, with the repos' tests as the judge:
 | Tokens written, on average | 26,500 | 6,800 |
 | Time for all 23 | 90 minutes | 65 minutes |
 
-So Muse Glimmer is done sooner, though it writes prose at less than half the speed. That it passes more could still be luck: there
+So Muse Glimmer is done sooner, though it writes prose at about half the speed. That it passes more could still be luck: there
 were five that only it passed, and two that only Qwen4 did. We haven't compared them at chat or at pictures.
 
 ### Get Qwen4 and serve it
@@ -233,29 +233,29 @@ It speaks plain HTTP, so keep it on a network you trust, or behind something tha
 
 ## How fast
 
-On two RTX 5060 Ti with 16 GB each, half the layers on each, as `goin bench` measures it (the median; builds 99d558af3 and
-f27525eec):
+On two RTX 5060 Ti with 16 GB each, half the layers on each, as `goin bench` measures it (the median; v0.3.0, and two
+runs where there are two numbers):
 
 | | Qwen4-35B-A3B | Muse Glimmer 1.5 30B |
 |---|---|---|
-| First word after 500 tokens of new text | 0.17 s | 0.34 s |
-| 2,000 | 0.42 s | 0.89 s |
-| 16,000 | 2.2 s | 6.4 s |
-| 64,000 | 8.4 s | 31 s |
-| The next turn after those 64,000, which reads only what is new | 0.06 s | 0.22 s |
-| Writing a story, tokens a second | 114 | 46 |
-| An explanation | 132 | 48 |
-| A code edit, where more can be guessed | 216 | 217 |
-| JSON, likewise | 207 | 153 |
-| A reply while 16,000 tokens are read for someone else | 80 | 33 |
-| And how long those 16,000 take then | 4.1 s | 12.6 s |
+| First word after 500 tokens of new text | 0.19 s | 0.32 s |
+| 2,000 | 0.44 s | 0.9 to 1.0 s |
+| 16,000 | 2.2 s | 6.4 to 7.0 s |
+| 64,000 | 8.3 s | 31 s |
+| The next turn after those 64,000, which reads only what is new | 0.06 s | 0.20 s |
+| Writing a story, tokens a second | 113 | 59 |
+| An explanation | 132 | 63 |
+| A code edit, where more can be guessed | 215 | 161 |
+| JSON, likewise | 207 | 192 |
+| A reply while 16,000 tokens are read for someone else | 80 | 41 |
+| And how long those 16,000 take then | 4.0 s | 12.5 s |
 
 Both read the same texts, which are about a tenth fewer tokens for Muse Glimmer. The first word is of its short thought: it has to say
 first whom that is for. Its first word about a picture of 1400x420 comes
 after 1 second, and about one of 2 megapixels, the most unless you raise `-pixels`, after 3.
 
 **On one of the two cards, in 3.5 bits as above,** Muse Glimmer writes about as fast as on both, as the cards take turns at a reply. Prompts take
-nearly twice as long, as two cards read them side by side: 1.3 s for 2,000, 11 s for 16,000 and 54 s for 64,000 (one run each).
+nearly twice as long, as two cards read them side by side: 1.2 s for 2,000, 10 s for 16,000 and 52 s for 64,000.
 
 To time your own server, or another one that speaks OpenAI's API, while nothing else uses it:
 

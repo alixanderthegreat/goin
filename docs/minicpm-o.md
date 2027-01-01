@@ -8,8 +8,7 @@ This page is how to run it, what we measured, and what it doesn't do. How it wor
 
 ## Get it and serve it
 
-You need two 16 GB cards, the makers' checkpoint (73 GB), and 26 GB more of disk for the packed one. This hasn't been in a release yet, so
-build goin from `main`:
+You need two 16 GB cards, the makers' checkpoint (73 GB), and 26 GB more of disk for the packed one. goin has it since v0.3.0:
 
 ```sh
 hf download openbmb/MiniCPM-o-5_5 --local-dir MiniCPM-o-5_5
@@ -144,7 +143,8 @@ On two RTX 5060 Ti with 16 GB each, on 2026-12-31, in goin's 4-bit form:
 | Talker | four turns, always the likeliest token | the same tokens |
 | Sound | | the first three seconds are the same; after that goin differs [on purpose](how-it-works.md) |
 
-The 4-bit weights are compared with nothing yet, so how much they lose isn't known.
+**What 4 bits lose:** in a small test, 161 places in answers, the 4-bit weights had the same first choice as the full ones at 98.1%, and a mean KL
+divergence of 0.020.
 
 **Is it good at work?** We gave it and Muse Glimmer the same jobs, one try each:
 
@@ -162,7 +162,8 @@ with the right date and time while it was speaking. It stopped when cancelled. I
 than real time, it held up.
 
 **Then with a person,** a microphone and a camera, for 5 minutes and 20 seconds: it answered 21 times, said what it saw, and played a part when
-asked to. The slowest second took 0.77 s of work, so it never fell behind.
+asked to. The slowest second took 0.77 s of work, so it never fell behind. The longest talk took
+13 and a half minutes, with a screen shared for part of it and 50 answers, and its slowest second 0.80 s.
 
 ## What it doesn't do
 
@@ -170,4 +171,5 @@ asked to. The slowest second took 0.77 s of work, so it never fell behind.
   for 20 minutes or more. With `-talks 1` or a small `-size` it is less, and the talk stops for a moment each time it forgets.
 - **No thinking and no `grammar` in a spoken answer.** In writing it thinks only when asked, with `reasoning_effort` or `enable_thinking`.
 - **Sound in a chat:** 16 kHz WAV, up to 20 minutes. Only English and Chinese speech have been tried.
-- **Not tried yet:** a noisy room, and several people talking at once.
+- **Chinese and Spanish need a closer look.** In one talk the words we heard weren't those in the transcript. We don't know why yet.
+- **Tried little:** a room with other people in it, and not with somebody talking over the question.
