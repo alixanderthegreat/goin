@@ -6,6 +6,7 @@ const (
 	gatePiece  = soundRate / 10 // samples that are judged together
 	gateLead   = 2              // pieces that pass before the one that opened it, so that a word keeps its beginning
 	gateHang   = 6              // and that it stays open for: words trail off
+	gateAgain  = 15             // and that it may go on after that as softly as before: a pause to think
 	gateOpens  = 0.355          // the share of the loudness that the lock must leave for the voice to be there: -9 dB
 	gateStays  = 0.2            // and to go on: -14 dB
 	gateSure   = 0.89           // from this share on nobody else speaks: -1 dB
@@ -30,6 +31,7 @@ type onlyVoice struct {
 	usual          float64     // the voice's loudness
 	sure           int         // pieces of it alone, as far as gateKnows
 	left           int         // pieces that it stays open for
+	again          int         // pieces in which it may go on softly
 	at             int         // pieces judged
 }
 
@@ -73,11 +75,18 @@ func (o *onlyVoice) judge(in, out []float32) letIn {
 	least, level := gateOpens, gateLoud
 	if open {
 		least, level = gateStays, gateQuiet
+	} else if o.again > 0 && share > gateSure {
+		level = gateQuiet
 	}
 	if share > least && loud > max(gateLevel, level*o.usual) {
 		o.left = gateHang + gateLead
 	} else if open {
 		o.left--
+	}
+	if o.left > 0 {
+		o.again = gateAgain
+	} else if o.again > 0 {
+		o.again--
 	}
 	h := letIn{sound: make([]float32, gatePiece), ms: o.at * 1000 * gatePiece / soundRate}
 	h.began, h.ended = !open && o.left > 0, open && o.left == 0

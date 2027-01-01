@@ -110,7 +110,7 @@ fetch the weights again, and it took three times as long.
 
 That alone only turns others down, by 10 to 40 dB, and the model still answers them. So a gate follows (`voicelock_gate.go`) that opens for the voice
 and passes silence otherwise. It goes by how much the lock took away, which is nearly nothing from the voice and a lot from
-others, and by how loud the voice usually is. A constant that some microphones add would count as somebody else, so a filter at 20 Hz takes it
+others, and by how loud the voice usually is. After a pause to think, for a second and a half, the voice may go on more softly. A constant that some microphones add would count as somebody else, so a filter at 20 Hz takes it
 away first. The model's work doesn't wait for any of this: it runs beside it.
 
 `goin talk` is a client for it (`talk.go`), on Linux with PipeWire. It passes on the microphone and, if asked to, a picture a second from the
