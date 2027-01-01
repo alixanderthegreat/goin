@@ -6,7 +6,7 @@ import (
 	"maps"
 )
 
-// kernels come from our fork of goinfer, but for vision.cu, speech.cu, check.cu, mix.cu, long.cu, muse.cu, dflash.cu and tower.cu,
+// kernels come from our fork of goinfer, but for vision.cu, speech.cu, check.cu, mix.cu, long.cu, muse.cu, dflash.cu, tower.cu and seek.cu,
 // which are goin's own, trellis.cu, which follows Basalt's, and encoder.cu, which is in part. The .ptx files are what the driver
 // compiles, the .cu files their source. NOTICE says who wrote which. See LICENSE-goinfer.
 //

@@ -155,6 +155,11 @@ With `-trellis`, the layers come from one of Basalt's packs, with weights in **S
 - **A SwiGLU is one kernel between its products** (`trellis_glu`), as what it reads and writes on the way went through the card's memory
   four times. Long prompts take 5% less time.
 
+goin can also **write** this form, though no command does it for a whole model yet. `trellis_write.go` finds a tile's bits by Viterbi's search
+over the ring, and `cuda/kernels/seek.cu` does the same on a card, at 29,000 tiles a second on an RTX 5060 Ti. `trellis_fit.go` makes a matrix,
+and doesn't aim for the nearest weights but for the nearest products with the inputs that the matrix really gets: each tile makes up for the
+errors of those before it, as GPTQ and QTIP do.
+
 Of a batch's 100 ms, 60 are `trellis_mul`, 17 attention, and the rest small kernels. What didn't make `trellis_mul` faster on an RTX 5060 Ti
 (2026-12-30): blocks of 256 outputs or of 256 rows, weights turned to int8 beforehand (the large matrices then no longer fit the card's
 cache), and batches of 512 tokens (2%) or 1,024 (slower).

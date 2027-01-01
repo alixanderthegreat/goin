@@ -4,7 +4,7 @@
 // in it. The costs of the states before and after a pair are in the block's memory, and the ways back in the card's.
 //
 // The arrangement, a thread for some of the states and every window of theirs tried by its hash, is that of the search of sushi
-// (github.com/beamivalice/sushi), Copyright (c) 2026 Theinruj Toranavikrai and David Dalcu, MIT License. The code is goin's.
+// (github.com/beamivalice/sushi), Copyright (c) 2026 Theinruj Toranavikrai and David Dalcu, MIT License; see LICENSE-sushi. The code is goin's.
 //
 // seek.ptx is this file compiled by NVRTC 12.9 for compute_80.
 
