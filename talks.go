@@ -18,6 +18,7 @@ type talks struct {
 	turns chan struct{} // one for every conversation in use
 	total int           // pages
 	size  int           // the most tokens in one
+	shelf *shelf        // for those that lose their pages, or nil
 
 	mu      sync.Mutex
 	all     []*talk
@@ -71,6 +72,30 @@ func (a *talks) spare(ids []int) *talk {
 func (a *talks) pick(ids []int) *talk {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	shelved, loss := 0, 1.0
+	if a.shelf != nil {
+		p, n := a.shelf.find(ids)
+		a.shelf.done(p)
+		shelved, loss = n, lossParked
+	}
+	for {
+		if t := a.best(ids, shelved, loss); t != nil {
+			t.busy = true
+			return t
+		}
+		changed := a.changed // the free one is on its way to the shelf
+		a.mu.Unlock()
+		<-changed
+		a.mu.Lock()
+	}
+}
+
+// lossParked is what a token that goes on the shelf costs, next to one that has to be read again.
+const lossParked = 0.05
+
+// best gives the conversation that suits ids best, or nil if all are busy. shelved of them are on the shelf, and loss is what it costs to lose
+// a token.
+func (a *talks) best(ids []int, shelved int, loss float64) *talk {
 	var best *talk
 	least := math.Inf(1)
 	for _, t := range a.all {
@@ -79,12 +104,11 @@ func (a *talks) pick(ids []int) *talk {
 		}
 		// What it costs is the tokens to read, and those that are lost, which matter less the longer nobody wants them.
 		kept := t.reusable(ids)
-		lost := float64(len(t.ids)-kept) * math.Exp2(-time.Since(t.used).Minutes()/10)
-		if cost := float64(len(ids)-kept) + lost; cost < least {
+		lost := loss * float64(len(t.ids)-kept) * math.Exp2(-time.Since(t.used).Minutes()/10)
+		if cost := float64(len(ids)-max(kept, shelved)) + lost; cost < least {
 			best, least = t, cost
 		}
 	}
-	best.busy = true
 	return best
 }
 
@@ -159,7 +183,8 @@ func (a *talks) drop(t *talk, n int) {
 	}
 }
 
-// squeeze frees pages of the conversation that has been left alone the longest, at least n if it has them.
+// squeeze frees pages of the conversation that has been left alone the longest, at least n if it has them. While that goes on the
+// shelf others have the lock.
 func (a *talks) squeeze(n int) bool {
 	var t *talk
 	for _, x := range a.all {
@@ -169,6 +194,14 @@ func (a *talks) squeeze(n int) bool {
 	}
 	if t == nil {
 		return false
+	}
+	if a.shelf != nil {
+		t.busy = true
+		a.mu.Unlock()
+		t.park() // if it fails, the talk is lost, and its next request reads all of it
+		a.mu.Lock()
+		t.busy = false
+		a.tell()
 	}
 	t.cut(max(0, len(t.pages)-n) * pageTokens)
 	a.drop(t, pagesOf(len(t.ids)))

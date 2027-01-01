@@ -43,6 +43,7 @@ type chatOptions struct {
 	also                                       []string // other names it answers to
 	talks, size, pool, batch, draft, pixels    int
 	voice                                      int
+	park                                       int // gigabytes
 }
 
 // smallOptions is a small model's part. There is none without a dir.
@@ -144,6 +145,7 @@ func readOptions(args []string, out io.Writer) (o options, err error) {
 	f.StringVar(&c.trellis, "trellis", "", "a .basalt `file` with STQ-Trellis weights for the layers of Muse Glimmer, instead of the folder's own")
 	f.IntVar(&c.pixels, "pixels", 1<<21, "the most `pixels` in a picture or a video's frame: a larger one is shrunk. A token is 1024 of them, or 784 for Muse Glimmer. 0 is for no pictures, and leaves 1.2 GB of the first card free, or 2.2 GB")
 	f.IntVar(&c.voice, "voice", soundSteps, "in how many `steps` to make the sound of a spoken answer, for MiniCPM-o with its sound model in the folder's own folder voice: fewer are faster and rougher. 0 is for no voice, and leaves 1.5 GB of the last card free")
+	f.IntVar(&c.park, "park", 0, "`gigabytes` of the host's memory for conversations of Muse Glimmer that lose their place on the cards: one comes back when a request goes on from it, and isn't read again. A token takes 14 KB")
 	f.StringVar(&c.name, "model", "", "the model's `name` (default the folder's)")
 	also := f.String("also", "", "other `names` to answer to, such as a,b: those of a model that this one replaces. Replies have the name of -model")
 	f.StringVar(&c.effort, "effort", "", "how hard to think for a request that has no reasoning_effort: low, medium, high or xhigh (default the model's own, which is the most)")
@@ -217,6 +219,9 @@ func (c *chatOptions) check() error {
 	}
 	if c.voice < 0 || c.voice > 32 {
 		return errors.New("-voice is out of range")
+	}
+	if c.park < 0 || c.park > 1024 {
+		return errors.New("-park is out of range")
 	}
 	if c.talks < 1 || c.talks > 16 || c.pool < c.size || c.pool > c.talks*c.size {
 		return errors.New("-talks or -pool is out of range")
@@ -292,6 +297,9 @@ func (s *server) loadChat(o chatOptions) error {
 	if o.trellis != "" && kind != museType {
 		return errors.New("-trellis is only for Muse Glimmer")
 	}
+	if o.park > 0 && kind != museType {
+		return errors.New("-park is only for Muse Glimmer")
+	}
 	var engines []engine
 	drafts := 0
 	if kind == museType {
@@ -307,6 +315,14 @@ func (s *server) loadChat(o chatOptions) error {
 	}
 	for _, k := range s.talks.all {
 		k.drafts = drafts
+	}
+	if o.park > 0 {
+		room, free, err := engines[0].(*museSeq).parts[0].pinned(o.park << 30)
+		if err != nil {
+			return fmt.Errorf("-park: %w", err)
+		}
+		s.closers = append(s.closers, free) // so that it goes before the cards do
+		s.talks.shelf = newShelf(engines[0].(parker), room)
 	}
 	s.also = o.also
 	s.effort = o.effort

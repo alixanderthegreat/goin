@@ -372,6 +372,7 @@ type answer struct {
 	spoken                   *spokenAnswer // or nil
 	finish                   string
 	made, thought, reused    int
+	returned                 int       // of those reused, how many came back from the host's memory
 	aside                    int       // of made, what isn't the answer's: reasoning, and heads of messages
 	guessed, right           int       // tokens
 	begin, started, answered time.Time // the request, its turn, its first token
@@ -439,6 +440,9 @@ func (s *server) logRequest(status int, q *order, a *answer) {
 		}
 		line += fmt.Sprintf(" prompt_tokens=%d completion_tokens=%d ttft=%s total=%s reused=%d queued=%s thought=%d finish=%s id=%s guessed=%d right=%d", len(q.ids), a.made,
 			since(a.begin, a.answered), since(a.begin, time.Now()), a.reused, since(a.begin, a.started), a.thought, finish, a.id, a.guessed, a.right)
+		if s.talks.shelf != nil {
+			line += fmt.Sprintf(" returned=%d", a.returned)
+		}
 		if a.spoken != nil {
 			line += fmt.Sprintf(" spoken=%dms first_sound=%s", a.spoken.mouth.length.Milliseconds(), since(a.begin, a.spoken.mouth.first))
 		}
@@ -489,7 +493,7 @@ func (s *server) run(ctx context.Context, q *order, a *answer, out *stream) erro
 	if err != nil {
 		return err
 	}
-	a.reused = reused
+	a.reused, a.returned = reused, k.returned
 	defer func() { a.guessed, a.right = k.tried, k.right }()
 	p := s.newReplier(q, a, out)
 	if err := p.make(ctx, k, logits); err != nil {
