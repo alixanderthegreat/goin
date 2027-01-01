@@ -219,7 +219,11 @@ func TestShelfFull(t *testing.T) {
 		t.Error("the oldest is still there")
 	}
 	ask(t, a, idsFrom(9e4, 60*page))
+	was := len(a.shelf.items)
 	ask(t, a, idsFrom(1e4, 20*page))
+	if n := len(a.shelf.items); n != was {
+		t.Errorf("one that can't fit left %d conversations of %d", n, was)
+	}
 	shelved(t, a.shelf)
 	// A card that fails costs the conversation, and no more.
 	e := a.all[0].e.(*leaver)
@@ -307,13 +311,13 @@ func TestShelfMuse(t *testing.T) {
 			i := r.IntN(len(texts))
 			ids := texts[i]
 			if r.IntN(4) == 0 {
-				ids = slices.Clone(ids[:max(1100, len(ids)-r.IntN(700))])
+				ids = slices.Clone(ids[:max(1100, len(ids)-r.IntN(1500))]) // at times further back than the rings go
 			}
 			if ids = more(ids, 1+r.IntN(200)); len(ids) > size-300 {
 				ids = ids[:1300]
 			}
 			k := must(a.take(t.Context(), ids))(t)
-			logits, reused, err := k.read(t.Context(), ids, 1000, len(ids))
+			logits, reused, err := k.read(t.Context(), ids, 1100, len(ids))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -347,5 +351,19 @@ func TestAvailableIn(t *testing.T) {
 	}
 	if n := availableIn([]byte("nothing")); n != 0 {
 		t.Error(n)
+	}
+}
+
+// TestArriveWithoutRing has a card whose layers all look at everything. What comes back to the others mustn't keep it from going back.
+func TestArriveWithoutRing(t *testing.T) {
+	ringed, plain := &museCard{ring: museRing{window: 100, tokens: 192}}, &museCard{}
+	q := &museSeq{museCards: &museCards{parts: []*museCard{ringed, plain}}, at: make([]int, 2), own: make([]museOwn, 2)}
+	q.arrive(1100, 20, [2]int{}, nil) // the windows begin at token 1280, so it can only go on from a mark
+	if q.back(1100) {
+		t.Error("it can go back to what the ring doesn't have")
+	}
+	q.own[0].low = ringed.ring.first(1100) // as unspare does
+	if !q.back(1100) || !q.back(1150) {
+		t.Error("the card without a ring holds it back")
 	}
 }

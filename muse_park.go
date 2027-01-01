@@ -156,8 +156,10 @@ func (q *museSeq) moveCard(i, long, short int, out bool, parcels []parcel, at fu
 }
 
 func (q *museSeq) arrive(n, from int, knows [2]int, marks []*mark) {
-	for i := range q.parts {
-		q.at[i], q.own[i].low = n, from*pageTokens
+	for i, g := range q.parts {
+		if q.at[i] = n; g.ring.window > 0 {
+			q.own[i].low = from * pageTokens
+		}
 	}
 	q.learned.from, q.learned.to = knows[0], knows[1]
 	q.marks = nil

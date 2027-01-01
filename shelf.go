@@ -291,7 +291,7 @@ func (s *shelf) put(e parker, ids []int, marks []*mark) error {
 			need += s.e.short
 		}
 	}
-	if !s.clear(need) {
+	if need > len(s.uses) || !s.clear(need) {
 		s.share(p, -1)
 		s.mu.Unlock()
 		return nil
