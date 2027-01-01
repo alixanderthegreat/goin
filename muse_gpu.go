@@ -48,6 +48,8 @@ type museCard struct {
 	draft  *draftCards // nil without a drafter
 	forks  cuda.Buf    // of the check under way
 	tapped bool        // whether a card before has layers that the drafter reads
+
+	watch func(l *museCardLayer, inputs string, x cuda.Buf, cols, n int) // gets what a layer's matrices get, if it is set
 }
 
 // museMat is a matrix on a card: Meta's codes as stored, and for each 256 a word with the scale and the offset.
@@ -265,20 +267,31 @@ func (g *museCard) normed(x, w, y cuda.Buf, eps float64, add bool, n int) {
 func (g *museCard) layer(l *museCardLayer, pos, n int, forks cuda.Buf) {
 	c := g.m.c
 	g.normed(g.x, l.before, g.in.f, c.Eps, false, n)
+	g.seen(l, "in", g.in, n)
 	g.times(&l.in, g.in, g.heads, n)
 	g.attend(l, pos, n, forks)
+	g.seen(l, "out", g.attn, n)
 	g.times(&l.out, g.attn, g.out, n)
 	g.normed(g.out, l.after, g.x, c.PostEps, true, n)
 
 	g.normed(g.x, l.beforeInner, g.in.f, c.Eps, false, n)
+	g.seen(l, "pair", g.in, n)
 	if pair, down := l.pair.trellises, l.down.trellises; len(pair) == 2 && len(down) == 1 {
 		g.trellisGLU(&pair[0], &pair[1], &down[0], &g.room, g.in.f, g.pairs, g.out, n)
 	} else {
 		g.times(&l.pair, g.in, g.pairs, n)
 		g.s.Launch(g.k["muse_glu"], cuda.Over(n*c.Inner, 256), g.pairs, g.inner.f, c.Inner, n)
+		g.seen(l, "down", g.inner, n)
 		g.times(&l.down, g.inner, g.out, n)
 	}
 	g.normed(g.out, l.afterDown, g.x, c.PostEps, true, n)
+}
+
+// seen shows watch the input of some of a layer's matrices.
+func (g *museCard) seen(l *museCardLayer, inputs string, x museVec, n int) {
+	if g.watch != nil {
+		g.watch(l, inputs, x.f, x.n, n)
+	}
 }
 
 // cache gives where a layer keeps keys and values, for the sequence that the card is at.

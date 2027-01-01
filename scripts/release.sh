@@ -15,7 +15,7 @@ git archive "$commit" | tar -x -C "$tmp/src"
 # -buildvcs=false: the archive is no checkout, and the version says which commit it is.
 (cd "$tmp/src" && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v1 GOFLAGS= \
 	go build -trimpath -buildvcs=false -ldflags "-s -w -X main.commit=$version+$(echo "$commit" | cut -c1-9)" -o "$tmp/$name/goin" .)
-for f in README.md NOTICE LICENSE LICENSE-goinfer LICENSE-transformers LICENSE-basalt; do cp "$tmp/src/$f" "$tmp/$name/"; done
+for f in README.md NOTICE LICENSE LICENSE-goinfer LICENSE-transformers LICENSE-basalt LICENSE-sushi; do cp "$tmp/src/$f" "$tmp/$name/"; done
 mkdir -p dist
 tar -C "$tmp" --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$(git show -s --format=%ct "$commit")" -cf - "$name" | gzip -n -9 >"dist/$name.tar.gz"
 (cd dist && sha256sum "$name.tar.gz" >"$name.tar.gz.sha256" && cat "$name.tar.gz.sha256")
