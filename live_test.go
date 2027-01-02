@@ -372,7 +372,7 @@ func liveWriter(t *testing.T) (*tokenizer, liveMarks) {
 	t.Helper()
 	k := mustOmniTokenizer(t, omniTextDir)
 	next := 249000
-	for _, name := range strings.Fields("<unit> </unit> <user_video_slot> </user_video_slot> <user_audio_slot> </user_audio_slot> <input_event_slot> </input_event_slot> " +
+	for name := range strings.FieldsSeq("<unit> </unit> <user_video_slot> </user_video_slot> <user_audio_slot> </user_audio_slot> <input_event_slot> </input_event_slot> " +
 		"<ai_spoken_slot> </ai_spoken_slot> <ai_non_spoken_slot> </ai_non_spoken_slot> <|listen|> <|speak|> <|tts_pad|> <|chunk_eos|> <|turn_eos|> <tool_call> " +
 		"</tool_call> <|no_action|> <|non_spoken_eos|> <|non_spoken_budget_reached|> <tool_response_event> </tool_response_event> <tool_call_id> </tool_call_id> " +
 		"<tool_response> </tool_response> <standalone_event> </standalone_event>") {

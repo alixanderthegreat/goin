@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"time"
@@ -72,9 +73,7 @@ func (a *museCards) assist(d *drafter, exact bool) error {
 			if err != nil {
 				return err
 			}
-			for name, f := range more {
-				g.k[name] = f
-			}
+			maps.Copy(g.k, more)
 			for ; len(taps) > 0 && taps[0] < from+len(g.layers); taps = taps[1:] {
 				g.layers[taps[0]-from].tap = g.matrix(d.fc.columns((len(c.Draft.Taps)-len(taps))*n, n))
 			}

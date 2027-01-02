@@ -55,7 +55,7 @@ func loadEars(dir string, on *board, out int) (*ears, error) {
 		c.Hidden != c.EncHeads*whisperHead || c.EncInner < 1 || file.Pool != earsPool || file.Chunk != 1 {
 		return nil, fmt.Errorf("%s: unsupported ears", dir)
 	}
-	e := &ears{whisper: whisper{c: c, g: &board{d: on.d, s: on.s}}}
+	e := &ears{c: c, g: &board{d: on.d, s: on.s}}
 	err = on.d.Do(func() (err error) {
 		g := e.g
 		if g.k, err = g.d.Speech(); err != nil {

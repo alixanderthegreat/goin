@@ -179,8 +179,7 @@ func decodeStrict(body io.Reader, x any) error {
 	d := json.NewDecoder(body)
 	d.DisallowUnknownFields()
 	if err := d.Decode(x); err != nil {
-		var large *http.MaxBytesError
-		if errors.As(err, &large) {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 			return &apiError{http.StatusRequestEntityTooLarge, "the request is too large"}
 		}
 		return badRequest("the request can't be read: %v", err)

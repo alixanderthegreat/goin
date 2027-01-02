@@ -48,7 +48,7 @@ func newMuseTower(d *cuda.Device, s *cuda.Stream, v *museVision, most int) (*mus
 	t := &museTower{g: g, v: v, most: most}
 	largest := 0
 	fine := func(m *fineMat, bias *mat) packedMat {
-		p := packedMat{halfMat: halfMat{out: m.rows, in: m.cols, b: g.plain(bias)}}
+		p := packedMat{out: m.rows, in: m.cols, b: g.plain(bias)}
 		if m.codes == nil {
 			p.w = g.halves(floatsOf(m.rows, m.cols, m.row))
 			return p

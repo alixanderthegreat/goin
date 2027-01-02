@@ -311,7 +311,7 @@ func testReplies(t *testing.T, server func(t *testing.T, says string) (*httptest
 			if usage != nil && (usage.Usage.Details.Cached != u.Prompt) {
 				t.Errorf("the second request reused %d of %d", usage.Usage.Details.Cached, u.Prompt)
 			}
-			for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+			for line := range strings.SplitSeq(strings.TrimSpace(out.String()), "\n") {
 				if !requestLine.MatchString(line) || !chartLine.MatchString(line) {
 					t.Errorf("log line %q", line)
 				}

@@ -205,8 +205,7 @@ type order struct {
 func (s *server) prepare(body io.Reader) (*order, error) {
 	q := &order{}
 	if err := json.NewDecoder(body).Decode(&q.request); err != nil {
-		var large *http.MaxBytesError
-		if errors.As(err, &large) {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 			return nil, &apiError{http.StatusRequestEntityTooLarge, "the request is too large"}
 		}
 		return nil, badRequest("the request isn't a chat completion's JSON: %v", err)
@@ -291,10 +290,8 @@ func (q *order) readStops() error {
 	} else if json.Unmarshal(q.Stop, &q.stops) != nil {
 		return badRequest("stop isn't a string or a list of them")
 	}
-	for _, x := range q.stops {
-		if x == "" {
-			return badRequest("a stop is empty")
-		}
+	if slices.Contains(q.stops, "") {
+		return badRequest("a stop is empty")
 	}
 	return nil
 }
