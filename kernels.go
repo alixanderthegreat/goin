@@ -19,6 +19,23 @@ func dot8(a, b *float32, n int) float32
 func dot4x3(w *float32, wide int, x *float32, apart int, n int, y *[12]float32)
 
 //go:noescape
+func dot4x6wide(w *float32, wide int, x *float32, apart int, n int, y *[24]float32)
+
+func cpuid(leaf, sub uint32) (b, c uint32)
+func xgetbv() uint32
+
+// wide512 is whether the processor and the system have AVX-512, and what of it the kernels use. All else needs AVX2 alone.
+var wide512 = func() bool {
+	const keeps = 1 << 27             // in c of leaf 1: xgetbv is there
+	const has = 1<<16 | 1<<17 | 1<<30 // in b of leaf 7: F, DQ and BW
+	if _, c := cpuid(1, 0); c&keeps == 0 || xgetbv()&0xe6 != 0xe6 {
+		return false
+	}
+	b, _ := cpuid(7, 0)
+	return b&has == has
+}()
+
+//go:noescape
 func dotBF8(a *byte, b *float32, n int) float32
 
 //go:noescape

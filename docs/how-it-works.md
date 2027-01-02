@@ -156,7 +156,7 @@ With `-trellis`, the layers come from one of Basalt's packs, with weights in **S
   four times. Long prompts take 5% less time.
 
 goin can also **write** this form: see [below](#making-weights-in-35-bits). `trellis_write.go` finds a tile's bits by Viterbi's search
-over the ring, and `cuda/kernels/seek.cu` does the same on a card, at 29,000 tiles a second on an RTX 5060 Ti. `trellis_fit.go` makes a matrix,
+over the ring, 32 states at a time with their best kept in registers, by AVX-512 where the processor has it (`seek16`) and by AVX2 elsewhere, and `cuda/kernels/seek.cu` does the same on a card, at 29,000 tiles a second on an RTX 5060 Ti. `trellis_fit.go` makes a matrix,
 and doesn't aim for the nearest weights but for the nearest products with the inputs that the matrix really gets: each tile makes up for the
 errors of those before it, as GPTQ and QTIP do.
 
