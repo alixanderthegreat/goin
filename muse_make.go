@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -487,27 +486,18 @@ func (k *museMaker) layer(layer int) (said string, err error) {
 }
 
 // join writes the pack from the finished layers.
-func (k *museMaker) join(dst string) (err error) {
-	const header, align = 64 << 10, 4096
+func (k *museMaker) join(dst string) error {
 	c := k.c
-	tensors, at := map[string]*packTensor{}, 0
-	type piece struct {
-		at   int
-		data []byte
+	tensors, matrices, norms := map[string]*packTensor{}, &packSection{name: "stq"}, &packSection{name: "gguf"}
+	put := func(s *packSection, name string, kind int, data []byte, shape ...int) {
+		tensors[name+".weight"] = &packTensor{Section: s.name, Type: kind, Shape: shape, Offset: s.add(data), Bytes: len(data)}
 	}
-	var pieces []piece
-	put := func(name string, kind int, data []byte, shape ...int) {
-		at = (at + align - 1) / align * align
-		tensors[name+".weight"] = &packTensor{Section: "weights", Type: kind, Shape: shape, Offset: at, Bytes: len(data)}
-		pieces = append(pieces, piece{at, data})
-		at += len(data)
-	}
-	vector := func(name, from string) error {
+	norm := func(name, from string) error {
 		t := k.source.tensors[from+".weight"]
 		if t == nil || t.dtype != "BF16" || len(t.data) != 2*c.Hidden {
 			return fmt.Errorf("%s: no %s of %d values in bf16", k.source.dir, from, c.Hidden)
 		}
-		put(name, packBF16, t.data, c.Hidden)
+		put(norms, name, packBF16, t.data, c.Hidden)
 		return nil
 	}
 	for i := range c.Layers {
@@ -522,50 +512,21 @@ func (k *museMaker) join(dst string) (err error) {
 			if len(data) < size {
 				return fmt.Errorf("%s is too short", k.path(i))
 			}
-			put(blk+w.name, packTrellis+(rate-trellisLeast)/2, data[:size], w.cols, w.rows)
+			put(matrices, blk+w.name, packTrellis+(rate-trellisLeast)/2, data[:size], w.cols, w.rows)
 			data = data[size:]
 		}
 		for _, n := range museNorms {
-			if err := vector(blk+n[0], fmt.Sprintf("model.layers.%d.%s", i, n[1])); err != nil {
+			if err := norm(blk+n[0], fmt.Sprintf("model.layers.%d.%s", i, n[1])); err != nil {
 				return err
 			}
 		}
 	}
-	if err := vector("output_norm", "model.norm"); err != nil {
+	if err := norm("output_norm", "model.norm"); err != nil {
 		return err
 	}
-	meta, err := json.Marshal(map[string]any{"arch": "museglimmer", "made_by": "goin", "tensors": tensors,
-		"stq": map[string]string{"codebook": "pair1-w16-v1", "tile_order": "pair_major"}})
+	meta, err := packMeta(tensors)
 	if err != nil {
 		return err
 	}
-	body := header + (len(meta)+align-1)/align*align
-	head := make([]byte, header)
-	copy(head, "BASALTMF")
-	binary.LittleEndian.PutUint32(head[8:], 2)
-	binary.LittleEndian.PutUint32(head[12:], 2)
-	binary.LittleEndian.PutUint64(head[16:], uint64(body+at))
-	for i, s := range []struct {
-		name     string
-		at, size int
-	}{{"meta", header, len(meta)}, {"weights", body, at}} {
-		e := head[64+128*i:]
-		copy(e, s.name)
-		binary.LittleEndian.PutUint64(e[64:], uint64(s.at))
-		binary.LittleEndian.PutUint64(e[72:], uint64(s.size))
-	}
-	f, err := os.Create(dst + ".new")
-	if err != nil {
-		return err
-	}
-	defer func() { err = errors.Join(err, f.Close()) }()
-	if _, err := f.Write(append(head, meta...)); err != nil {
-		return err
-	}
-	for _, p := range pieces {
-		if _, err := f.WriteAt(p.data, int64(body+p.at)); err != nil {
-			return err
-		}
-	}
-	return errors.Join(f.Sync(), os.Rename(f.Name(), dst))
+	return writeSections(dst, matrices, norms, meta)
 }
