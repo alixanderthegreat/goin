@@ -140,8 +140,8 @@ goin make -teacher Muse-Glimmer-1.5-30B-INT4 -text texts \
   to 64: `[64, 64, 56, 56, 56]` is 4 bits for attention and 3.5 for the rest.
 - **It takes about two minutes a layer** on an RTX 5060 Ti, so under two hours for all 52. Stop `goin serve` meanwhile.
   `-gpu 1` takes the second card.
-- **`-gpu -1` needs no card**, but 10 GB of memory, 18 GB of disk for the time being, and a lot of patience: on two threads of a desktop's processor a layer takes 55 minutes,
-  and the whole model two days.
+- **`-gpu -1` needs no card**, but 10 GB of memory, 18 GB of disk for the time being, and a lot of patience: on two threads of a
+  Ryzen 7 9800X3D a layer takes about 40 minutes, and the whole model a day and a half. Without AVX-512 it takes longer.
 - **You can stop it at any time.** Finished layers are in `mine.basalt.parts`, and the same command goes on from there. `-for 30m` starts
   no new layer after half an hour. Delete that folder once you have the file.
 
