@@ -2,11 +2,14 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
 	"math"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -85,6 +88,7 @@ func testMakeMuse(t *testing.T, index int) {
 	if err := k.join(path); err != nil {
 		t.Fatal(err)
 	}
+	wellFormed(t, path)
 	if got := must(ratesOf(path, c))(t); !slices.EqualFunc(got, k.rates, slices.Equal) {
 		t.Error("the pack has the rates ", got)
 	}
@@ -104,6 +108,33 @@ func testMakeMuse(t *testing.T, index int) {
 	t.Logf("likeness %.4f", likeness)
 	if !(likeness > 0.98) {
 		t.Error("the pack is of another model")
+	}
+}
+
+// wellFormed holds a pack to what its format's own verifier asks of it, which is more than goin does.
+func wellFormed(t *testing.T, path string) {
+	t.Helper()
+	data := must(os.ReadFile(path))(t)
+	end := packHeader
+	for i := range int(binary.LittleEndian.Uint32(data[12:])) {
+		e := data[64+128*i:][:128]
+		name, _, _ := strings.Cut(string(e[:64]), "\x00")
+		from, size := int(binary.LittleEndian.Uint64(e[64:])), int(binary.LittleEndian.Uint64(e[72:]))
+		if from%(2<<20) != 0 || from < end {
+			t.Errorf("section %s begins at %d", name, from)
+		}
+		if sha256.Sum256(data[from:][:size]) != [32]byte(e[80:112]) {
+			t.Errorf("section %s has another sum", name)
+		}
+		end = from + size
+	}
+	if end != len(data) {
+		t.Errorf("the sections end at %d of %d bytes", end, len(data))
+	}
+	for name, x := range must(openPack(path))(t).tensors {
+		if (x.Type >= packTrellis) != (x.Section == "stq") || x.Offset%256 != 0 {
+			t.Errorf("%s is in section %s at %d", name, x.Section, x.Offset)
+		}
 	}
 }
 
