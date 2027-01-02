@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -451,8 +452,8 @@ func (s *server) loadQwen(o chatOptions, kind string, cards, layers []int) (_ []
 
 // close gives the cards back, the last model first.
 func (s *server) close() {
-	for i := len(s.closers) - 1; i >= 0; i-- {
-		s.closers[i]()
+	for _, shut := range slices.Backward(s.closers) {
+		shut()
 	}
 }
 

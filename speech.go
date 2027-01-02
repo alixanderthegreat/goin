@@ -43,7 +43,7 @@ func (s *server) prepareSpeech(w http.ResponseWriter, r *http.Request) (*recordi
 		return nil, badRequest("the request isn't a transcription's form: %v", err)
 	}
 	defer r.MultipartForm.RemoveAll()
-	q := &recording{format: "json", hint: hint{random: rand.New(rand.NewPCG(rand.Uint64(), 0))}}
+	q := &recording{format: "json", random: rand.New(rand.NewPCG(rand.Uint64(), 0))}
 	for name, values := range r.MultipartForm.Value {
 		v := strings.TrimSpace(values[0])
 		if v == "" {
@@ -159,10 +159,9 @@ func (s *server) say(w http.ResponseWriter, q *recording, all []segment, languag
 
 // known gives what the caller is told of an error. One of the engine's own ends the server.
 func (s *server) known(ctx context.Context, err error) *apiError {
-	var known *apiError
 	if gone := ctx.Err(); gone != nil && errors.Is(err, gone) {
 		return &apiError{clientGone, "the caller left"}
-	} else if errors.As(err, &known) {
+	} else if known, ok := errors.AsType[*apiError](err); ok {
 		return known
 	}
 	s.log.Printf("error: %v", err)

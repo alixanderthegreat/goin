@@ -237,7 +237,7 @@ func (s *shelf) put(e parker, ids []int, marks []*mark) error {
 	}
 	p.from, marks = e.spread(len(ids), marks)
 	for _, k := range marks {
-		x := &parkedMark{mark: mark{pos: k.pos, logits: k.logits}}
+		x := &parkedMark{pos: k.pos, logits: k.logits}
 		for _, card := range k.state {
 			var sizes []int
 			for _, part := range card {

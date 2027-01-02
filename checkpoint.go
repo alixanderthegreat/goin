@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -167,20 +168,16 @@ func (c *config) check() error {
 		c.IndexHeads, c.IndexKVHeads, c.IndexDim, c.NGram = 0, 0, 0, 0
 		c.Block, c.Budget = 32, 1<<30 // for the cards, whose kernels take blocks of tokens: here all of them
 	} else {
-		for name, n := range map[string]int{"hc_count": c.Streams, "hc_lowrank": c.LowRank,
+		maps.Copy(sizes, map[string]int{"hc_count": c.Streams, "hc_lowrank": c.LowRank,
 			"indexer_n_heads": c.IndexHeads, "indexer_kv_heads": c.IndexKVHeads, "indexer_head_dim": c.IndexDim,
-			"indexer_budget": c.Budget, "indexer_compress_ratio": c.Block} {
-			sizes[name] = n
-		}
+			"indexer_budget": c.Budget, "indexer_compress_ratio": c.Block})
 	}
 	if len(c.PLELayers) > 0 {
 		if c.PLEDim == 0 {
 			c.PLEDim = c.Hidden
 		}
-		for name, n := range map[string]int{"ple_embed_dim": c.PLEDim, "ple_conv_kernel_size": c.PLEConv,
-			"ngram_size": c.NGram, "heads_per_ngram": c.NGramHeads, "split_ngram_parts": c.NGramShards} {
-			sizes[name] = n
-		}
+		maps.Copy(sizes, map[string]int{"ple_embed_dim": c.PLEDim, "ple_conv_kernel_size": c.PLEConv,
+			"ngram_size": c.NGram, "heads_per_ngram": c.NGramHeads, "split_ngram_parts": c.NGramShards})
 	}
 	for name, n := range sizes {
 		if n <= 0 || n > 1<<20 { // the limit keeps products of three from overflowing

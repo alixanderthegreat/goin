@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"strconv"
 	"sync"
@@ -128,9 +129,7 @@ func (g *gpu) newTower(v *vision, pixels int) (*tower, error) {
 	if err != nil {
 		return nil, fmt.Errorf("pictures: %w", err)
 	}
-	for name, f := range k {
-		g.k[name] = f
-	}
+	maps.Copy(g.k, k)
 	c, n := v.c, v.c.Hidden
 	t := &tower{g: &g.board, v: v, most: pixels / (patchSide * patchSide)}
 	weights := func(x []float32, b cuda.Buf, out, in int) halfMat {

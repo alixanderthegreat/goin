@@ -253,9 +253,9 @@ func (t *talk) markBefore(n int) int {
 	if r, ok := t.e.(roamer); ok && r.back(n) {
 		return n
 	}
-	for i := len(t.marks) - 1; i >= 0; i-- {
-		if t.marks[i].pos <= n {
-			return t.marks[i].pos
+	for _, k := range slices.Backward(t.marks) {
+		if k.pos <= n {
+			return k.pos
 		}
 	}
 	return 0

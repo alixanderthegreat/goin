@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"net/http"
 	"net/url"
@@ -436,9 +437,7 @@ func (t *liveTalk) fail(e *apiError) {
 // part is an event of the turn's one part.
 func (t *liveTalk) part(kind string, more map[string]any) {
 	x := map[string]any{"type": "response." + kind, "response_id": t.reply, "item_id": t.item, "output_index": 0, "content_index": 0}
-	for k, v := range more {
-		x[k] = v
-	}
+	maps.Copy(x, more)
 	t.send(x)
 }
 
