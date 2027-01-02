@@ -33,6 +33,7 @@ type server struct {
 	format   format
 	effort   string // the reasoning_effort of a request that names none; "" for the model's own
 	talks    *talks
+	past     *known     // what they have held
 	eyes     eyes       // nil if it takes no pictures
 	voice    *voice     // nil if it can't speak
 	live     sync.Mutex // held by a live conversation: there is one at a time
@@ -42,7 +43,7 @@ type server struct {
 }
 
 func newServer(name, key string, t *tokenizer, k *talks, out io.Writer) *server {
-	return &server{name: name, key: key, t: t, format: qwenFormat(t), talks: k, origins: map[string]origin{}, failed: make(chan error, 1), log: log.New(out, "", 0)}
+	return &server{name: name, key: key, t: t, format: qwenFormat(t), talks: k, past: newKnown(knownMost), origins: map[string]origin{}, failed: make(chan error, 1), log: log.New(out, "", 0)}
 }
 
 // origin is where a model came from and where it is.
@@ -370,6 +371,7 @@ type answer struct {
 	finish                   string
 	made, thought, reused    int
 	returned                 int       // of those reused, how many came back from the host's memory
+	known                    int       // how many were held before, if not now: more than reused is what had to be read again
 	aside                    int       // of made, what isn't the answer's: reasoning, and heads of messages
 	guessed, right           int       // tokens
 	begin, started, answered time.Time // the request, its turn, its first token
@@ -435,8 +437,8 @@ func (s *server) logRequest(status int, q *order, a *answer) {
 		if finish == "" {
 			finish = "-"
 		}
-		line += fmt.Sprintf(" prompt_tokens=%d completion_tokens=%d ttft=%s total=%s reused=%d queued=%s thought=%d finish=%s id=%s guessed=%d right=%d", len(q.ids), a.made,
-			since(a.begin, a.answered), since(a.begin, time.Now()), a.reused, since(a.begin, a.started), a.thought, finish, a.id, a.guessed, a.right)
+		line += fmt.Sprintf(" prompt_tokens=%d completion_tokens=%d ttft=%s total=%s reused=%d queued=%s thought=%d finish=%s id=%s guessed=%d right=%d known=%d", len(q.ids), a.made,
+			since(a.begin, a.answered), since(a.begin, time.Now()), a.reused, since(a.begin, a.started), a.thought, finish, a.id, a.guessed, a.right, a.known)
 		if s.talks.shelf != nil {
 			line += fmt.Sprintf(" returned=%d", a.returned)
 		}
@@ -472,7 +474,8 @@ func (s *server) run(ctx context.Context, q *order, a *answer, out *stream) erro
 		return err
 	}
 	defer s.talks.give(k)
-	a.started = time.Now()
+	a.started, a.known = time.Now(), s.past.of(q.ids)
+	defer func() { s.past.add(k.ids) }()
 	if e, ok := k.e.(minder); ok && q.spoken { // a guess comes without what the model made of it
 		drafts := k.drafts
 		k.drafts = 0
@@ -490,7 +493,7 @@ func (s *server) run(ctx context.Context, q *order, a *answer, out *stream) erro
 	if err != nil {
 		return err
 	}
-	a.reused, a.returned = reused, k.returned
+	a.reused, a.returned, a.known = reused, k.returned, max(a.known, reused)
 	defer func() { a.guessed, a.right = k.tried, k.right }()
 	p := s.newReplier(q, a, out)
 	if err := p.make(ctx, k, logits); err != nil {
