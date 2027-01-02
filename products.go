@@ -23,6 +23,20 @@ func addProducts(y []float32, down, along int, a []float32, aWide, aRows int, b 
 				copy(tile[i*cols:][:cols], a[(top+i)*aWide+left:])
 			}
 			j := 0
+			for ; wide512 && j+6 <= bRows; j += 6 {
+				x := b[j*bWide+left:]
+				x = x[:5*bWide+cols]
+				for i := 0; i < rows; i += 4 {
+					var sums [24]float32
+					dot4x6wide(&tile[i*cols], cols, &x[0], bWide, cols, &sums)
+					for r := range 4 {
+						at := (top+i+r)*down + j*along
+						for k, v := range sums[6*r:][:6] {
+							y[at+k*along] += v
+						}
+					}
+				}
+			}
 			for ; j+3 <= bRows; j += 3 {
 				x := b[j*bWide+left:]
 				x = x[:2*bWide+cols]
